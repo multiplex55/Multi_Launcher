@@ -425,6 +425,15 @@ pub(crate) fn related_inbox_calendar_occurrence(
     profile: &AppDataRoot,
     id: &FactId,
 ) -> Option<super::EventInstance> {
+    let events = super::CALENDAR_DATA.read().ok()?;
+    related_inbox_calendar_occurrence_from_events(profile, id, &events)
+}
+
+pub(crate) fn related_inbox_calendar_occurrence_from_events(
+    profile: &AppDataRoot,
+    id: &FactId,
+    events: &[CalendarEvent],
+) -> Option<super::EventInstance> {
     let FactId::Calendar {
         calendar,
         event,
@@ -446,8 +455,7 @@ pub(crate) fn related_inbox_calendar_occurrence(
         revision: *revision,
         delivery: *delivery,
     };
-    let events = super::CALENDAR_DATA.read().ok()?;
-    if !current_key(&events, &key).ok()? {
+    if !current_key(events, &key).ok()? {
         return None;
     }
     let event = events.iter().find(|entry| entry.id == key.event)?;
@@ -526,6 +534,30 @@ mod tests {
         (dir, profile, event, now)
     }
     use chrono::Timelike;
+    #[test]
+    fn notification_inbox_calendar_checked_events_require_profile_revision_and_occurrence() {
+        let (_dir, profile, event, now) = setup();
+        let (_other_dir, other, _, _) = setup();
+        let mut key = Key {
+            event: event.id.clone(),
+            occurrence: event.start.and_utc().timestamp(),
+            offset: 5,
+            revision: revision(&event).unwrap(),
+            delivery: 0,
+        };
+        let id = |key: &Key| fact(calendar_identity(&profile), key, now.and_utc().timestamp()).id;
+        let resolve = related_inbox_calendar_occurrence_from_events;
+        let events = std::slice::from_ref(&event);
+        assert_eq!(resolve(&profile, &id(&key), events).unwrap().start, event.start);
+        assert!(resolve(&other, &id(&key), events).is_none());
+        assert!(resolve(&profile, &id(&key), &[]).is_none());
+        key.occurrence += 1;
+        assert!(resolve(&profile, &id(&key), events).is_none());
+        key.occurrence -= 1;
+        key.revision ^= 1;
+        assert!(resolve(&profile, &id(&key), events).is_none());
+    }
+
     #[test]
     fn notification_inbox_calendar_waits_without_writing_and_caps_the_opened_file() {
         let (dir, profile, _, due) = setup();

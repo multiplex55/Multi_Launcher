@@ -10,6 +10,7 @@ mod hotkeys;
 pub(in crate::gpui_frontend) struct Services {
     pub(in crate::gpui_frontend) source: super::named::StoreSource,
     pair: std::sync::OnceLock<Arc<PlaybackRecorderPair>>,
+    inbox: std::sync::OnceLock<Box<dyn Fn(&PlaybackRecorderPair) + Send + Sync>>,
     launcher: Arc<multi_launcher::mkmacro::LauncherCommandBroker>,
     pub(super) prompts: Arc<multi_launcher::mkmacro::PromptBroker>,
     prompt_wake: Arc<AtomicBool>,
@@ -18,6 +19,13 @@ pub(in crate::gpui_frontend) struct Services {
 }
 
 impl Services {
+    /// Startup binds the owner before Hot Folder or the editor can create a pair.
+    pub(in crate::gpui_frontend) fn bind_inbox(
+        &self, register: impl Fn(&PlaybackRecorderPair) + Send + Sync + 'static,
+    ) {
+        let _ = self.inbox.set(Box::new(register));
+    }
+
     pub(in crate::gpui_frontend) fn get(&self) -> Option<&Arc<PlaybackRecorderPair>> {
         self.pair.get()
     }
@@ -58,9 +66,15 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     // scoped to an admitted Run or Review target. Other effects require
     // explicitly installed frontend consumers.
     lifetime.pair
-        .get_or_init(|| PlaybackRecorderPair::new(store,
-            multi_launcher::mkmacro::executor::frontend_backends(
-                lifetime.launcher.clone(), lifetime.prompts.clone())))
+        .get_or_init(|| {
+            let pair = PlaybackRecorderPair::new(store,
+                multi_launcher::mkmacro::executor::frontend_backends(
+                    lifetime.launcher.clone(), lifetime.prompts.clone()));
+            if let Some(register) = lifetime.inbox.get() {
+                register(&pair);
+            }
+            pair
+        })
         .clone()
 }
 
@@ -1761,6 +1775,22 @@ mod marker_preflight_tests {
             on_error: Default::default(),
             action,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_inbox_registration_runs_once_for_the_private_lazy_pair() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let store = Arc::new(store);
+        let lifetime = Lifetime::default();
+        let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = registrations.clone();
+        lifetime.bind_inbox(move |_| { observed.fetch_add(1, Ordering::SeqCst); });
+        assert!(lifetime.get().is_none());
+        let pair = runtime_for_store(&lifetime, store.clone());
+        assert!(Arc::ptr_eq(&pair, &runtime_for_store(&lifetime, store)));
+        assert_eq!(registrations.load(Ordering::SeqCst), 1);
+        pair.shutdown_checked().unwrap();
     }
 
     #[::core::prelude::v1::test]

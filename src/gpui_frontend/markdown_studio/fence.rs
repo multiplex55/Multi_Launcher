@@ -9,22 +9,22 @@ use multi_launcher::{
 
 #[derive(Clone)]
 pub(in crate::gpui_frontend) struct Origin {
-    pub studio: WeakEntity<Studio>,
+    owner: Owner,
     pub host: AnyWindowHandle,
     pub native: NativeWindow,
     pub popout: bool,
     pub mount: utility_mount::MountReceipt,
     pub epoch: u64,
-    fence: Fence,
+    pub(in crate::gpui_frontend) fence: Fence,
     pub token: DiagramSourceCopyOrigin,
 }
 
 #[derive(Clone)]
-struct Fence {
-    revision: u64,
-    path: Option<PathBuf>,
-    preview: Arc<MarkdownPreview>,
-    index: usize,
+pub(in crate::gpui_frontend) struct Fence {
+    pub(in crate::gpui_frontend) revision: u64,
+    pub(in crate::gpui_frontend) path: Option<PathBuf>,
+    pub(in crate::gpui_frontend) preview: Arc<MarkdownPreview>,
+    pub(in crate::gpui_frontend) index: usize,
 }
 
 impl Fence {
@@ -34,9 +34,21 @@ impl Fence {
             && document.source() == Some(self.preview.source())
     }
 
-    fn prepare(&self, source: &str) -> Result<PreparedMarkdownEdit, MarkdownEditError> {
+    pub(in crate::gpui_frontend) fn prepare(
+        &self,
+        source: &str,
+    ) -> Result<PreparedMarkdownEdit, MarkdownEditError> {
         self.preview.prepare_fence_replacement(self.index, source)
     }
+}
+
+#[derive(Clone)]
+enum Owner {
+    Studio(WeakEntity<Studio>),
+    Note(
+        WeakEntity<crate::gpui_frontend::note_editor::NoteEditor>,
+        String,
+    ),
 }
 
 impl Origin {
@@ -47,18 +59,81 @@ impl Origin {
             && current_foreground_identity() == Some(self.native.identity)
     }
 
-    pub(in crate::gpui_frontend) fn report(&self, error: String, cx: &mut App) {
-        if self.current(cx) {
-            let _ = self.studio.update(cx, |studio, cx| {
-                studio.message = Some(error);
-                cx.notify();
-            });
+    pub(in crate::gpui_frontend) fn from_note(
+        editor: WeakEntity<crate::gpui_frontend::note_editor::NoteEditor>,
+        slug: String,
+        host: AnyWindowHandle,
+        native: NativeWindow,
+        popout: bool,
+        mount: utility_mount::MountReceipt,
+        epoch: u64,
+        fence: Fence,
+    ) -> Self {
+        Self {
+            owner: Owner::Note(editor, slug),
+            host,
+            native,
+            popout,
+            mount,
+            epoch,
+            fence,
+            token: DiagramSourceCopyOrigin::fresh(),
         }
     }
+
+    pub(in crate::gpui_frontend) fn return_label(&self) -> &'static str {
+        match self.owner {
+            Owner::Note(..) => "Use source in Note",
+            Owner::Studio(_) => "Use source in Markdown",
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn report(&self, error: String, cx: &mut App) {
+        if !self.current(cx) {
+            return;
+        }
+        match &self.owner {
+            Owner::Studio(owner) => {
+                let _ = owner.update(cx, |studio, cx| {
+                    studio.message = Some(error);
+                    cx.notify();
+                });
+            }
+            Owner::Note(owner, _) => {
+                let _ = owner.update(cx, |note, cx| note.report_diagram_error(error, cx));
+            }
+        }
+    }
+
     pub(in crate::gpui_frontend) fn current(&self, cx: &App) -> bool {
-        self.studio
-            .upgrade()
-            .is_some_and(|studio| studio.read(cx).fence_origin_current(self, cx))
+        match &self.owner {
+            Owner::Studio(owner) => owner
+                .upgrade()
+                .is_some_and(|studio| studio.read(cx).fence_origin_current(self, cx)),
+            Owner::Note(owner, slug) => owner
+                .upgrade()
+                .is_some_and(|note| note.read(cx).note_fence_current(self, slug, cx)),
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn apply(
+        &self,
+        source: &str,
+        window: &mut Window,
+        app: &mut App,
+    ) -> Result<bool, String> {
+        match &self.owner {
+            Owner::Studio(owner) => owner
+                .update(app, |studio, cx| {
+                    studio.apply_diagram_return(self, source, window, cx)
+                })
+                .unwrap_or_else(|_| Err("The original Markdown Studio is no longer open.".into())),
+            Owner::Note(owner, slug) => owner
+                .update(app, |note, cx| {
+                    note.apply_note_diagram(self, slug, source, window, cx)
+                })
+                .unwrap_or_else(|_| Err("The original Note is no longer open.".into())),
+        }
     }
     pub(in crate::gpui_frontend) fn copy(&self) -> Result<DiagramSourceCopy, DiagramDocumentError> {
         self.fence
@@ -100,7 +175,7 @@ impl Studio {
             return;
         }
         let origin = Origin {
-            studio: cx.weak_entity(),
+            owner: Owner::Studio(cx.weak_entity()),
             host: self.host,
             native,
             popout: self.popout,

@@ -135,9 +135,16 @@ impl std::fmt::Display for HotkeyReconfigurationError {
 
 impl std::error::Error for HotkeyReconfigurationError {}
 
+/// Only a checked main Settings transaction can authorize an accompanying
+/// shortcut. Local Jump Apply always carries just its Jump baseline.
+pub(crate) struct JumpPreparation {
+    pub(crate) baseline: crate::settings::JumpPreferences,
+    pub(crate) shortcut: Option<crate::settings::ShortcutEditSnapshot>,
+}
+
 enum RuntimeCommand {
     Prepare {
-        jump_baseline: Option<crate::settings::JumpPreferences>,
+        jump_baseline: Option<JumpPreparation>,
         request_id: HotkeyReconfigurationId,
         settings: Box<Settings>,
         sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
@@ -404,7 +411,7 @@ impl HotkeyReconfigurationClient {
         &self,
         settings: Settings,
         sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
-        jump_baseline: Option<crate::settings::JumpPreferences>,
+        jump_baseline: Option<JumpPreparation>,
     ) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
         let request_id = self.next_request_id()?;
         let (completion_tx, completion_rx) = mpsc::channel();
@@ -509,7 +516,7 @@ pub enum HotkeyRuntimeMessage {
 }
 
 pub struct HotkeyPreparationRequest {
-    jump_baseline: Option<crate::settings::JumpPreferences>,
+    jump_baseline: Option<JumpPreparation>,
     request_id: HotkeyReconfigurationId,
     settings: Box<Settings>,
     sequence_hotkey_bindings: Option<Vec<crate::paste_sequence::SequenceHotkeyBinding>>,
@@ -647,7 +654,11 @@ impl Drop for HotkeyCancellationRequest {
 
 impl HotkeyPreparationRequest {
     pub fn jump_baseline(&self) -> Option<&crate::settings::JumpPreferences> {
-        self.jump_baseline.as_ref()
+        self.jump_baseline.as_ref().map(|edit| &edit.baseline)
+    }
+
+    pub fn accompanying_shortcut(&self) -> Option<&crate::settings::ShortcutEditSnapshot> {
+        self.jump_baseline.as_ref()?.shortcut.as_ref()
     }
 
     pub fn request_id(&self) -> HotkeyReconfigurationId {
@@ -823,12 +834,19 @@ pub(crate) fn prepare_jump_reconfiguration(
     settings: Settings,
     baseline: crate::settings::JumpPreferences,
 ) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    prepare_jump_scope(settings, JumpPreparation { baseline, shortcut: None })
+}
+
+pub(crate) fn prepare_jump_scope(
+    settings: Settings,
+    scope: JumpPreparation,
+) -> Result<HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
     let client = client_slot()
         .read()
         .map_err(|_| HotkeyReconfigurationError::RuntimeUnavailable)?
         .clone()
         .ok_or(HotkeyReconfigurationError::RuntimeUnavailable)?;
-    client.prepare_scoped(settings, None, Some(baseline))
+    client.prepare_scoped(settings, None, Some(scope))
 }
 
 /// Requests preparation using a prospective, payload-free set of saved

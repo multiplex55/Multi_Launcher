@@ -4,12 +4,12 @@ use multi_launcher::plugins::timer_session::InboxRecord;
 
 pub(super) struct SettingsEditor {
     pub(super) draft: InboxPreferences,
-    days: Entity<InputState>,
-    maximum: Entity<InputState>,
+    pub(super) days: Entity<InputState>,
+    pub(super) maximum: Entity<InputState>,
 }
 
 impl SettingsEditor {
-    fn new(draft: InboxPreferences, window: &mut Window, cx: &mut Context<InboxView>) -> Self {
+    pub(super) fn new(draft: InboxPreferences, window: &mut Window, cx: &mut Context<InboxView>) -> Self {
         let days = cx.new(|cx| InputState::new(window, cx).default_value(draft.days().to_string()));
         let maximum =
             cx.new(|cx| InputState::new(window, cx).default_value(draft.maximum().to_string()));
@@ -63,7 +63,7 @@ fn editor_current(expected: u64, revision: u64, editing: bool, starting: bool) -
 }
 
 impl InboxView {
-    fn write_busy(&self) -> bool {
+    pub(super) fn write_busy(&self) -> bool {
         self.write_pending.is_some() || self.pending.is_some() || self.clear.is_some()
     }
 
@@ -121,6 +121,18 @@ impl InboxView {
                 .disabled(busy)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.run_record_action(mount, &todo, window, cx)
+                })),
+        );
+        let related = row.open_related();
+        controls = controls.child(
+            Button::new("inbox-open-related")
+                .small()
+                .label("Open related")
+                .disabled(busy || related.is_none())
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if let Some(receipt) = &related {
+                        view.run_related(mount, receipt, window, cx);
+                    }
                 })),
         );
         for minutes in [5, 10, 15] {
@@ -368,7 +380,8 @@ mod tests {
                 cx,
             );
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| InboxView::new(WeakEntity::new_invalid(), session.clone(), window, cx))
+                cx.new(|cx| InboxView::new(WeakEntity::new_invalid(), session.clone(), window, cx,
+                    Arc::new(RestartAdmission::default())))
             })
             .unwrap()
         });
@@ -376,6 +389,11 @@ mod tests {
         visual.update(|window, cx| {
             window.draw(cx).clear(cx);
             view.update(cx, |view, cx| {
+                assert!(view.is_current(view.mount));
+                assert!(!view.write_busy());
+                view.clear = Some(ClearConfirmation { generation: 1, target: snapshot.clear_all() });
+                assert!(view.write_busy());
+                view.clear = None;
                 view.settings = Some(SettingsEditor::new(snapshot.preferences(), window, cx));
                 view.snapshot = Some(snapshot);
                 cx.notify();
@@ -389,6 +407,11 @@ mod tests {
                 cx.notify();
             });
             window.draw(cx).clear(cx);
+            view.update(cx, |view, _| {
+                let mount = view.mount;
+                view.lifetime.retire();
+                assert!(!view.is_current(mount));
+            });
         });
         session.shutdown().unwrap();
     }

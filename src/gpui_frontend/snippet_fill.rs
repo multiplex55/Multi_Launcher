@@ -1,5 +1,6 @@
 //! Retained fields for one checked Snippet Run.
 use super::*;
+mod jump;
 use multi_launcher::plugins::snippets::SnippetInputKind;
 use multi_launcher::snippet_prompt::{PromptError, PromptSession};
 
@@ -89,6 +90,7 @@ impl Field {
 }
 
 pub(super) struct SnippetFill {
+    jump: Option<jump::PreviewJump>,
     pub open: bool,
     pub(super) pending: bool,
     pub(super) session: Option<PromptSession>,
@@ -164,7 +166,7 @@ impl SnippetFill {
         }));
         let mut view = Self { open: true, pending: false, session: Some(session), request: Some(request), preview_parent: None, owner, mount, root, return_focus,
             focus: cx.focus_handle(), copy_focus: cx.focus_handle(), cancel_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), close_focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias, has_system_variables, fields,
+            jump: None, scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias, has_system_variables, fields,
             subscriptions, preview: String::new(), preview_issues: Vec::new(), feedback: None };
         view.refresh_preview(cx);
         view
@@ -204,7 +206,7 @@ impl SnippetFill {
         let mut view = Self { open: true, pending: false, session: Some(session), request: None,
             preview_parent: Some((parent, preview_receipt)), owner, mount, root, return_focus,
             focus: cx.focus_handle(), copy_focus: cx.focus_handle(), cancel_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), close_focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias, has_system_variables, fields,
+            jump: None, scroll: ScrollHandle::new(), preview_scroll: ScrollHandle::new(), alias, has_system_variables, fields,
             subscriptions, preview: String::new(), preview_issues: Vec::new(), feedback: None };
         view.refresh_preview(cx);
         view
@@ -357,6 +359,7 @@ impl SnippetFill {
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        self.jump = None;
         let Some(session) = self.session.as_mut() else { return; };
         for field in &self.fields {
             let value = field.value(cx);
@@ -675,7 +678,8 @@ pub(super) fn render_current_frame(
 }
 
 impl Render for SnippetFill {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let publisher = self.prepare_preview_jump(window, cx);
         let mount = self.mount.clone();
         let key_mount = mount.clone();
         let standalone = self.preview_parent.is_none();
@@ -683,7 +687,7 @@ impl Render for SnippetFill {
         let close_mount = mount.clone();
         let mut panel = div().id("snippet-fill").track_focus(&self.focus).w_full().flex().flex_col()
             .flex_1().min_h_0()
-            .when(standalone, |panel| panel.key_context("SnippetFillWindow"))
+            .key_context(if standalone { "SnippetFillWindow" } else { "SnippetPreviewPrompt" })
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !key_mount.is_current() || !key_mount.matches(&view.mount) || !view.open
                     || !window.is_window_active() || window.has_active_dialog(cx)
@@ -727,7 +731,7 @@ impl Render for SnippetFill {
             .overflow_y_scroll().track_scroll(&self.scroll);
         let warning = appearance::to_hsla(palette.warning);
         let error = appearance::to_hsla(palette.error);
-        for field in &self.fields {
+        for (index, field) in self.fields.iter().enumerate() {
             let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
             let row = div().id(SharedString::from(format!("snippet-fill-field-{}", field.key)))
                 .flex().flex_col().flex_shrink_0().gap(px(10.0))
@@ -736,11 +740,12 @@ impl Render for SnippetFill {
                     .when(field.required, |labels| labels
                         .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(warning))
                         .child(Label::new("Required").id("snippet-fill-required").text_sm().text_color(warning))));
-            fields_panel = fields_panel.child(match &field.input {
-                FieldInput::Single(input) => row.child(Input::new(input).small().h(px(24.0))
-                    .bg(appearance::to_hsla(palette.window_surface)).aria_label(label).tab_index(0)),
-                FieldInput::Multi(input) => row.child(Textarea::new(input).aria_label(label).tab_index(0)),
-            });
+            let input = match &field.input {
+                FieldInput::Single(input) => Input::new(input).small().h(px(24.0))
+                    .bg(appearance::to_hsla(palette.window_surface)).aria_label(label).tab_index(0).into_any_element(),
+                FieldInput::Multi(input) => Textarea::new(input).aria_label(label).tab_index(0).into_any_element(),
+            };
+            fields_panel = fields_panel.child(row.child(self.preview_target(input, Some(index), cx)));
         }
         {
             let rule = appearance::to_hsla(palette.control_border);
@@ -775,9 +780,10 @@ impl Render for SnippetFill {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if submit_mount.is_current() && submit_mount.matches(&view.mount) { view.submit(window, cx); }
                 }))))
-            .child(Button::new("snippet-fill-cancel").when(standalone, |button| button.small().h(px(28.0)).tab_index(0).tab_stop(true)).label(if self.preview_parent.is_some() { "Return to Editor" } else { "Cancel" }).track_focus(&self.cancel_focus).disabled(self.pending)
+            .child(self.preview_target(Button::new("snippet-fill-cancel").when(standalone, |button| button.small().h(px(28.0)).tab_index(0).tab_stop(true)).label(if self.preview_parent.is_some() { "Return to Editor" } else { "Cancel" }).track_focus(&self.cancel_focus).disabled(self.pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.cancel(window, cx); }
-                }))))
+                })).into_any_element(), None, cx)))
+            .children(publisher)
     }
 }

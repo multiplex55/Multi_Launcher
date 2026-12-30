@@ -462,12 +462,15 @@ pub(super) struct FileOperationsCenterView {
     alternative: Option<(SourceNodeId, Entity<InputState>)>,
     selection_scope: Option<(Ticket, ReviewGeneration)>,
     activity_job: Option<TransferJobId>,
+    reveal_job: Option<TransferJobId>,
+    body_scroll: ScrollHandle,
     reorder_pending: bool,
 }
 
 impl FileOperationsCenterView {
     pub(super) fn focus_activity_job(&mut self, job: TransferJobId, cx: &mut Context<Self>) {
         self.activity_job = Some(job);
+        self.reveal_job = Some(job);
         cx.notify();
     }
 
@@ -484,7 +487,8 @@ impl FileOperationsCenterView {
         let view = Self {
             presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
             draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
-            focus: cx.focus_handle(), resize_focus: cx.focus_handle(), reorder_pending: false,
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(), reorder_pending: false, reveal_job: None,
+            body_scroll: ScrollHandle::new(),
         };
         view.watch_queue(cx);
         view
@@ -1181,6 +1185,7 @@ impl Render for FileOperationsCenterView {
         }));
         let mut body = div()
             .id("file-operations-body")
+            .track_scroll(&self.body_scroll)
             .flex()
             .flex_col()
             .flex_1()
@@ -1395,9 +1400,34 @@ impl Render for FileOperationsCenterView {
             if snapshot.persistence_uncertain || snapshot.newer_snapshot_incomplete {
                 body = body.child(Label::new("Transfer history persistence needs attention."));
             }
+            let reveal = self.reveal_job.take();
+            let owner = cx.weak_entity();
+            let mount = self.mount;
+            let job_row = |id| div().flex_shrink_0().when(reveal == Some(id), |row| {
+                let owner = owner.clone();
+                row.on_children_prepainted(move |bounds, window, _| {
+                    let Some(label) = bounds.into_iter().next() else { return };
+                    let owner = owner.clone();
+                    window.on_next_frame(move |window, app| {
+                        let Some(entity) = owner.upgrade() else { return };
+                        let view = entity.read(app);
+                        if view.mount != mount || view.activity_job != Some(id)
+                            || !view.owns_focus(window, app) { return; }
+                        let scroll = &view.body_scroll;
+                        let offset = scroll.offset();
+                        let y = settings_navigation::reveal_control_offset(
+                            scroll.bounds(), label, offset.y, scroll.max_offset().y,
+                        );
+                        if offset.y != y {
+                            scroll.set_offset(point(offset.x, y));
+                            window.refresh();
+                        }
+                    });
+                })
+            });
             if let Some(job) = &snapshot.active {
                 let id = job.id;
-                body = body.child(Label::new(format!("{}Active #{} · {:?} · {} / {} files", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), job.status, job.progress.completed_files, job.progress.total_files)).id(format!("active-transfer-label-{}", id.get())))
+                body = body.child(job_row(id).child(Label::new(format!("{}Active #{} · {:?} · {} / {} files", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), job.status, job.progress.completed_files, job.progress.total_files)).id(format!("active-transfer-label-{}", id.get()))))
                     .child(div().flex().gap_2()
                         .child(Button::new("pause-transfer").label("Pause")
                             .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Pause(id), cx))))
@@ -1411,7 +1441,7 @@ impl Render for FileOperationsCenterView {
                 let up = QueueMove::new(&displayed, index, MoveDirection::Up);
                 let down = QueueMove::new(&displayed, index, MoveDirection::Down);
                 let name = job.roots.first().map(|p| p.display().to_string()).unwrap_or_default();
-                body = body.child(Label::new(format!("{}#{} · {} · {}", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get())))
+                body = body.child(job_row(id).child(Label::new(format!("{}#{} · {} · {}", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get()))))
                     .child(div().flex().gap_2()
                         .child(Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
                             .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))))
@@ -1428,7 +1458,7 @@ impl Render for FileOperationsCenterView {
             }
             body = body.child(Label::new("Transfer job history"));
             for job in &snapshot.history {
-                body = body.child(Label::new(format!("{}#{} · {:?}", if self.activity_job == Some(job.id) { "▶ " } else { "" }, job.id.get(), job.status)).id(format!("history-transfer-label-{}", job.id.get())));
+                body = body.child(job_row(job.id).child(Label::new(format!("{}#{} · {:?}", if self.activity_job == Some(job.id) { "▶ " } else { "" }, job.id.get(), job.status)).id(format!("history-transfer-label-{}", job.id.get()))));
             }
         }
         let history_busy = self.history.busy();
@@ -1573,7 +1603,77 @@ impl Render for FileOperationsCenterView {
     }
 }
 
+fn related_transfer<'a, T>(
+    requested: u64,
+    active: Option<&'a T>,
+    queued: &'a [T],
+    history: &'a [T],
+    id: impl Fn(&T) -> u64,
+) -> Option<&'a T> {
+    active.into_iter().chain(queued).chain(history).find(|entry| id(entry) == requested)
+}
+
 impl RootWindow {
+    fn inbox_transfer_target(&self, job: u64, cx: &App) -> Option<TransferJobId> {
+        if self.restart_admission.is_fenced()
+            || self.file_operations_retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid))
+        {
+            return None;
+        }
+        let popup = self.file_operations_popup.is_some();
+        if let Some(entity) = &self.file_operations_center_view {
+            let view = entity.read(cx);
+            if view.close_blocked() || view.draft.pending.is_some() || view.reorder_pending
+                || (view.open() && (!view.installed(self) || view.popout() != popup))
+                || (popup && !view.open())
+            {
+                return None;
+            }
+        } else if popup {
+            return None;
+        }
+        let snapshot = self.transfer_jobs.lock().ok()?.snapshot();
+        related_transfer(job, snapshot.active.as_ref(), &snapshot.queued, &snapshot.history,
+            |entry| entry.id.get()).map(|entry| entry.id)
+    }
+
+    pub(super) fn open_inbox_transfer(
+        &mut self,
+        job: u64,
+        origin: notification_inbox::related::Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !origin.current(self, cx) || window.has_active_prompt() || window.has_active_dialog(cx)
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+        {
+            return false;
+        }
+        let Some(id) = self.inbox_transfer_target(job, cx) else { return false };
+        if self.file_operations_popup.is_some() {
+            return self.reveal_hosted_popup_if::<FileOperationsCenterView>(
+                window, cx,
+                move |root, cx| origin.current(root, cx) && root.inbox_transfer_target(job, cx) == Some(id),
+                move |view, window, cx| {
+                    if !window.has_active_prompt() {
+                        view.focus_activity_job(id, cx);
+                        view.focus(window, cx);
+                    }
+                },
+            );
+        }
+        self.open_file_operations_center_view(None, window, cx);
+        let Some(entity) = self.file_operations_center_view.clone() else { return false };
+        let view = entity.read(cx);
+        if !view.attached() || !view.owns_focus(window, cx)
+            || self.inbox_transfer_target(job, cx) != Some(id)
+        {
+            return false;
+        }
+        entity.update(cx, |view, cx| view.focus_activity_job(id, cx));
+        true
+    }
+
     pub(super) fn sync_operations_mount(&mut self, cx: &App) -> bool {
         let Some(entity) = &self.file_operations_center_view else { return false; };
         let view = entity.read(cx);
@@ -2018,6 +2118,19 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inbox_transfer_resolves_only_exact_live_or_retained_job_ids() {
+        let resolve = |job| super::related_transfer(job, Some(&17u64), &[29, 38], &[41, 55], |id| *id).copied();
+        for job in [17, 29, 38, 41, 55] {
+            assert_eq!(resolve(job), Some(job));
+        }
+        for expired in [0, 1, 16, 42, u64::MAX] {
+            assert_eq!(resolve(expired), None);
+        }
+        assert_eq!(super::related_transfer(17, None, &[], &[17], |id| *id), Some(&17));
+        assert_eq!(super::related_transfer(17, None, &[], &[], |id| *id), None);
+    }
+
     #[test]
     fn downloads_transfer_replaces_only_admitted_draft_with_explicit_operation() {
         use super::{ActionKind, Draft};

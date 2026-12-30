@@ -18,6 +18,12 @@ fn row_element_ids(operation_id: u64) -> (String, String) {
     (format!("activity-row-{operation_id}"), format!("activity-row-label-{operation_id}"))
 }
 
+fn inbox_filter(snapshot: &ActivitySnapshot, id: u64, generation: u64) -> Option<&'static str> {
+    snapshot.rows.iter().find(|row| {
+        row.key.operation_id().get() == id && row.key.incarnation().get() == generation
+    }).map(|row| row.operation.label())
+}
+
 fn matches_filter(row: &ActivityRow, needle: &str) -> bool {
     let needle = needle.trim().to_ascii_lowercase();
     let resources = row.resources;
@@ -464,6 +470,24 @@ impl ActivityView {
 }
 
 impl RootWindow {
+    pub(super) fn open_inbox_activity(
+        &mut self, id: u64, generation: u64, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if self.restart_admission.is_fenced() { return false; }
+        let Some(label) = inbox_filter(&self.activity_center.snapshot(), id, generation) else {
+            return false;
+        };
+        self.open_activity(window.focused(cx), window, cx);
+        let Some(view) = self.activity_view.as_ref() else { return false; };
+        view.update(cx, |view, cx| {
+            if !view.open { return false; }
+            view.filter.update(cx, |input, cx| input.set_value(label, window, cx));
+            view.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+            true
+        })
+    }
+
     pub(super) fn open_activity(&mut self, origin: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() { return; }
         let view = if let Some(view) = &self.activity_view { view.clone() } else {
@@ -626,6 +650,21 @@ mod tests {
         assert!(!super::action_edge_current(3, 3, false, true, true));
         assert!(!super::action_edge_current(3, 3, true, false, true));
         assert!(!super::action_edge_current(3, 3, true, true, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn inbox_activity_requires_exact_operation_and_incarnation() {
+        use multi_launcher::activity::{ActivityCenter, ActivityIncarnation, ActivityOperation,
+            ActivityOwner, ActivitySlot};
+        let center = ActivityCenter::new();
+        let active = center.start(ActivityOwner::Table, ActivitySlot::Primary,
+            ActivityIncarnation::new(17), ActivityOperation::ParseTable).unwrap();
+        let id = active.key().operation_id().get();
+        let snapshot = center.snapshot();
+        assert_eq!(super::inbox_filter(&snapshot, id, 17), Some(ActivityOperation::ParseTable.label()));
+        assert_eq!(super::inbox_filter(&snapshot, id, 18), None);
+        assert_eq!(super::inbox_filter(&snapshot, id.wrapping_add(1), 17), None);
+        assert_eq!(super::inbox_filter(&Default::default(), id, 17), None);
     }
 
     #[::core::prelude::v1::test]

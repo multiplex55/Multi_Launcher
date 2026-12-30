@@ -29,6 +29,14 @@ struct Stamp {
     controls: u64,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct JumpState {
+    stamp: Stamp,
+    filter: SharedString,
+    width: u32,
+    depth: usize,
+}
+
 #[derive(Clone)]
 struct MoveStamp {
     layout: Stamp,
@@ -1022,10 +1030,20 @@ impl NoteEditor {
         });
     }
 
+    pub(super) fn outline_jump_state(&self, cx: &App) -> Option<JumpState> {
+        (self.settings.outline_sidebar_enabled && self.outline.open).then(|| JumpState {
+            stamp: self.outline_stamp(cx),
+            filter: self.outline.inputs.fields[FILTER].read(cx).value(),
+            width: self.outline.width.to_bits(),
+            depth: self.settings.max_outline_depth,
+        })
+    }
+
     #[inline(never)]
     pub(super) fn with_outline(
         &mut self,
         content: Div,
+        frame: &mut details::DetailsFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1112,7 +1130,7 @@ impl NoteEditor {
                         },
                     ))
                 })
-                .child(
+                .child(frame.navigation(
                     Button::new(("note-outline-heading", range.start as u64))
                         .label(heading.title.clone())
                         .accessibility_label(format!("Heading {}", heading.title))
@@ -1169,7 +1187,11 @@ impl NoteEditor {
                                 );
                             }
                         })),
-                );
+                    jump::Control::Heading(start),
+                    &format!("Heading {}", heading.title),
+                    focus,
+                    cx,
+                ));
             if allow_moves {
                 row = row.on_drag(
                     HeadingDrag {
@@ -1257,9 +1279,21 @@ impl NoteEditor {
                     .gap_2()
                     .items_center()
                     .child(Label::new("Outline"))
-                    .child(self.render_outline_width(stamp, blocked, cx)),
+                    .child(frame.navigation(
+                        self.render_outline_width(stamp, blocked, cx),
+                        jump::Control::Width,
+                        "Outline width",
+                        self.outline.inputs.fields[WIDTH].focus_handle(cx),
+                        cx,
+                    )),
             )
-            .child(filter)
+            .child(frame.navigation(
+                filter,
+                jump::Control::Filter,
+                "Filter outline",
+                self.outline.inputs.fields[FILTER].focus_handle(cx),
+                cx,
+            ))
             .child(moves)
             .child(rows);
         div()
@@ -1725,6 +1759,24 @@ mod tests {
         assert_eq!(bounded_width(" 119 "), Some(120.));
         assert_eq!(bounded_width("365"), Some(360.));
         assert_eq!(bounded_width("NaN"), None);
+    }
+
+    #[test]
+    fn outline_jump_retires_after_filter_depth_or_width_changes() {
+        let state = |filter: &'static str, width: f32, depth| super::JumpState {
+            stamp: Stamp {
+                source: 1, fold: 2, parse: 3, presentation: 4,
+                window: WindowId::from(5), mode: NoteViewMode::Split, controls: 0,
+            },
+            filter: filter.into(),
+            width: width.to_bits(),
+            depth,
+        };
+        let issued = state("a", 220., 4);
+        assert!(issued == state("a", 220., 4));
+        assert!(issued != state("ab", 220., 4));
+        assert!(issued != state("a", 220., 2));
+        assert!(issued != state("a", 180., 4));
     }
 
     #[test]

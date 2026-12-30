@@ -1,6 +1,10 @@
 //! Retained existing-note editor and checked canonical open/save.
 #[path = "note_editor_find.rs"]
 mod find;
+#[path = "note_editor_jump.rs"]
+mod jump;
+#[path = "note_editor_fence.rs"]
+mod fence;
 #[path = "note_editor_sections.rs"]
 mod sections;
 #[path = "note_editor_outline.rs"]
@@ -1206,6 +1210,7 @@ pub(super) struct NoteEditor {
     preview_source: SharedString,
     preview_source_map: image_upload::PreviewSourceMap,
     preview_tasks: Arc<tasks::TaskMarkers>,
+    diagram_cards: fence::Cards,
     preview_ready: bool,
     _preview_observer: Subscription,
     link_revision: Arc<AtomicU64>,
@@ -2617,6 +2622,7 @@ impl NoteEditor {
             preview_source,
             preview_source_map,
             preview_tasks,
+            diagram_cards: fence::Cards::default(),
             preview_ready,
             _preview_observer: preview_observer,
             link_revision,
@@ -4779,7 +4785,7 @@ impl NoteEditor {
             ).absolute().inset_0());
         }
         panel = panel.child(toolbar);
-        if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
+        if let Some(find) = self.find_panel(frame, cx) { panel = panel.child(find); }
         panel
     }
 
@@ -5164,6 +5170,7 @@ impl Render for NoteEditor {
                         });
                     });
                 let text = self.preview_quote_cards(text, render_ready, cx);
+                let diagrams = self.note_diagram_cards(render_ready, cx);
                 content = content.child(frame.preview(
                     div()
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))
@@ -5172,7 +5179,8 @@ impl Render for NoteEditor {
                         .min_h(px(0.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
-                        .child(self.with_preview_tasks(text, cx)),
+                        .child(self.with_preview_tasks(text, cx))
+                        .children(diagrams),
                     self.preview.read(cx).focus_handle().clone(), cx,
                 ));
             }
@@ -5184,7 +5192,7 @@ impl Render for NoteEditor {
                 .flex_1()
                 .min_h(px(52.0))
                 .min_w(px(0.0))
-                .child(self.with_outline(content, window, cx)),
+                .child(self.with_outline(content, &mut frame, window, cx)),
         );
         if self.body.read(cx).value().len() > 128 * 1024 {
             panel = panel.child(Label::new("Preview shows the beginning of this note."));

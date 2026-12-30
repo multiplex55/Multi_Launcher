@@ -4,8 +4,15 @@ use gpui_kit::base::input::EditHistoryTag;
 use multi_launcher::plugins::note::find::{NoteFindState, NoteReplacementOutcome};
 use std::ops::Range;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FindAction { Previous, Next, ToggleReplace, ReplaceCurrent, ReplaceAll, Reveal, Close }
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum FindAction { Previous, Next, ToggleReplace, ReplaceCurrent, ReplaceAll, Reveal, Close }
+
+#[derive(PartialEq, Eq)]
+pub(super) struct JumpState {
+    receipt: PreviewFindReceipt,
+    replace_open: bool,
+    input: SharedString,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Receipt {
@@ -491,7 +498,15 @@ impl NoteEditor {
             });
         });
     }
-    pub(super) fn find_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn find_jump_state(&self, cx: &App) -> Option<JumpState> {
+        self.find.model.is_open().then(|| JumpState {
+            receipt: self.preview_find_key(cx),
+            replace_open: self.find.replace_open,
+            input: self.find.query.read(cx).value(),
+        })
+    }
+
+    pub(super) fn find_panel(&mut self, frame: &mut details::DetailsFrame, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.find.model.is_open() { return None; }
         self.sync_find_preview(cx);
         let source = self.body.read(cx).value();
@@ -501,17 +516,28 @@ impl NoteEditor {
         let blocked = self.pending || self.transition_pending || self.decision.is_some();
         let mut first = div().flex().flex_wrap().gap_1().items_center()
             .child(Label::new("Find"))
-            .child(div().w(px(220.)).flex_shrink_0().child(
+            .child(div().w(px(220.)).flex_shrink_0().child(frame.navigation(
                 Input::new(&self.find.query).small().readonly(blocked).aria_label("Find note text"),
-            ))
+                jump::Control::Query, "Find query", self.find.query.focus_handle(cx), cx,
+            )))
             .child(Label::new(format!("{current}/{count}")));
-        let mut second = div().flex().flex_wrap().gap_1().items_center()
-            .child(div().w(px(180.)).flex_shrink_0().child(
-                Input::new(&self.find.replacement).small().readonly(blocked).aria_label("Replace note text"),
-            ));
+        let mut second = div().flex().flex_wrap().gap_1().items_center();
         let mut notice = None;
         let reveal_notice = self.find.preview_match.as_ref().and_then(PreviewMatch::reveal_in_edit_notice);
-        for (index, action, label) in [(0, FindAction::Previous, "Prev"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close"), (5, FindAction::ToggleReplace, "Replace"), (6, FindAction::Reveal, "Reveal in Edit")] {
+        for (index, action, label) in [(0, FindAction::Previous, "Prev"), (1, FindAction::Next, "Next"), (4, FindAction::Close, "Close"), (5, FindAction::ToggleReplace, "Replace"), (2, FindAction::ReplaceCurrent, "Replace"), (3, FindAction::ReplaceAll, "Replace All"), (6, FindAction::Reveal, "Reveal in Edit")] {
+            if !self.find.replace_open && matches!(action, FindAction::ReplaceCurrent | FindAction::ReplaceAll)
+                || action == FindAction::Reveal && reveal_notice.is_none() {
+                continue;
+            }
+            if action == FindAction::ReplaceCurrent {
+                second = second.child(div().w(px(180.)).flex_shrink_0().child(frame.navigation(
+                    Input::new(&self.find.replacement).small().readonly(blocked).aria_label("Replace note text"),
+                    jump::Control::Replacement, "Replacement text", self.find.replacement.focus_handle(cx), cx,
+                )));
+            }
+            let disabled = blocked
+                || (matches!(action, FindAction::Previous | FindAction::Next | FindAction::ReplaceAll) && count == 0)
+                || (action == FindAction::ReplaceCurrent && current == 0);
             let captured = receipt.clone();
             let reveal = if action == FindAction::Reveal {
                 self.find.preview_match.as_ref().map(|status| status.receipt().clone())
@@ -522,9 +548,7 @@ impl NoteEditor {
                 } else { label })
                 .small()
                 .when(action == FindAction::ToggleReplace, |button| button.ghost().accessibility_label("Replace"))
-                .track_focus(&self.find.controls[index]).tab_stop(true).disabled(blocked
-                    || (matches!(action, FindAction::Previous | FindAction::Next | FindAction::ReplaceAll) && count == 0)
-                    || (action == FindAction::ReplaceCurrent && current == 0))
+                .track_focus(&self.find.controls[index]).tab_stop(true).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if action != FindAction::Reveal || reveal.as_ref().is_some_and(|issued| {
                         *issued == view.preview_find_key(cx) && view.find.preview_match.as_ref().is_some_and(|status| {
@@ -534,6 +558,11 @@ impl NoteEditor {
                         view.find_action(&captured, action, window, cx);
                     }
                 }));
+            let button = if disabled {
+                button.into_any_element()
+            } else {
+                frame.navigation(button, jump::Control::Find(action), action.jump_label(), self.find.controls[index].clone(), cx)
+            };
             match action {
                 FindAction::ReplaceCurrent | FindAction::ReplaceAll => second = second.child(button),
                 FindAction::Reveal => if let Some(message) = reveal_notice {
@@ -661,6 +690,18 @@ mod tests {
         let body = reach("repeated", 0);
         assert_eq!(callout_quote_for_match(&body, None, &map, |_| true), None);
         assert_eq!(callout_quote_for_match(&body, map.project(body.clone()).as_ref(), &map, |_| true), Some(first));
+    }
+
+    #[test]
+    fn find_jump_retires_when_replace_visibility_or_query_changes() {
+        let state = |replace_open, input: &'static str| super::JumpState {
+            receipt: PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, parse_revision: 4, fold_revision: 5, content: 6, query: 7, navigation: 8 },
+            replace_open,
+            input: input.into(),
+        };
+        assert!(state(false, "one") == state(false, "one"));
+        assert!(state(false, "one") != state(true, "one"));
+        assert!(state(true, "one") != state(true, "two"));
     }
 
     #[test]

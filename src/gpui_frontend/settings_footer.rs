@@ -142,13 +142,61 @@ fn terminal_route(
         .map_err(SaveError::Store)
 }
 
-fn select_route<T>(shortcut: Option<T>, jump: Option<T>) -> Result<Option<T>, String> {
-    match (shortcut, jump) {
-        (Some(_), Some(_)) => {
-            Err("Save Hotkeys or Jump preferences separately first. No settings were saved.".into())
-        }
-        (shortcut, jump) => Ok(shortcut.or(jump)),
-    }
+fn select_route(
+    shortcut: Option<RoutePlan>,
+    jump: Option<RoutePlan>,
+) -> Result<Option<RoutePlan>, String> {
+    let (shortcut, jump) = match (shortcut, jump) {
+        (Some(shortcut), Some(jump)) => (shortcut, jump),
+        (shortcut, jump) => return Ok(shortcut.or(jump)),
+    };
+    let (MainRouteEdit::Shortcut(row, value), MainRouteEdit::Jump(before, desired)) =
+        (shortcut.edit, jump.edit)
+    else {
+        return Err("The shortcut editors no longer match this Save.".into());
+    };
+    // One ticket owns both sections. Verify both projections before delivering
+    // either terminal callback, including when only one section lost its mount.
+    Ok(Some(RoutePlan {
+        edit: MainRouteEdit::ShortcutAndJump {
+            shortcut: (row, value),
+            jump: (before, desired),
+        },
+        freeze: Box::new(move |token, app| {
+            (shortcut.freeze)(token, app);
+            (jump.freeze)(token, app);
+        }),
+        current: Box::new(move |id, app| {
+            (shortcut.current)(id, app) && (jump.current)(id, app)
+        }),
+        verify: Box::new(move |snapshot, generation, app| {
+            let MainRouteSnapshot::ShortcutAndJump(row, preferences) = snapshot else {
+                return false;
+            };
+            (shortcut.verify)(&MainRouteSnapshot::Shortcut(row.clone()), generation, app)
+                && (jump.verify)(&MainRouteSnapshot::Jump(preferences.clone()), generation, app)
+        }),
+        reconcile: Box::new(move |message, app| {
+            (shortcut.reconcile)(message, app);
+            (jump.reconcile)(message, app);
+        }),
+        settle: Box::new(move |id, result, app| {
+            let (row, preferences) = match result {
+                Ok(MainRouteSnapshot::ShortcutAndJump(row, preferences)) => (
+                    Ok(MainRouteSnapshot::Shortcut(row)),
+                    Ok(MainRouteSnapshot::Jump(preferences)),
+                ),
+                other => {
+                    let error = other.err().unwrap_or_else(|| {
+                        SaveError::CommittedUnverified("Incomplete shortcut and Jump receipt.".into())
+                    });
+                    (Err(error.clone()), Err(error))
+                }
+            };
+            (shortcut.settle)(id, row, app);
+            (jump.settle)(id, preferences, app);
+        }),
+    }))
 }
 
 /// These editors retain raw baseline information that cannot be reconstructed
@@ -812,8 +860,53 @@ mod tests {
 
     #[test]
     fn settings_footer_route_requires_one_listener_and_preserves_uncertainty() {
-        assert!(super::select_route(Some(true), Some(false)).is_err());
-        assert_eq!(super::select_route(None, Some(false)), Ok(Some(false)));
+        use super::{MainRouteEdit, MainRouteSnapshot, RoutePlan, select_route};
+        use multi_launcher::settings::{JumpPreferences, Settings};
+        use std::{cell::Cell, rc::Rc};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"hotkey":"F2","paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#).unwrap();
+        let row = Settings::shortcut_edit_snapshots(&path).unwrap()[0].clone();
+        let preferences = Settings::jump_preferences_snapshot(&path).unwrap();
+        let shortcut = MainRouteEdit::Shortcut(row.clone(), Some("Ctrl+F9".into()));
+        let jump = MainRouteEdit::Jump(preferences.clone(),
+            JumpPreferences::parse(true, "Shift+Space", "QWER").unwrap());
+        let delivered = Rc::new(Cell::new(0_u8));
+        let plan = |edit, bit| {
+            let delivered = delivered.clone();
+            RoutePlan {
+                edit,
+                freeze: Box::new(|_, _| {}),
+                current: Box::new(move |id, _| id == 11 || bit == 1),
+                verify: Box::new(move |snapshot, generation, _| generation == 5 && matches!(
+                    (bit, snapshot), (1, MainRouteSnapshot::Shortcut(_)) | (2, MainRouteSnapshot::Jump(_))
+                )),
+                reconcile: Box::new(|_, _| {}),
+                settle: Box::new(move |id, result, _| {
+                    assert_eq!(id, 11);
+                    assert!(matches!(result, Err(SaveError::CommittedUnverified(_))));
+                    delivered.set(delivered.get() | bit);
+                }),
+            }
+        };
+        assert!(select_route(Some(plan(jump.clone(), 2)), Some(plan(shortcut.clone(), 1))).is_err());
+        assert!(matches!(select_route(None, Some(plan(jump.clone(), 2))).unwrap().unwrap().edit,
+            MainRouteEdit::Jump(..)));
+        let combined = select_route(Some(plan(shortcut, 1)), Some(plan(jump, 2))).unwrap().unwrap();
+        assert!(matches!(combined.edit, MainRouteEdit::ShortcutAndJump { .. }));
+        let app = gpui_test::TestAppContext::single();
+        app.update(|cx| {
+            assert!((combined.current)(11, cx));
+            assert!(!(combined.current)(12, cx));
+            let both = MainRouteSnapshot::ShortcutAndJump(row.clone(), preferences);
+            assert!((combined.verify)(&both, 5, cx));
+            assert!(!(combined.verify)(&both, 4, cx));
+            let incomplete = MainRouteSnapshot::Shortcut(row);
+            assert!(!(combined.verify)(&incomplete, 5, cx));
+            (combined.settle)(11, Ok(incomplete), cx);
+        });
+        assert_eq!(delivered.get(), 3);
         assert!(matches!(
             super::terminal_route(Err("rejected".into()), false),
             Err(SaveError::Store(message)) if message == "rejected"

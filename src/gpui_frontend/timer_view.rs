@@ -1784,6 +1784,11 @@ impl Render for TimerView {
     }
 }
 
+pub(super) enum TimerOpenOrigin {
+    Gesture((gesture_query::GestureTimerGuidedReceipt, utility_host::ColdUtilityOrigin)),
+    Inbox(super::notification_inbox::related::Origin),
+}
+
 impl RootWindow {
     pub(super) fn show_timer_checked(
         &mut self,
@@ -1975,17 +1980,22 @@ impl RootWindow {
         let Some(_permit) = self.restart_admission.admit() else { return; };
         if self.root_visibility.claim_without_visibility_request(|| self.root_visibility.is_current(revision, true)
             && receipt.claim_admitted(&self.root_visibility)) != Some(true) { return; }
-        self.open_timer_with_gesture(receipt.kind() == GuidedOpen::Alarm, Some((receipt, origin)), window, cx);
+        self.open_timer_from(receipt.kind() == GuidedOpen::Alarm, Some(TimerOpenOrigin::Gesture((receipt, origin))), window, cx);
     }
 
     pub(super) fn open_timer_checked(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.open_timer_with_gesture(alarm, None, window, cx)
+        self.open_timer_from(alarm, None, window, cx)
     }
 
-    fn open_timer_with_gesture(&mut self, alarm: bool,
-        gesture: Option<(gesture_query::GestureTimerGuidedReceipt, utility_host::ColdUtilityOrigin)>,
+    pub(super) fn open_inbox_timer(&mut self, alarm: bool, origin: super::notification_inbox::related::Origin,
         window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some((receipt, origin)) = gesture.as_ref() {
+        self.open_timer_from(alarm, Some(TimerOpenOrigin::Inbox(origin)), window, cx)
+    }
+
+    fn open_timer_from(&mut self, alarm: bool,
+        owner: Option<TimerOpenOrigin>,
+        window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(TimerOpenOrigin::Gesture((receipt, origin))) = owner.as_ref() {
             let modal = window.has_active_dialog(cx);
             if !receipt.source_current(self, origin, window, cx, modal) || self.timer_busy.load(Ordering::Acquire) { return false; }
             if let Some(view) = self.timer_view.as_ref() {
@@ -2034,7 +2044,7 @@ impl RootWindow {
                         source_native,
                         host_visibility_revision,
                         alarm,
-                        gesture,
+                        owner,
                         cx,
                     );
                 }

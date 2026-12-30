@@ -2673,6 +2673,7 @@ impl QuickNotesView {
         }
         let Some(native) = self.native else { return; };
         note_templates::open(
+            self.jump.core.controller.fresh(),
             note_templates::Origin {
                 native,
                 visibility: self.visibility.clone(),

@@ -40,6 +40,7 @@ struct Form {
     mounted: bool,
     alias: Entity<InputState>,
     url: Option<Entity<InputState>>,
+    _url_change: Option<Subscription>,
     initial_alias: String,
     scroll: ScrollHandle,
     owner_focus: FocusHandle,
@@ -88,6 +89,13 @@ impl Form {
             || self.pane_focus.contains_focused(window, cx)
             || self.close_focus.contains_focused(window, cx)
             || self.resize_focus.contains_focused(window, cx)
+    }
+
+    fn composing(&self, window: &mut Window, cx: &mut Context<RootWindow>) -> bool {
+        self.url.iter().chain([&self.alias]).any(|field| {
+            field.focus_handle(cx).is_focused(window)
+                && field.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+        })
     }
 
     fn focus_default(&self, window: &mut Window, cx: &mut Context<RootWindow>) {
@@ -146,6 +154,7 @@ impl State {
                 mounted: false,
                 alias,
                 url: None,
+                _url_change: None,
                 initial_alias,
                 scroll: ScrollHandle::new(),
                 owner_focus: cx.focus_handle(),
@@ -187,6 +196,7 @@ impl State {
                 mounted: false,
                 alias,
                 url,
+                _url_change: None,
                 initial_alias,
                 scroll: ScrollHandle::new(),
                 owner_focus: cx.focus_handle(),
@@ -311,8 +321,38 @@ impl RootWindow {
         cx.notify();
     }
 
+    pub(super) fn retry_folder_alias_form(&mut self, serial: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(form) = self.folder_bookmark_forms.form.as_ref() else { return false };
+        if !retryable_alias_draft(form.serial, serial, form.mounted, form.mount_receipt.is_current())
+            || !matches!(form.source, FormSource::Folder { .. })
+            || self.has_competing_authoring_owner(window, cx)
+        {
+            return false;
+        }
+        // Keep the input and the original projection together. Replacing the
+        // entry's alias with the draft would invalidate the checked write.
+        let ticket = self.folder_bookmark_forms.attach_current();
+        self.floating_workspace.mount(ticket.key, ticket.mount);
+        self.seed_attached_utility_size(ticket.key, cx);
+        self.folder_bookmark_forms.focus_default(ticket, window, cx);
+        true
+    }
+
     pub(super) fn open_bookmark_form(&mut self, receipt: bookmark_authoring::Receipt, entry: BookmarkEntry, alias: Option<String>, review: bookmark_authoring::Review, window: &mut Window, cx: &mut Context<Self>) {
         let ticket = self.folder_bookmark_forms.open_bookmark(receipt, entry, alias, review, window, cx);
+        if let Some(form) = self.folder_bookmark_forms.form.as_mut()
+            && let Some(url) = &form.url
+        {
+            form._url_change = Some(cx.subscribe(url, move |root, source, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && root.folder_bookmark_forms.form_for_ticket(ticket)
+                        .is_some_and(|form| form.url.as_ref() == Some(&source))
+                    && root.bookmark_authoring.url_edited(ticket.serial, source.read(cx).value().as_str())
+                {
+                    cx.notify();
+                }
+            }));
+        }
         self.floating_workspace.mount(ticket.key, ticket.mount);
         self.seed_attached_utility_size(ticket.key, cx);
         self.folder_bookmark_forms.focus_default(ticket, window, cx);
@@ -320,6 +360,9 @@ impl RootWindow {
     }
 
     pub(super) fn cancel_folder_bookmark_form(&mut self, ticket: FormTicket, escape: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if escape && (window.has_active_prompt() || self.has_competing_authoring_owner(window, cx)
+            || self.folder_bookmark_forms.form_for_ticket(ticket)
+                .is_some_and(|form| form.composing(window, cx))) { return false; }
         if !self.floating_workspace.is_mounted(ticket.key, ticket.mount)
             || !self.folder_bookmark_forms.is_ticket_current(ticket)
             || !self.folder_bookmark_forms.owns_focus(ticket, window, cx)
@@ -384,6 +427,11 @@ impl RootWindow {
     }
 
     fn submit_folder_bookmark_form(&mut self, ticket: FormTicket, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_prompt() || self.has_competing_authoring_owner(window, cx)
+            || self.folder_bookmark_forms.form_for_ticket(ticket).is_some_and(|form| form.composing(window, cx))
+        {
+            return;
+        }
         let focused = self.folder_bookmark_forms.owns_focus(ticket, window, cx);
         let mounted = self.floating_workspace.is_mounted(ticket.key, ticket.mount)
             && self.folder_bookmark_forms.is_ticket_current(ticket);
@@ -402,14 +450,6 @@ impl RootWindow {
                 }
                 return;
             }
-            if window.has_active_dialog(cx)
-                || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                || context_stack_has_primary(&window.context_stack(), "AlertDialog")
-            {
-                self.folder_authoring.set_feedback("Folder selection changed. Cancel and reopen it from current Search results.");
-                cx.notify();
-                return;
-            }
             let displayed = alias_input.read(cx).value().to_string();
             let alias = retained_folder_alias(&displayed, &initial_alias, entry.alias.as_deref().unwrap_or_default());
             self.commit_folder_review(receipt, entry, folder_authoring::Review::Alias, alias, Some(ticket), window, cx);
@@ -426,21 +466,14 @@ impl RootWindow {
             }
             return;
         }
-        if window.has_active_dialog(cx)
-            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
-            || context_stack_has_primary(&window.context_stack(), "AlertDialog")
-        {
-            self.bookmark_authoring.set_feedback("Bookmark selection changed. Cancel and reopen it from current Search results.");
-            cx.notify();
-            return;
-        }
         let displayed = form.alias.read(cx).value().to_string();
         let alias = bookmark_authoring::retained_alias(&displayed, &form.initial_alias, authored_alias);
         let mut selected = entry.clone();
         if matches!(review, bookmark_authoring::Review::Add) {
             selected.url = form.url.as_ref().map(|url| url.read(cx).value().to_string()).unwrap_or_default();
             if selected.url.trim().is_empty() {
-                self.bookmark_authoring.set_feedback("URL required.");
+                form.focus_default(window, cx);
+                self.bookmark_authoring.require_url();
                 cx.notify();
                 return;
             }
@@ -597,6 +630,13 @@ impl RootWindow {
             _ => None,
         };
         let capture_key = cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if !matches!(event.keystroke.key.as_str(), "enter" | "escape")
+                || window.default_prevented() || window.has_active_prompt()
+                || root.has_competing_authoring_owner(window, cx)
+                || root.folder_bookmark_forms.form_for_ticket(ticket).is_some_and(|form| form.composing(window, cx))
+            {
+                return;
+            }
             if event.keystroke.key == "enter"
                 && event.keystroke.modifiers == Modifiers::default()
                 && bookmark_alias_focus.as_ref().is_some_and(|focus| focus.is_focused(window))
@@ -711,11 +751,23 @@ mod tests {
     }
 
     #[test]
+    fn folder_alias_retry_requires_the_original_unmounted_draft() {
+        assert!(super::retryable_alias_draft(7, 7, false, true));
+        assert!(!super::retryable_alias_draft(7, 8, false, true));
+        assert!(!super::retryable_alias_draft(7, 7, true, true));
+        assert!(!super::retryable_alias_draft(7, 7, false, false));
+    }
+
+    #[test]
     fn unchanged_folder_alias_keeps_raw_legacy_value_including_blank() {
         assert_eq!(retained_folder_alias("shown", "shown", " raw\r\n"), " raw\r\n");
         assert_eq!(retained_folder_alias("", "", ""), "");
         assert_eq!(retained_folder_alias("edited", "shown", " raw "), "edited");
     }
+}
+
+fn retryable_alias_draft(original: u64, completed: u64, mounted: bool, current: bool) -> bool {
+    original == completed && !mounted && current
 }
 
 fn submission_ticket_is_current(mount: bool, serial: bool, focused: bool, owner_current: bool) -> bool {

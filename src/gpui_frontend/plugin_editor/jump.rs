@@ -82,8 +82,7 @@ impl PluginEditorView {
             || !self.mount.is_current()
             || self.native_pending(cx)
             || (!self.popout && self.attached_collapsed)
-            || root.plugin_membership_pending.is_some()
-            || root.plugin_membership_uncertain
+            || !builtin_authoring_current(root)
             || !root.search_jump_mode.enabled()
         {
             return None;

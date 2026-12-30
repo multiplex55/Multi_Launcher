@@ -77,16 +77,18 @@ impl Editor {
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
+        let disabled = disabled || self.rehosting;
+        let jump = self.system_bindings(token, &slot.widget, disabled);
         let mut panel = div().id("dashboard-stopwatch-properties").flex().flex_col().gap_1()
             .child(Label::new("Settings"))
             .child(Label::new("Widget: stopwatch"))
-            .child(Button::new("dashboard-stopwatch-reset").small().label("Reset to defaults")
-                .disabled(disabled || self.rehosting)
+            .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-stopwatch-reset").small().label("Reset to defaults")
+                .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
                         view.reset_stopwatch_properties(token, window, cx);
                     }
-                })));
+                })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid Stopwatch settings.")).into_any_element());
         };
@@ -113,8 +115,8 @@ impl Editor {
         )));
         for (index, (label, interval, mode, throttle, manual)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(Button::new(SharedString::from(format!("stopwatch-property-{index}")))
-                .label(label).small().disabled(disabled || self.rehosting)
+            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("stopwatch-property-{index}")))
+                .label(label).small().disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected == Some(token) && view.mount_is_current(&mount)
                         && view.revision == revision && view.current(window, cx)
@@ -122,7 +124,7 @@ impl Editor {
                     {
                         view.set_stopwatch_property(token, StopwatchProperty::Edit { interval, mode, throttle, manual }, cx);
                     }
-                })));
+                })), cx));
         }
         Some(panel.into_any_element())
     }

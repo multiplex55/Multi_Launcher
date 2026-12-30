@@ -404,6 +404,18 @@ impl RootWindow {
                             root.external_owner_is_current(receipt.focus.as_ref(), window, cx)
                         })
                         && !window.has_active_dialog(cx);
+                    if let Err(error) = &result
+                        && matches!(review, Review::Alias)
+                        && current && !window.has_active_prompt()
+                        && feedback_lease.load(Ordering::Acquire)
+                        && root.folder_receipt_current(&receipt, window, cx)
+                        && root.folder_authoring.begin_review(serial)
+                        && root.retry_folder_alias_form(serial, window, cx)
+                    {
+                        root.folder_authoring.set_feedback(format!("Folder operation failed: {error:#}"));
+                        cx.notify();
+                        return;
+                    }
                     if root.finish_folder_authoring(serial) {
                         match result {
                             Ok(Some(completion)) => root.finish_folder_completion(
@@ -439,6 +451,23 @@ impl RootWindow {
 mod tests {
     use super::{State, refresh_folder_query};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[test]
+    fn failed_folder_alias_can_retry_only_on_the_same_live_review() {
+        let mut state = State::default();
+        let serial = state.begin().unwrap();
+        assert!(state.begin_review(serial));
+        assert!(state.claim_review(serial));
+        assert!(!state.begin_review(serial + 1));
+        assert!(state.begin_review(serial));
+        state.set_feedback("write failed");
+        assert!(state.is_reviewing(serial));
+        assert!(state.begin().is_none());
+        assert!(state.claim_review(serial));
+        assert!(state.feedback().is_none());
+        assert!(state.finish(serial));
+        assert!(!state.begin_review(serial));
+    }
+
     #[test]
     fn folder_ack_does_not_reexecute_unrelated_calculator() {
         assert!(!refresh_folder_query("=2+2", false, false));

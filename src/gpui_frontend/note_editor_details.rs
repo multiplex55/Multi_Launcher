@@ -8,6 +8,8 @@ use std::collections::VecDeque;
 pub(super) const JUMP_SURFACE: &str = "note-details";
 
 struct DetailsJump {
+    find: Option<find::JumpState>,
+    outline: Option<outline::JumpState>,
     scope: scoped_jump::ScopedJump,
     layout: EditorLayout,
     details: DetailsReceipt,
@@ -47,8 +49,10 @@ impl EditorLayout {
 }
 
 impl DetailsJump {
-    fn matches(&self, view: &NoteEditor) -> bool {
+    fn matches(&self, view: &NoteEditor, cx: &App) -> bool {
         self.details == view.details_receipt()
+            && self.find == view.find_jump_state(cx)
+            && self.outline == view.outline_jump_state(cx)
             && self.view_revision == view.backlinks.view_revision
             && self.slug == view.note.slug
             && self.aliases.iter().copied().eq(view.aliases.field_ids())
@@ -67,6 +71,7 @@ pub(super) enum AliasRole {
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 enum DetailControl {
+    Navigation(jump::Control),
     Toolbar(&'static str),
     Source,
     Preview,
@@ -79,11 +84,12 @@ enum DetailControl {
 
 impl DetailControl {
     fn in_details(&self) -> bool {
-        !matches!(self, Self::Toolbar(_) | Self::Source | Self::Preview)
+        !matches!(self, Self::Toolbar(_) | Self::Source | Self::Preview | Self::Navigation(_))
     }
 
     fn name(&self) -> String {
         match self {
+            Self::Navigation(control) => control.name(),
             Self::Toolbar(key) => format!("toolbar/{key}"),
             Self::Source => "editor/source".into(),
             Self::Preview => "editor/preview".into(),
@@ -101,6 +107,7 @@ impl DetailControl {
 
     fn kind(&self) -> TargetKind {
         match self {
+            Self::Navigation(control) => control.kind(),
             Self::Source | Self::Alias(_, AliasRole::RenameInput | AliasRole::NewInput) => TargetKind::TextEntry,
             Self::Preview => TargetKind::Selectable,
             _ => TargetKind::Button,
@@ -119,6 +126,15 @@ pub(super) struct DetailsFrame {
 }
 
 impl DetailsFrame {
+    pub(super) fn navigation(
+        &mut self, element: impl IntoElement, target: jump::Control, label: &str,
+        focus: FocusHandle, cx: &App,
+    ) -> AnyElement {
+        let control = DetailControl::Navigation(target);
+        self.previous.remove(&control);
+        self.wrap(element, control, label, focus, cx)
+    }
+
     pub(super) fn backlink_scope(&self) -> Option<(&scoped_jump::ScopedJump, Rc<RefCell<JumpGeometryDraft>>, u64)> {
         Some((&self.jump.as_ref()?.scope, self.draft.clone()?, self.controls.len() as u64))
     }
@@ -171,11 +187,13 @@ impl DetailsFrame {
         let compact = matches!(control, DetailControl::Tag(..) | DetailControl::Link(..));
         // Backlink controls follow Details and have their own variable-length traversal.
         let order = match control {
+            DetailControl::Navigation(target) => target.order(self.controls.len() as u64),
             DetailControl::Source => u64::MAX - 1,
             DetailControl::Preview => u64::MAX,
             _ => self.controls.len() as u64,
         };
         let editor = matches!(control, DetailControl::Source | DetailControl::Preview);
+        let navigation = matches!(control, DetailControl::Navigation(_));
         self.controls.insert(control, focus);
         let theme = appearance::current(cx);
         // Link-style buttons have no padding and can be shorter than a hint.
@@ -187,7 +205,8 @@ impl DetailsFrame {
                     .min_w(px(jump_mode::jump_badge_width(1, theme.metrics)))
             })
             .when(editor, |body| body.flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.)))
-            .when(!editor && kind == TargetKind::TextEntry, |body| body.flex().flex_1().min_w(px(72.)))
+            .when(!editor && !navigation && kind == TargetKind::TextEntry, |body| body.flex().flex_1().min_w(px(72.)))
+            .when(navigation && kind == TargetKind::TextEntry, |body| body.flex().flex_shrink_0().min_w(px(0.)))
             .child(element);
         let (Some(jump), Some(draft)) = (self.jump.as_ref(), self.draft.clone()) else {
             return body.into_any_element();
@@ -474,11 +493,13 @@ impl NoteEditor {
         if !self.details_jump_available(window, cx) || window.has_active_dialog(cx) {
             return None;
         }
-        if let Some(jump) = previous.filter(|jump| jump.matches(self)) {
+        if let Some(jump) = previous.filter(|jump| jump.matches(self, cx)) {
             return Some(jump);
         }
         let root = self.root.upgrade()?;
         Some(DetailsJump {
+            find: self.find_jump_state(cx),
+            outline: self.outline_jump_state(cx),
             layout: EditorLayout::capture(self),
             scope: scoped_jump::ScopedJump::new(JUMP_SURFACE, root.read(cx).search_jump_mode.fresh()),
             details: self.details_receipt(),
@@ -493,14 +514,15 @@ impl NoteEditor {
         &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
         let Some(issued) = &self.details.jump else { return false };
-        if !self.details_jump_available(window, cx) || !issued.matches(self) {
+        if !self.details_jump_available(window, cx) || !issued.matches(self, cx) {
             self.details.jump = None;
             cx.notify();
             return false;
         }
         if !issued.scope.controller.should_process_key_down(receipt)
             || !self.details_action_current(issued.details, &issued.mount, window, cx)
-            || (self.details.is_visible() && self.body.read(cx).value() != self.preview_source)
+            || ((self.details.is_visible() || issued.outline.is_some() || issued.find.is_some())
+                && self.body.read(cx).value() != self.preview_source)
             || !scoped_jump::host_matches(
                 self.native, self.host.window_id() == window.window_handle().window_id(),
                 self.presentation == note_editor_host::Presentation::Popout
@@ -592,7 +614,7 @@ impl NoteEditor {
             let generation = jump.scope.generation;
             jump.scope.publish(draft, cx, move |view, frame, window, cx, changed| {
                 let current = view.details_jump_available(window, cx)
-                    && view.details.jump.as_ref().is_some_and(|issued| issued.matches(view));
+                    && view.details.jump.as_ref().is_some_and(|issued| issued.matches(view, cx));
                 let Some(jump) = &mut view.details.jump else { return };
                 if jump.scope.generation != generation { return; }
                 let controller = &mut jump.scope.controller;
@@ -1135,6 +1157,7 @@ mod tests {
     #[test]
     fn note_details_jump_hidden_pane_keeps_editor_targets_separate_from_close_and_links() {
         use super::{DetailControl, JUMP_SURFACE, TargetKind, scoped_jump};
+        use super::super::jump::Control;
         let targets = [
             DetailControl::Toolbar("presentation"),
             DetailControl::Toolbar("save"),
@@ -1144,6 +1167,12 @@ mod tests {
             DetailControl::Toolbar("note-sections-expand"),
             DetailControl::Toolbar("note-sections-collapse"),
             DetailControl::Toolbar("outline/toggle"),
+            DetailControl::Navigation(Control::Query),
+            DetailControl::Navigation(Control::Replacement),
+            DetailControl::Navigation(Control::Width),
+            DetailControl::Navigation(Control::Filter),
+            DetailControl::Navigation(Control::Heading(0)),
+            DetailControl::Navigation(Control::Heading(34)),
             DetailControl::Source,
             DetailControl::Preview,
         ];

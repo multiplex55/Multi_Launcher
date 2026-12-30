@@ -633,8 +633,8 @@ pub(super) fn restore_controls(
         if matches!(event, InputEvent::Change) { cx.notify(); }
     });
     if let Some(edit) = &mut view.edit {
-        edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |_: &mut SnippetsView, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) { cx.notify(); }
+        edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |view: &mut SnippetsView, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
         }));
     }
     Ok(())

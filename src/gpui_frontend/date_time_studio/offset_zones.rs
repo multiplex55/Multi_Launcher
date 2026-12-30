@@ -1,9 +1,19 @@
 use super::*;
 use multi_launcher::date_arithmetic::{
-    DateOffsetRequest, DateOffsetUnit, FoldChoice, LocalResolution, NamedTimeZone,
+    DateOffsetRequest, DateOffsetUnit, FoldChoice, LocalResolution, NamedTimeZone, MAX_ZONE_TARGETS,
     apply_offset_request, convert_to_time_zones, parse_anchor, resolve_local_datetime, search_time_zones,
 };
 use chrono::{Months, Weekday};
+
+const SUGGESTIONS: usize = 8;
+
+#[derive(Clone, Copy)]
+enum ZoneAction {
+    Source(NamedTimeZone),
+    Add(NamedTimeZone),
+    Remove(NamedTimeZone),
+    Fold(FoldChoice),
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum CalendarAction { Month(NaiveDate), Day(NaiveDate) }
@@ -87,8 +97,9 @@ const UNITS: [(DateOffsetUnit, &str); 10] = [
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Draft {
     pub(super) mode: Mode,
-    // Anchor, amount, anchor time, zone date, zone time, source, targets, anchor date.
+    // Anchor, amount, anchor time, zone date, zone time, source, target search, anchor date.
     pub(super) fields: [String; 12],
+    targets: Vec<String>,
     include_time: bool,
     subtract: bool,
     unit: DateOffsetUnit,
@@ -105,9 +116,10 @@ impl Draft {
             fields: [
                 "now".into(), "1".into(), format_time(reference.time()),
                 reference.date().to_string(), format_time(reference.time()),
-                "UTC".into(), "Europe/London".into(), reference.date().to_string(),
+                "UTC".into(), String::new(), reference.date().to_string(),
                 reference.date().to_string(), format_time(reference.time()), "UTC".into(), "7".into(),
             ],
+            targets: vec!["Europe/London".into()],
             include_time: true,
             subtract: false,
             unit: DateOffsetUnit::Day,
@@ -188,17 +200,43 @@ impl Draft {
         resolve_local_datetime(date.and_time(time), zone).map_err(|e| e.to_string())
     }
 
+    fn apply_zone(&mut self, expected: &Self, action: ZoneAction) {
+        if self.mode != Mode::Zones || &*self != expected { return; }
+        match action {
+            ZoneAction::Source(zone) => self.edit(5, zone.name().into(), NaiveDateTime::MIN),
+            ZoneAction::Add(zone) if self.targets.len() < MAX_ZONE_TARGETS
+                && !self.targets.iter().any(|name| name == zone.name())
+                && search_time_zones(&self.fields[6], SUGGESTIONS).is_ok_and(|zones| zones.contains(&zone)) =>
+                self.targets.push(zone.name().into()),
+            ZoneAction::Remove(zone) => self.targets.retain(|name| name != zone.name()),
+            ZoneAction::Fold(choice) if matches!(self.resolution(), Ok(LocalResolution::Ambiguous { .. })) =>
+                self.fold = Some(choice),
+            _ => return,
+        }
+        self.error = None;
+    }
+
     fn zones(&self) -> Result<String, String> {
         let resolution = self.resolution()?;
         if let LocalResolution::Nonexistent { explanation, .. } = &resolution {
             return Err(explanation.clone());
         }
         let source = resolution.select(self.fold).map_err(|e| e.to_string())?;
-        let targets = self.fields[6].split(',').filter(|name| !name.trim().is_empty())
-            .map(NamedTimeZone::parse).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        if self.targets.is_empty() { return Ok(source.display_label()); }
+        let targets = self.targets.iter().map(|name| NamedTimeZone::parse(name))
+            .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         let converted = convert_to_time_zones(&source, &targets).map_err(|e| e.to_string())?;
-        Ok(std::iter::once(source.display_label()).chain(converted.iter().map(|zone| zone.display_label()))
+        Ok(std::iter::once(format!("Source — {}", source.display_label())).chain(converted.iter().map(|zone| zone.display_label()))
             .collect::<Vec<_>>().join("\n"))
+    }
+
+    fn zone_output(&self) -> Result<String, String> {
+        if (self.fold.is_none() || self.targets.is_empty())
+            && let LocalResolution::Ambiguous { earlier, later, .. } = self.resolution()?
+        {
+            return Ok(format!("Earlier — {}\nLater — {}", earlier.display_label(), later.display_label()));
+        }
+        self.zones()
     }
 }
 
@@ -281,6 +319,32 @@ impl Inputs {
 }
 
 impl BetweenPresenter {
+    fn zone_button(&self, draft: &Draft, id: String, label: String, action: ZoneAction, cx: &Context<Self>) -> AnyElement {
+        let owner = cx.weak_entity();
+        let expected = draft.clone();
+        let mount = self.mount.clone();
+        let accessibility = match action {
+            ZoneAction::Add(zone) => format!("Add {}", zone.name()),
+            ZoneAction::Remove(zone) => format!("Remove {}", zone.name()),
+            _ => label.clone(),
+        };
+        self.jump.button(&id, Button::new(id.clone()).small().label(label).accessibility_label(accessibility).on_click(move |_, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                if !refresh_current(&mount, &view.mount, view.current(window, cx))
+                    || !view.zone_inputs_current(&expected, cx)
+                    || !view.session.lock().is_ok_and(|session| session.extra == expected) { return; }
+                view.extra_change(Mode::Zones, window, cx, |draft| draft.apply_zone(&expected, action));
+                if matches!(action, ZoneAction::Source(_)) { view.sync_extra_inputs(usize::MAX, window, cx); }
+            });
+        }), cx)
+    }
+
+    fn zone_inputs_current(&self, expected: &Draft, cx: &App) -> bool {
+        !self.extra.has_composition(cx) && (3..=6).all(|index| {
+            self.extra.fields[index].read(cx).value().as_str() == expected.fields[index].as_str()
+        })
+    }
+
     pub(super) fn sync_extra_inputs(&self, edited: usize, window: &mut Window, cx: &mut Context<Self>) {
         let fields = self.session.lock().ok().map(|s| s.extra.fields.clone());
         if let Some(fields) = fields {
@@ -350,8 +414,8 @@ impl BetweenPresenter {
         }
         let indices: &[usize] = if mode == Mode::Offset {
             if draft.include_time { &[0, 7, 2, 1] } else { &[0, 7, 1] }
-        } else { &[3, 4, 5, 6] };
-        let labels = ["Anchor", "Amount", "Anchor time", "Local date", "Local time", "Source zone", "Target zones (comma separated)", "Anchor date"];
+        } else { &[3, 4, 5] };
+        let labels = ["Anchor", "Amount", "Anchor time", "Local date", "Local time", "Source zone", "Search target zones", "Anchor date"];
         for &index in indices {
             body = body.child(input_row(&self.jump, cx,
                 ["studio-anchor", "studio-amount", "studio-anchor-time", "studio-zone-date", "studio-zone-time", "studio-zone-source", "studio-zone-targets", "studio-anchor-date"][index],
@@ -432,59 +496,65 @@ impl BetweenPresenter {
                         let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| draft.unit = unit));
                     }), cx));
             }
-        } else if let Ok(LocalResolution::Ambiguous { earlier, later, .. }) = draft.resolution() {
-            for (choice, label) in [(FoldChoice::Earlier, earlier.display_label()), (FoldChoice::Later, later.display_label())] {
-                let owner = cx.weak_entity();
-                let source = draft.fields[3..=5].to_vec();
-                body = body.child(self.jump.button(&format!("studio-fold-{choice:?}"), Button::new(format!("studio-fold-{choice:?}")).small()
-                    .label(format!("{} {choice:?}: {label}", if draft.fold == Some(choice) { "✓" } else { "" }))
-                    .on_click(move |_, window, app| {
-                        let _ = owner.update(app, |view, cx| view.extra_change(mode, window, cx, |draft| {
-                            if draft.fields[3..=5] == source { draft.fold = Some(choice); }
-                        }));
-                    }), cx));
+        } else {
+            let mut sources = div().flex().flex_wrap().gap_1();
+            if let Ok(zones) = search_time_zones(&draft.fields[5], SUGGESTIONS) {
+                for zone in zones {
+                    sources = sources.child(self.zone_button(&draft, format!("studio-zone-5-{}", zone.name()),
+                        zone.name().into(), ZoneAction::Source(zone), cx));
+                }
             }
-        }
-        if mode == Mode::Zones {
-            for index in [5, 6] {
-                let query = draft.fields[index].rsplit(',').next().unwrap_or_default().trim();
-                if query.is_empty() { continue; }
-                if let Ok(zones) = search_time_zones(query, 5) {
-                    for zone in zones {
-                        let name = zone.name().to_owned();
-                        let owner = cx.weak_entity();
-                        let expected = draft.fields[index].clone();
-                        body = body.child(self.jump.button(&format!("studio-zone-{index}-{name}"), Button::new(format!("studio-zone-{index}-{name}")).small()
-                            .label(name.clone()).on_click(move |_, window, app| {
-                                let _ = owner.update(app, |view, cx| {
-                                    view.extra_change(mode, window, cx, |draft| {
-                                        if draft.fields[index] != expected { return; }
-                                        let value = if index == 6 {
-                                            match draft.fields[index].rsplit_once(',') {
-                                                Some((prefix, _)) => format!("{prefix}, {name}"),
-                                                None => name.clone(),
-                                            }
-                                        } else { name.clone() };
-                                        draft.edit(index, value, NaiveDateTime::MIN);
-                                    });
-                                    view.sync_extra_inputs(usize::MAX, window, cx);
-                                });
-                            }), cx));
-                    }
+            body = body.child(sources).child(input_row(&self.jump, cx, "studio-zone-targets", labels[6], &self.extra.fields[6]));
+            if draft.targets.len() >= MAX_ZONE_TARGETS {
+                body = body.child(Label::new(format!("Target limit: {MAX_ZONE_TARGETS} zones.")));
+            } else if let Ok(zones) = search_time_zones(&draft.fields[6], SUGGESTIONS) {
+                let mut suggestions = div().flex().flex_wrap().gap_1();
+                for zone in zones {
+                    if draft.targets.iter().any(|name| name == zone.name()) { continue; }
+                    suggestions = suggestions.child(self.zone_button(&draft, format!("studio-zone-add-{}", zone.name()),
+                        format!("+ {}", zone.name()), ZoneAction::Add(zone), cx));
+                }
+                body = body.child(suggestions);
+            }
+            let mut targets = div().flex().flex_wrap().gap_2();
+            for name in &draft.targets {
+                if let Ok(zone) = NamedTimeZone::parse(name) {
+                    targets = targets.child(div().id(SharedString::from(format!("studio-zone-row-{name}")))
+                        .flex().items_center().gap_1().child(Label::new(name.clone()))
+                        .child(self.zone_button(&draft, format!("studio-zone-remove-{name}"),
+                            "Remove".into(), ZoneAction::Remove(zone), cx)));
+                }
+            }
+            body = body.child(targets);
+            if let Ok(LocalResolution::Ambiguous { earlier, later, .. }) = draft.resolution() {
+                body = body.child(Label::new("This local wall time occurs twice. Choose a specific instant."));
+                for (choice, label) in [(FoldChoice::Earlier, earlier.display_label()), (FoldChoice::Later, later.display_label())] {
+                    body = body.child(self.zone_button(&draft, format!("studio-fold-{choice:?}"),
+                        format!("{} {choice:?} — {label}", if draft.fold == Some(choice) { "✓" } else { "" }),
+                        ZoneAction::Fold(choice), cx));
                 }
             }
         }
-        let result = if mode == Mode::Offset { draft.offset(reference) } else { draft.zones() };
+        let result = if mode == Mode::Offset { draft.offset(reference) } else { draft.zone_output() };
         match result {
             Ok(text) => {
-                body = body.child(Label::new(text.clone()));
+                let shown_by_fold_buttons = mode == Mode::Zones && (draft.fold.is_none() || draft.targets.is_empty())
+                    && matches!(draft.resolution(), Ok(LocalResolution::Ambiguous { .. }));
+                if !shown_by_fold_buttons {
+                    body = body.child(Label::new(text.clone()));
+                }
                 let owner = cx.weak_entity();
-                body = body.child(self.jump.button("studio-extra-copy", Button::new("studio-extra-copy").small().label("Copy result")
+                let expected = draft.clone();
+                let mount = self.mount.clone();
+                let label = if mode == Mode::Zones { "Copy current resolution" } else { "Copy result" };
+                body = body.child(self.jump.button("studio-extra-copy", Button::new("studio-extra-copy").small().label(label)
                     .on_click(move |_, window, app| {
                         let _ = owner.update(app, |view, cx| {
-                            if !view.current(window, cx) { return; }
-                            if let Ok(mut session) = view.session.lock() && session.extra.mode == mode {
-                                let current = if mode == Mode::Offset { session.extra.offset(session.reference) } else { session.extra.zones() };
+                            if !refresh_current(&mount, &view.mount, view.current(window, cx))
+                                || view.composing(cx)
+                                || (mode == Mode::Zones && !view.zone_inputs_current(&expected, cx)) { return; }
+                            if let Ok(mut session) = view.session.lock() && session.extra == expected {
+                                let current = if mode == Mode::Offset { session.extra.offset(session.reference) } else { session.extra.zone_output() };
                                 if let Ok(current) = current && current == text {
                                     session.extra.error = ArboardClipboardBackend.write_text(&current).err().map(|e| e.to_string());
                                 }
@@ -551,7 +621,57 @@ mod tests {
         draft.edit(4, "03:30".into(), reference());
         assert!(draft.zones().is_ok());
         draft.edit(6, "invalid/zone".into(), reference());
+        assert!(draft.zones().is_ok(), "unsubmitted target search cannot change conversion");
+        draft.targets.push("invalid/zone".into());
         assert!(draft.zones().is_err());
+    }
+
+    #[test]
+    fn zone_copy_formats_both_fold_instants_then_selected_source_and_targets() {
+        let mut draft = Draft::new(reference());
+        draft.mode = Mode::Zones;
+        draft.edit(3, "2026-11-01".into(), reference());
+        draft.edit(4, "01:30".into(), reference());
+        draft.edit(5, "America/New_York".into(), reference());
+        let super::LocalResolution::Ambiguous { earlier, later, .. } = draft.resolution().unwrap() else { panic!() };
+        let both = format!("Earlier — {}\nLater — {}", earlier.display_label(), later.display_label());
+        assert_eq!(draft.zone_output().unwrap(), both);
+        draft.apply_zone(&draft.clone(), super::ZoneAction::Fold(FoldChoice::Later));
+        let london = super::NamedTimeZone::parse("Europe/London").unwrap();
+        let converted = super::convert_to_time_zones(&later, &[london]).unwrap();
+        assert_eq!(draft.zone_output().unwrap(), format!("Source — {}\n{}", later.display_label(), converted[0].display_label()));
+        draft.targets.clear();
+        assert_eq!(draft.zone_output().unwrap(), both);
+        draft.edit(3, "2026-03-08".into(), reference());
+        draft.edit(4, "02:30".into(), reference());
+        assert!(draft.zone_output().is_err());
+    }
+
+    #[test]
+    fn zone_targets_require_current_search_exact_identity_and_capacity() {
+        use super::{NamedTimeZone, ZoneAction, MAX_ZONE_TARGETS};
+        let mut draft = Draft::new(reference());
+        draft.mode = Mode::Zones;
+        let tokyo = NamedTimeZone::parse("Asia/Tokyo").unwrap();
+        let before = draft.clone();
+        draft.edit(6, "tokyo".into(), reference());
+        draft.apply_zone(&before, ZoneAction::Add(tokyo));
+        assert_eq!(draft.targets, ["Europe/London"]);
+        draft.apply_zone(&draft.clone(), ZoneAction::Add(tokyo));
+        draft.apply_zone(&draft.clone(), ZoneAction::Add(tokyo));
+        assert_eq!(draft.targets, ["Europe/London", "Asia/Tokyo"]);
+        let stale = draft.clone();
+        draft.edit(6, "london".into(), reference());
+        draft.apply_zone(&stale, ZoneAction::Remove(tokyo));
+        assert_eq!(draft.targets.len(), 2);
+        draft.apply_zone(&draft.clone(), ZoneAction::Remove(tokyo));
+        assert_eq!(draft.targets, ["Europe/London"]);
+        draft.targets = super::search_time_zones("", MAX_ZONE_TARGETS).unwrap()
+            .into_iter().map(|zone| zone.name().to_owned()).collect();
+        draft.edit(6, "tokyo".into(), reference());
+        let full = draft.clone();
+        draft.apply_zone(&full, ZoneAction::Add(tokyo));
+        assert_eq!(draft, full);
     }
 
     #[test]

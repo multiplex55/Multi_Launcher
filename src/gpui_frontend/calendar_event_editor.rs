@@ -23,6 +23,25 @@ const LABELS: [&str; 10] = [
     "Repeat interval",
     "Repeat end date (YYYY-MM-DD)",
 ];
+const COUNT: usize = LABELS.len();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FieldError {
+    field: usize,
+    message: &'static str,
+}
+
+impl FieldError {
+    fn new(field: usize, message: &'static str) -> Self { Self { field, message } }
+}
+
+struct Parsed {
+    start: NaiveDateTime,
+    end: Option<NaiveDateTime>,
+    duration_minutes: Option<i64>,
+    reminders: Vec<Reminder>,
+    recurrence: Option<RecurrenceRule>,
+}
 const DAYS: [Weekday; 7] = [
     Weekday::Mon,
     Weekday::Tue,
@@ -110,6 +129,8 @@ pub(super) struct Editor {
     pub scope: RecurrenceScope,
     pub lease: Arc<AtomicBool>,
     pub error: Option<String>,
+    validation: Option<FieldError>,
+    validation_watch: Vec<Subscription>,
     pub confirming_discard: bool,
     keep_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
@@ -164,6 +185,7 @@ impl Editor {
         self.inputs = draft.fields.map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
         self.notes = cx.new(|cx| TextareaState::new(window, cx).default_value(draft.notes).auto_grow(3, 8));
         self.count = cx.new(|cx| InputState::new(window, cx).default_value(draft.count));
+        if self.validation.is_some() { self.watch_validation(cx); }
     }
     pub(super) fn new(
         snapshot: Arc<CheckedCalendarSnapshot>,
@@ -311,6 +333,8 @@ impl Editor {
             initial_end: end,
             lease: Arc::new(AtomicBool::new(true)),
             error: None,
+            validation: None,
+            validation_watch: Vec::new(),
             confirming_discard: false,
             keep_focus: cx.focus_handle(),
             return_focus: None,
@@ -370,7 +394,44 @@ impl Editor {
         self.return_focus.take().unwrap_or_else(|| self.focus_handle(cx)).focus(window, cx);
     }
 
-    pub(super) fn mutation(&self, cx: &App) -> Result<CalendarMutation, String> {
+    pub(super) fn clear_validation(&mut self) {
+        self.validation = None;
+        self.validation_watch.clear();
+    }
+
+    pub(super) fn recheck(&mut self, cx: &App) {
+        if self.validation.is_some() {
+            let failure = self.draft(cx).parse(self.source.as_ref()).err();
+            if failure.is_none() { self.clear_validation(); }
+            else { self.validation = failure; }
+        }
+    }
+
+    fn watch_validation(&mut self, cx: &mut Context<CalendarView>) {
+        self.validation_watch = self.inputs.iter().chain([&self.count]).map(|input| {
+            let lease = self.lease.clone();
+            cx.subscribe(input, move |view, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(editor) = &mut view.editor
+                    && Arc::ptr_eq(&lease, &editor.lease)
+                {
+                    editor.recheck(cx);
+                    cx.notify();
+                }
+            })
+        }).collect();
+    }
+
+    pub(super) fn show_validation(&mut self, error: FieldError, window: &mut Window, cx: &mut Context<CalendarView>) {
+        self.error = None;
+        self.validation = Some(error);
+        self.watch_validation(cx);
+        let input = self.inputs.get(error.field).unwrap_or(&self.count);
+        input.focus_handle(cx).focus(window, cx);
+        self.form_scroll.scroll_to_item(self.draft(cx).field_row(error.field));
+    }
+
+    pub(super) fn mutation(&self, cx: &App) -> Result<CalendarMutation, FieldError> {
         let draft = self.draft(cx);
         let mut event = draft.event(self.source.as_ref())?;
         // The controls display whole minutes. Preserve the original precision
@@ -421,10 +482,13 @@ impl Editor {
             } else {
                 "New event"
             }));
+        let warning = |i| self.validation.filter(|error| error.field == i)
+            .map(|error| Label::new(error.message).text_sm());
         let field = |i: usize| {
             div().id(("calendar-field", i)).flex().flex_col().min_w(px(0.))
                 .child(Label::new(LABELS[i]).id(("calendar-field-label", i)))
                 .child(paint.input(LABELS[i],self.inputs[i].focus_handle(cx),Input::new(&self.inputs[i]).aria_label(LABELS[i]).disabled(busy),cx))
+                .children(warning(i))
         };
         let pair = |i| div().flex().flex_wrap().gap_2()
             .child(field(i).flex_basis(px(146.)).flex_grow(1.))
@@ -510,9 +574,9 @@ impl Editor {
                 form = form.child(field(9));
             } else if self.end_mode == EndMode::Count {
                 form = form.child(Label::new("Repeat count").id("calendar-count-label")).child(
-                    paint.input("Repeat count",self.count.focus_handle(cx),Input::new(&self.count)
+                    div().flex().flex_col().child(paint.input("Repeat count",self.count.focus_handle(cx),Input::new(&self.count)
                         .aria_label("Repeat count")
-                        .disabled(busy),cx),
+                        .disabled(busy),cx)).children(warning(COUNT)),
                 );
             }
         }
@@ -587,36 +651,56 @@ pub(super) enum EditorAction {
 }
 
 impl Draft {
-    fn event(&self, source: Option<&CalendarEvent>) -> Result<CalendarEvent, String> {
+    // Direct children of the scrollable form. Date/time pairs share a row.
+    fn field_row(&self, field: usize) -> usize {
+        let custom = self.frequency == Frequency::Custom;
+        let weekdays = self.frequency == Frequency::Weekly || (custom && self.unit == Unit::Weeks);
+        let end_input = 13 + 2 * usize::from(custom) + usize::from(weekdays);
+        match field {
+            0 => 1,
+            1 | 2 => 2,
+            3 | 4 => 4,
+            5 => 5,
+            8 => 10,
+            9 => end_input,
+            COUNT => end_input + 1,
+            _ if self.frequency == Frequency::None => 9,
+            _ => end_input + match self.end_mode {
+                EndMode::Never => 0, EndMode::Date => 1, EndMode::Count => 2,
+            },
+        }
+    }
+
+    fn parse(&self, source: Option<&CalendarEvent>) -> Result<Parsed, FieldError> {
         let f = &self.fields;
-        let date = |s: &str| {
-            NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| "Use YYYY-MM-DD".to_owned())
+        let date = |index: usize| {
+            NaiveDate::parse_from_str(f[index].trim(), "%Y-%m-%d").map_err(|_| FieldError::new(index, "Use YYYY-MM-DD"))
         };
-        let time = |s: &str| {
-            NaiveTime::parse_from_str(s.trim(), "%H:%M").map_err(|_| "Use HH:MM".to_owned())
+        let time = |index: usize| {
+            NaiveTime::parse_from_str(f[index].trim(), "%H:%M").map_err(|_| FieldError::new(index, "Use HH:MM"))
         };
         if f[0].trim().is_empty() {
-            return Err("Title is required".into());
+            return Err(FieldError::new(0, "Title is required"));
         }
-        let start = date(&f[1])?.and_time(if self.all_day {
+        let start = date(1)?.and_time(if self.all_day {
             NaiveTime::MIN
         } else {
-            time(&f[2])?
+            time(2)?
         });
         let end = if f[3].trim().is_empty() {
             if !f[4].trim().is_empty() {
-                return Err("End date required".into());
+                return Err(FieldError::new(3, "End date required"));
             }
             None
         } else {
-            Some(date(&f[3])?.and_time(if f[4].trim().is_empty() {
+            Some(date(3)?.and_time(if f[4].trim().is_empty() {
                 NaiveTime::MIN
             } else {
-                time(&f[4])?
+                time(4)?
             }))
         };
         if end.is_some_and(|end| end < start) {
-            return Err("End must be after start".into());
+            return Err(FieldError::new(3, "End must be after start"));
         }
         let duration_minutes = if f[5].trim().is_empty() {
             None
@@ -624,13 +708,13 @@ impl Draft {
             let value = f[5]
                 .trim()
                 .parse::<i64>()
-                .map_err(|_| "Duration must be positive".to_owned())?;
+                .map_err(|_| FieldError::new(5, "Duration must be positive"))?;
             if value <= 0
                 || chrono::Duration::try_minutes(value)
                     .and_then(|d| start.checked_add_signed(d))
                     .is_none()
             {
-                return Err("Duration must be positive and within range".into());
+                return Err(FieldError::new(5, "Duration must be positive and within range"));
             }
             Some(value)
         };
@@ -641,7 +725,7 @@ impl Draft {
             .map(|v| {
                 v.parse::<i64>()
                     .map(|minutes_before| Reminder { minutes_before })
-                    .map_err(|_| "Reminders must be minutes".to_owned())
+                    .map_err(|_| FieldError::new(7, "Reminders must be minutes"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let frequency = match self.frequency {
@@ -656,21 +740,21 @@ impl Draft {
             let interval = f[8]
                 .trim()
                 .parse::<u32>()
-                .map_err(|_| "Repeat interval must be 1–365".to_owned())?;
+                .map_err(|_| FieldError::new(8, "Repeat interval must be 1–365"))?;
             if !(1..=365).contains(&interval) {
-                return Err("Repeat interval must be 1–365".into());
+                return Err(FieldError::new(8, "Repeat interval must be 1–365"));
             }
             let end = match self.end_mode {
                 EndMode::Never => RecurrenceEnd::Never,
-                EndMode::Date => RecurrenceEnd::OnDate { date: date(&f[9])? },
+                EndMode::Date => RecurrenceEnd::OnDate { date: date(9)? },
                 EndMode::Count => {
                     let count = self
                         .count
                         .trim()
                         .parse::<u32>()
-                        .map_err(|_| "Repeat count must be 1–999".to_owned())?;
+                        .map_err(|_| FieldError::new(COUNT, "Repeat count must be 1–999"))?;
                     if !(1..=999).contains(&count) {
-                        return Err("Repeat count must be 1–999".into());
+                        return Err(FieldError::new(COUNT, "Repeat count must be 1–999"));
                     }
                     RecurrenceEnd::AfterCount { count }
                 }
@@ -689,6 +773,12 @@ impl Draft {
         } else {
             None
         };
+        Ok(Parsed { start, end, duration_minutes, reminders, recurrence })
+    }
+
+    fn event(&self, source: Option<&CalendarEvent>) -> Result<CalendarEvent, FieldError> {
+        let Parsed { start, end, duration_minutes, reminders, recurrence } = self.parse(source)?;
+        let f = &self.fields;
         let now = Local::now().naive_local();
         Ok(CalendarEvent {
             id: source.map(|e| e.id.clone()).unwrap_or_else(new_event_id),
@@ -794,6 +884,47 @@ mod tests {
             frequency: Frequency::Weekly, end_mode: EndMode::Count, unit: Unit::Days,
             weekdays: vec![Weekday::Mon, Weekday::Wed],
         }
+    }
+
+    #[test]
+    fn calendar_validation_distinguishes_dates_and_retries_without_changing_the_draft() {
+        let mut valid = draft();
+        valid.end_mode = EndMode::Date;
+        for (field, invalid) in [
+            (0, " "), (1, "2026-02-29"), (2, "25:00"), (3, "2026-09-31"),
+            (4, "10:90"), (5, "9223372036854775807"), (7, "5,invalid"),
+            (8, "0"), (9, "2026-13-01"),
+        ] {
+            let mut edited = valid.clone();
+            edited.fields[field] = invalid.into();
+            let before = edited.clone();
+            assert_eq!(edited.event(None).err().unwrap().field, field);
+            assert!(edited == before);
+            edited.fields[field] = valid.fields[field].clone();
+            let saved = edited.event(None).unwrap();
+            assert_eq!(saved.recurrence.unwrap().weekly_days, valid.weekdays);
+            assert!(edited == valid);
+        }
+    }
+
+    #[test]
+    fn calendar_validation_reveals_repeat_count_and_reminders_after_conditional_rows() {
+        let mut edited = draft();
+        edited.count = "1000".into();
+        let failure = edited.event(None).err().unwrap();
+        assert_eq!(failure.field, super::COUNT);
+        assert_eq!(edited.field_row(failure.field), 15);
+        edited.frequency = Frequency::Custom;
+        edited.unit = Unit::Weeks;
+        assert_eq!(edited.field_row(failure.field), 17);
+        edited.count = "3".into();
+        assert!(edited.event(None).is_ok());
+        edited.fields[7] = "later".into();
+        assert_eq!(edited.field_row(edited.event(None).err().unwrap().field), 18);
+        edited.frequency = Frequency::None;
+        assert_eq!(edited.field_row(7), 9);
+        edited.fields[7] = "15".into();
+        assert!(edited.event(None).is_ok());
     }
 
     #[test]

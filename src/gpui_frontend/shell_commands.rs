@@ -89,10 +89,59 @@ fn preserve_original(original: Option<&str>, initial: Option<&str>, displayed: S
     displayed
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandField {
+    Name,
+    Command,
+}
+
+fn draft_issue(
+    name: &str,
+    command: &str,
+    composing_name: bool,
+    composing_command: bool,
+) -> Option<(CommandField, &'static str)> {
+    // Keep focus in the composing control before checking the committed text.
+    if composing_name {
+        Some((CommandField::Name, "Finish entering the name before saving."))
+    } else if composing_command {
+        Some((CommandField::Command, "Finish entering the command before saving."))
+    } else if name.trim().is_empty() {
+        Some((CommandField::Name, "Enter a command name."))
+    } else if command.trim().is_empty() {
+        Some((CommandField::Command, "Enter command text."))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Host, OperationLease, PluginMembershipTarget, local_interaction_current, membership_enabled, preserve_original};
     use std::collections::HashSet;
+
+    #[test]
+    fn shell_editor_validation_targets_first_missing_field_without_trimming_multiline_text() {
+        use super::{CommandField, draft_issue};
+        for (name, command, expected) in [
+            ("", "", CommandField::Name),
+            (" \t", "fixture", CommandField::Name),
+            ("fixture", "\r\n  ", CommandField::Command),
+        ] {
+            let (field, message) = draft_issue(name, command, false, false).unwrap();
+            assert_eq!(field, expected);
+            assert!(!message.is_empty());
+        }
+        assert_eq!(draft_issue(" fixture ", "  first\r\nsecond\n", false, false), None);
+    }
+
+    #[test]
+    fn shell_editor_save_waits_for_composition_even_with_a_valid_previous_value() {
+        use super::{CommandField, draft_issue};
+        assert_eq!(draft_issue("name", "previous", true, false).unwrap().0, CommandField::Name);
+        assert_eq!(draft_issue("name", "previous", false, true).unwrap().0, CommandField::Command);
+        assert_eq!(draft_issue("", "", false, true).unwrap().0, CommandField::Command);
+    }
 
     #[::core::prelude::v1::test]
     fn membership_fences_only_shell_and_preserves_siblings() {
@@ -494,8 +543,18 @@ impl Editor {
             autocomplete: self.autocomplete,
             keep_open: self.keep_open,
         };
-        if entry.name.trim().is_empty() || entry.args.trim().is_empty() {
-            self.error = Some("Both fields required".into());
+        if let Some((field, message)) = draft_issue(
+            &entry.name,
+            &entry.args,
+            self.name.read(cx).has_active_composition(),
+            self.args.read(cx).has_active_composition(),
+        ) {
+            self.error = Some(message.into());
+            let focus = match field {
+                CommandField::Name => self.name.focus_handle(cx),
+                CommandField::Command => self.args.focus_handle(cx),
+            };
+            focus.focus(window, cx);
             cx.notify();
             return;
         }
@@ -627,6 +686,7 @@ impl Render for Editor {
                         .disabled(self.pending),
                 )
                 .child(Label::new("Command"))
+                .child(Label::new("Enter inserts a new line in the command text.").text_sm())
                 .child(
                     Textarea::new(&self.args)
                         .aria_label("Command text")
@@ -740,11 +800,14 @@ impl Render for Editor {
                 let remove = baseline;
                 rows = rows.child(
                     div()
+                        .id(("shell-command-row", index))
                         .flex()
                         .flex_col()
+                        .flex_shrink_0()
+                        .min_w(px(0.))
                         .gap_1()
-                        .child(Label::new(entry.name.clone()))
-                        .child(Label::new(entry.args.clone()))
+                        .child(Label::new(entry.name.clone()).font_weight(FontWeight::BOLD))
+                        .child(Label::new(entry.args.clone()).whitespace_normal())
                         .child(
                             div()
                                 .flex()

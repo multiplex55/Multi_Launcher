@@ -2068,7 +2068,7 @@ impl RootWindow {
                             &origin, projection, slot_index, index, operation, jump.clone(), cx,
                         );
                         let row = div()
-                            .id(SharedString::from(format!("dashboard-timer-{slot_index}-{}", timer.id)))
+                            .id(SharedString::from(format!("dashboard-timer-{slot_index}-{}-{}", timer.id, timer.generation)))
                             .flex().items_center().gap_x(px(4.0))
                             .child(Label::new(format!("{} – {time} left", timer.label)))
                             .child(Label::new(multi_launcher::plugins::timer::format_ts(timer.start_ts))

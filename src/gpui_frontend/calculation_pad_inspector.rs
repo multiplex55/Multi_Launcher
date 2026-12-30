@@ -468,7 +468,10 @@ impl CalculationPadView {
         self.inspector.error = None;
         self.revoke_copy();
         self.inspector.retire_preferences();
-        self.inspector.grouping_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder("0–128")));
+        if self.inspector.grouping_input.is_none() {
+            self.inspector.grouping_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder("0–128")));
+        }
+        self.request_body_reveal(BodySection::Inspector, window, cx);
         self.inspector_preferences(None, cx);
         cx.notify();
     }
@@ -903,6 +906,7 @@ impl CalculationPadView {
                         view.inspector.retire_file();
                         view.inspector.epoch = epoch.wrapping_add(1);
                         view.revoke_copy();
+                        view.request_body_reveal(BodySection::Source, window, cx);
                         cx.notify();
                     }
                 })),

@@ -1,6 +1,11 @@
 //! Checked Layouts slot settings.
 use super::*;
+use super::jump::MediaControl as Role;
 use multi_launcher::dashboard::{checked_editor::LayoutsProperty as Prop, widgets::{LayoutsConfig, RefreshMode}};
+
+pub(super) fn config(settings: serde_json::Value) -> Result<LayoutsConfig, serde_json::Error> {
+    if settings.is_null() { Ok(LayoutsConfig::default()) } else { serde_json::from_value(settings) }
+}
 
 #[derive(IntoElement)]
 pub(super) struct Properties {
@@ -52,43 +57,44 @@ impl Editor {
         let token = self.selected?;
         let (slot, _) = self.slot_metadata(token)?;
         if slot.widget != "layouts" { return None; }
-        let config = if slot.settings.is_null() { Ok(LayoutsConfig::default()) }
-            else { serde_json::from_value::<LayoutsConfig>(slot.settings) };
+        let config = config(slot.settings);
+        let disabled = disabled || self.rehosting;
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
         let mut panel = div().id("dashboard-layouts-properties").flex().flex_col().gap_1()
             .child(Label::new("Settings")).child(Label::new("Widget: layouts"))
-            .child(Button::new("dashboard-layouts-reset").small().label("Reset to defaults")
-                .disabled(disabled || self.rehosting)
+            .child(self.jump_reset(token, "layouts", disabled, Button::new("dashboard-layouts-reset").small().label("Reset to defaults")
+                .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.mount_is_current(&reset_mount) && view.revision == revision { view.reset_layouts(token, window, cx); }
-                })));
+                })), cx));
         let Ok(config) = config else { return Some(panel.child(Label::new("Invalid Layouts settings.")).into_any_element()); };
+        let jump = self.media_bindings(token, "layouts", disabled);
         panel = panel.child(Label::new(format!("Refresh interval: {} s · Mode: {}", config.refresh_interval_secs, config.refresh_mode)));
         let mut controls = vec![
-            ("Interval −".to_owned(), Prop::Interval((config.refresh_interval_secs - 1.0).max(1.0))),
-            ("Interval +".to_owned(), Prop::Interval((config.refresh_interval_secs + 1.0).min(300.0))),
+            (Role::IntervalDown, "Interval −".to_owned(), Prop::Interval((config.refresh_interval_secs - 1.0).max(1.0))),
+            (Role::IntervalUp, "Interval +".to_owned(), Prop::Interval((config.refresh_interval_secs + 1.0).min(300.0))),
         ];
         for mode in [RefreshMode::Auto, RefreshMode::Manual, RefreshMode::Throttled] {
-            controls.push((format!("Mode: {mode}"), Prop::Mode(mode)));
+            controls.push((Role::mode(mode), format!("Mode: {mode}"), Prop::Mode(mode)));
         }
         if config.refresh_mode == RefreshMode::Throttled {
-            controls.push(("Minimum interval −".into(), Prop::Throttle((config.refresh_throttle_secs - 1.0).max(1.0))));
-            controls.push(("Minimum interval +".into(), Prop::Throttle((config.refresh_throttle_secs + 1.0).min(300.0))));
+            controls.push((Role::ThrottleDown, "Minimum interval −".into(), Prop::Throttle((config.refresh_throttle_secs - 1.0).max(1.0))));
+            controls.push((Role::ThrottleUp, "Minimum interval +".into(), Prop::Throttle((config.refresh_throttle_secs + 1.0).min(300.0))));
         }
-        controls.push((format!("Show health indicator: {}", config.show_health_indicator), Prop::Health(!config.show_health_indicator)));
-        controls.push((format!("Autosave on change: {}", config.autosave_on_change), Prop::Autosave(!config.autosave_on_change)));
-        for (index, (label, property)) in controls.into_iter().enumerate() {
+        controls.push((Role::Health, format!("Show health indicator: {}", config.show_health_indicator), Prop::Health(!config.show_health_indicator)));
+        controls.push((Role::Autosave, format!("Autosave on change: {}", config.autosave_on_change), Prop::Autosave(!config.autosave_on_change)));
+        for (index, (role, label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(Button::new(SharedString::from(format!("layouts-property-{index}")))
-                .small().label(label).disabled(disabled || self.rehosting)
+            panel = panel.child(jump.button(role, Button::new(SharedString::from(format!("layouts-property-{index}")))
+                .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected == Some(token) && view.mount_is_current(&mount) && view.revision == revision
                         && view.current(window, cx) && !window.has_active_dialog(cx) {
                         view.set_layouts_property(token, property, cx);
                     }
-                })));
+                })), cx));
         }
         Some(panel.into_any_element())
     }

@@ -261,21 +261,19 @@ impl DiagramStudio {
             }).unwrap_or(false);
             if !current { return; }
             let apply = |target: &mut Window, app: &mut App| {
-                origin.studio.update(app, |studio, cx| {
-                    studio.apply_diagram_return(&origin, &draft, target, cx)
-                }).unwrap_or_else(|_| Err("The original Markdown Studio is no longer open.".into()))
+                origin.apply(&draft, target, app)
             };
             let outcome = if window.window_handle() == origin.host {
                 apply(window, app)
             } else {
                 origin.host.update(app, |_, target, app| apply(target, app))
-                    .unwrap_or_else(|_| Err("The original Markdown Studio host is unavailable.".into()))
+                    .unwrap_or_else(|_| Err("The original Mermaid block host is unavailable.".into()))
             };
             let _ = owner.update(app, |studio, cx| {
                 studio.message = match outcome {
                     Ok(true) => {
                         studio.links.consume(&origin.token);
-                        Some("Diagram source applied to Markdown Studio.".into())
+                        Some("Diagram source applied to its Mermaid block.".into())
                     }
                     Ok(false) => Some("The Mermaid source is already up to date.".into()),
                     Err(error) => Some(error),
@@ -1425,14 +1423,14 @@ impl Render for DiagramStudio {
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.drawio_controls(is_mermaid, locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.template_menu(locked, cx)))
             .when(is_mermaid || visual_document.is_some(), |row| row.child(self.help_examples_menu(locked, cx)))
-            .when(self.links.active().is_some(), |row| {
+            .when_some(self.links.active().map(Origin::return_label), |row, label| {
                 row.child(
                     self.jump.button(Button::new("diagram-use-in-markdown")
-                        .label("Use source in Markdown")
+                        .label(label)
                         .disabled(locked)
                         .on_click(cx.listener(|studio, _, window, cx| {
                             studio.return_markdown_source(window, cx);
-                        })), "markdown", "Use source in Markdown", 30, !locked, cx),
+                        })), "markdown", label, 30, !locked, cx),
                 )
             })
             .child(

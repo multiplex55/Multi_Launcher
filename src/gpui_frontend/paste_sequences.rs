@@ -2,8 +2,8 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::paste_sequence::{
-    HotkeyChord, MAX_STEPS_PER_SEQUENCE, PASTE_SEQUENCES_FILE, PlaybackMode, SequenceDraft, SequenceId,
-    SequenceInvocationContext, SequenceSnapshot, SequenceStore, Step,
+    HotkeyChord, MAX_SEQUENCE_DELAY_MS, MAX_STEPS_PER_SEQUENCE, PASTE_SEQUENCES_FILE, PlaybackMode,
+    SequenceDraft, SequenceId, SequenceInvocationContext, SequenceSnapshot, SequenceStore, Step,
 };
 
 mod floating;
@@ -217,6 +217,22 @@ fn prepare_authoring_change(
     Ok((candidate, selected))
 }
 
+fn parse_delay_ms(text: &str) -> Result<u32, String> {
+    text.trim().parse::<u32>().ok()
+        .filter(|value| *value <= MAX_SEQUENCE_DELAY_MS)
+        .ok_or_else(|| format!("Enter a whole number from 0 to {MAX_SEQUENCE_DELAY_MS} ms for the delay."))
+}
+
+fn set_playback_mode(draft: &mut SequenceDraft, mode: PlaybackMode, delay: &str) -> Result<(), String> {
+    // Paste-to-Advance ignores the delay during playback but still saves it.
+    // Validate before the field becomes read-only, leaving failed edits recoverable.
+    if mode == PlaybackMode::PasteToAdvance {
+        draft.delay_ms = parse_delay_ms(delay)?;
+    }
+    draft.mode = mode;
+    Ok(())
+}
+
 impl DraftEditor {
     fn new(
         draft: SequenceDraft,
@@ -261,13 +277,7 @@ impl DraftEditor {
     fn compose(&self, cx: &App) -> Result<SequenceDraft, String> {
         let mut draft = self.source.clone();
         draft.name = self.name.read(cx).value().to_string();
-        draft.delay_ms = self
-            .delay
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .map_err(|_| "Enter a whole number of milliseconds for the delay.".to_owned())?;
+        draft.delay_ms = parse_delay_ms(self.delay.read(cx).value().as_str())?;
         draft.steps = self
             .steps
             .iter()
@@ -710,13 +720,20 @@ impl PasteSequencesView {
             return;
         };
         let bound_remove = remove.filter(|id| current.sequence(*id).is_some_and(|sequence| sequence.hotkey.is_some()));
-        let change = || remove.map_or_else(
-            || self.draft.compose(cx).map(AuthoringChange::Save),
-            |id| Ok(AuthoringChange::Remove(id)),
-        );
+        let change = match remove {
+            Some(id) => AuthoringChange::Remove(id),
+            None => match self.draft.compose(cx) {
+                Ok(draft) => AuthoringChange::Save(draft),
+                Err(message) => {
+                    self.preview = preview::DraftPreview::Error(message);
+                    cx.notify();
+                    return;
+                }
+            },
+        };
         let (mut candidate, selected) =
             match if bound_remove.is_some() { Ok((current.clone(), None)) }
-                else { change().and_then(|change| prepare_authoring_change(current, change)) } {
+                else { prepare_authoring_change(current, change) } {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     self.status = Some(error);
@@ -1673,8 +1690,14 @@ impl PasteSequencesView {
             }
             EditorIntent::Select(id, revision) => self.select(id, revision, window, cx),
             EditorIntent::Mode(mode) if self.draft.source.mode != mode => {
-                self.draft.source.mode = mode;
-                self.preview.clear();
+                let delay = self.draft.delay.read(cx).value();
+                match set_playback_mode(&mut self.draft.source, mode, delay.as_str()) {
+                    Ok(()) => self.preview.clear(),
+                    Err(message) => {
+                        self.preview = preview::DraftPreview::Error(message);
+                        self.draft.delay.focus_handle(cx).focus(window, cx);
+                    }
+                }
             }
             EditorIntent::Mode(_) => {}
             EditorIntent::Add if self.draft.steps.len() < MAX_STEPS_PER_SEQUENCE => {
@@ -2362,6 +2385,40 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paste_authoring_rejects_invalid_delay_before_locking_the_field() {
+        use super::{PlaybackMode, parse_delay_ms, set_playback_mode};
+        for mode in [PlaybackMode::Automatic, PlaybackMode::ManualAdvance] {
+            let mut draft = SequenceDraft::new("Test", vec![]);
+            draft.mode = mode;
+            draft.delay_ms = 250;
+            let original = draft.clone();
+            for delay in ["", "  ", "abc", "1.5", "-1", "60001", "4294967296"] {
+                let error = set_playback_mode(&mut draft, PlaybackMode::PasteToAdvance, delay)
+                    .expect_err("an invalid delay must stay editable");
+                assert_eq!(parse_delay_ms(delay), Err(error.clone()));
+                assert!(error.contains("0 to 60000 ms"));
+                assert_eq!(draft, original);
+            }
+        }
+    }
+
+    #[test]
+    fn paste_authoring_retains_edited_delay_across_paste_to_advance() {
+        use super::{PlaybackMode, parse_delay_ms, set_playback_mode};
+        for (text, expected) in [("0", 0), (" 00127 ", 127), ("60000", 60_000)] {
+            let mut draft = SequenceDraft::new("Test", vec![]);
+            draft.mode = PlaybackMode::Automatic;
+            draft.delay_ms = 250;
+            for mode in [PlaybackMode::PasteToAdvance, PlaybackMode::ManualAdvance, PlaybackMode::Automatic] {
+                set_playback_mode(&mut draft, mode, text).unwrap();
+                assert_eq!(draft.mode, mode);
+                assert_eq!(draft.delay_ms, expected);
+                assert_eq!(parse_delay_ms(text), Ok(expected));
+            }
+        }
+    }
+
     #[test]
     fn paste_authoring_mode_jump_and_step_selection_follow_the_draft() {
         use super::{EditorIntent, PlaybackMode, jump::button_target};

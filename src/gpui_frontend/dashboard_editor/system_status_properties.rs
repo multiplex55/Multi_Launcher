@@ -93,15 +93,17 @@ impl Editor {
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
+        let disabled = disabled || self.rehosting;
+        let jump = self.system_bindings(token, &slot.widget, disabled);
         let mut panel = div().id("dashboard-system-controls-properties").flex().flex_col().gap_1()
             .child(Label::new("Settings")).child(Label::new("Widget: system_controls"))
-            .child(Button::new("dashboard-system-controls-reset").small().label("Reset to defaults")
-                .disabled(disabled || self.rehosting)
+            .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-system-controls-reset").small().label("Reset to defaults")
+                .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
                         view.reset_system_controls(token, window, cx);
                     }
-                })));
+                })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid System Controls settings.")).into_any_element());
         };
@@ -121,15 +123,15 @@ impl Editor {
         controls.push((format!("Manual refresh only: {}", config.manual_refresh_only), Prop::ManualOnly(!config.manual_refresh_only)));
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(Button::new(SharedString::from(format!("system-controls-property-{index}")))
-                .small().label(label).disabled(disabled || self.rehosting)
+            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("system-controls-property-{index}")))
+                .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected == Some(token) && view.mount_is_current(&mount)
                         && view.revision == revision && view.current(window, cx)
                         && !window.has_active_dialog(cx) {
                         view.set_system_controls_property(token, property, cx);
                     }
-                })));
+                })), cx));
         }
         Some(panel.into_any_element())
     }
@@ -184,15 +186,17 @@ impl Editor {
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
+        let disabled = disabled || self.rehosting;
+        let jump = self.system_bindings(token, &slot.widget, disabled);
         let mut panel = div().id("dashboard-system-actions-properties").flex().flex_col().gap_1()
             .child(Label::new("Settings")).child(Label::new("Widget: system"))
-            .child(Button::new("dashboard-system-actions-reset").small().label("Reset to defaults")
-                .disabled(disabled || self.rehosting)
+            .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-system-actions-reset").small().label("Reset to defaults")
+                .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
                         view.reset_system_actions(token, window, cx);
                     }
-                })));
+                })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid System Controls settings.")).into_any_element());
         };
@@ -212,15 +216,15 @@ impl Editor {
         controls.push((format!("Manual refresh only: {}", config.manual_refresh_only), Prop::ManualOnly(!config.manual_refresh_only)));
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(Button::new(SharedString::from(format!("system-actions-property-{index}")))
-                .small().label(label).disabled(disabled || self.rehosting)
+            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("system-actions-property-{index}")))
+                .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected == Some(token) && view.mount_is_current(&mount)
                         && view.revision == revision && view.current(window, cx)
                         && !window.has_active_dialog(cx) {
                         view.set_system_actions_property(token, property, cx);
                     }
-                })));
+                })), cx));
         }
         Some(panel.into_any_element())
     }
@@ -282,15 +286,17 @@ impl Editor {
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
+        let disabled = disabled || self.rehosting;
+        let jump = self.system_bindings(token, &slot.widget, disabled);
         let mut panel = div().id("dashboard-system-status-properties").flex().flex_col().gap_1()
             .child(Label::new("Settings")).child(Label::new(if volume { "Widget: volume" } else { "Widget: system_status" }))
-            .child(Button::new("dashboard-system-status-reset").small().label("Reset to defaults")
-                .disabled(disabled || self.rehosting)
+            .child(self.jump_reset(token, &slot.widget, disabled, Button::new("dashboard-system-status-reset").small().label("Reset to defaults")
+                .disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.mount_is_current(&reset_mount) && view.revision == revision {
+                    if view.selected == Some(token) && view.mount_is_current(&reset_mount) && view.revision == revision {
                         view.reset_system_status(token, window, cx);
                     }
-                })));
+                })), cx));
         let Ok(config) = config else {
             return Some(panel.child(Label::new("Invalid System Status settings.")).into_any_element());
         };
@@ -320,8 +326,8 @@ impl Editor {
         }
         for (index, (label, property)) in controls.into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(Button::new(SharedString::from(format!("system-status-property-{index}")))
-                .small().label(label).disabled(disabled || self.rehosting)
+            panel = panel.child(jump.button(index, Button::new(SharedString::from(format!("system-status-property-{index}")))
+                .small().label(label).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected == Some(token) && view.mount_is_current(&mount)
                         && view.revision == revision && view.current(window, cx)
@@ -329,7 +335,7 @@ impl Editor {
                     {
                         view.set_system_status_property(token, property, cx);
                     }
-                })));
+                })), cx));
         }
         Some(panel.into_any_element())
     }

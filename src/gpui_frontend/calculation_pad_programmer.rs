@@ -300,6 +300,7 @@ impl CalculationPadView {
         }
         self.comparison.open = true;
         self.comparison.epoch = self.comparison.epoch.wrapping_add(1);
+        self.request_body_reveal(BodySection::Compare, window, cx);
         cx.notify();
     }
 
@@ -497,6 +498,7 @@ impl CalculationPadView {
                     view.comparison.candidate_basis = None;
                     view.comparison.epoch = epoch.wrapping_add(1);
                     view.revoke_copy();
+                    view.request_body_reveal(BodySection::Source, window, cx);
                     cx.notify();
                 })),
         )

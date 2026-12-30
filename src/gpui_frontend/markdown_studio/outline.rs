@@ -145,6 +145,7 @@ pub(super) struct ReviewSummary {
 
 #[derive(gpui::IntoElement)]
 pub(super) struct View {
+    pub(super) jump: super::jump::Paint,
     pub(super) studio: gpui::WeakEntity<super::Studio>,
     pub(super) stamp: Stamp,
     pub(super) data: Arc<OutlineData>,
@@ -192,7 +193,7 @@ impl gpui::RenderOnce for View {
             .gap_1()
             .child(
                 gpui::div().flex().items_center().child(
-                    Button::new("studio-outline-toggle")
+                    self.jump.button(Button::new("studio-outline-toggle")
                         .label(if self.expanded {
                             "▾ Outline"
                         } else {
@@ -206,7 +207,7 @@ impl gpui::RenderOnce for View {
                                     cx.notify();
                                 }
                             });
-                        }),
+                        }), "studio-outline-toggle", "Outline", self.owns_input, cx),
                 ),
             );
 
@@ -275,7 +276,7 @@ impl gpui::RenderOnce for View {
                                 .child({
                                     let studio = studio.clone();
                                     let request = request.clone();
-                                    Button::new("studio-outline-confirm")
+                                    self.jump.button(Button::new("studio-outline-confirm")
                                         .label("Confirm section move")
                                         .disabled(!self.owns_input)
                                         .on_click(move |_, window, app| {
@@ -286,11 +287,11 @@ impl gpui::RenderOnce for View {
                                                     cx,
                                                 );
                                             });
-                                        })
+                                        }), "studio-outline-confirm", "Confirm section move", self.owns_input, cx)
                                 })
                                 .child({
                                     let studio = studio.clone();
-                                    Button::new("studio-outline-cancel")
+                                    self.jump.button(Button::new("studio-outline-cancel")
                                         .label("Cancel move")
                                         .disabled(!self.owns_input)
                                         .on_click(move |_, window, app| {
@@ -301,7 +302,7 @@ impl gpui::RenderOnce for View {
                                                     cx,
                                                 );
                                             });
-                                        })
+                                        }), "studio-outline-cancel", "Cancel move", self.owns_input, cx)
                                 }),
                         ),
                 );
@@ -318,7 +319,8 @@ impl gpui::RenderOnce for View {
                     .gap_1()
                     .child({
                         let studio = studio.clone();
-                        Button::new("studio-outline-up")
+                        let available = up.is_some();
+                        self.jump.button(Button::new("studio-outline-up")
                             .label("Move up")
                             .disabled(!self.owns_input || up.is_none() || self.review.is_some())
                             .on_click(move |_, window, app| {
@@ -331,11 +333,12 @@ impl gpui::RenderOnce for View {
                                         );
                                     });
                                 }
-                            })
+                            }), "studio-outline-up", "Move up", self.owns_input && available && self.review.is_none(), cx)
                     })
                     .child({
                         let studio = studio.clone();
-                        Button::new("studio-outline-down")
+                        let available = down.is_some();
+                        self.jump.button(Button::new("studio-outline-down")
                             .label("Move down")
                             .disabled(!self.owns_input || down.is_none() || self.review.is_some())
                             .on_click(move |_, window, app| {
@@ -348,7 +351,7 @@ impl gpui::RenderOnce for View {
                                         );
                                     });
                                 }
-                            })
+                            }), "studio-outline-down", "Move down", self.owns_input && available && self.review.is_none(), cx)
                     }),
             );
 
@@ -376,7 +379,7 @@ impl gpui::RenderOnce for View {
                         .items_center()
                         .pl(indent)
                         .child(
-                            Button::new(format!("studio-outline-heading-{heading_start}"))
+                            self.jump.button(Button::new(format!("studio-outline-heading-{heading_start}"))
                                 .label(heading.title.clone())
                                 .selected(selected)
                                 .disabled(!self.owns_input)
@@ -389,7 +392,7 @@ impl gpui::RenderOnce for View {
                                             cx,
                                         );
                                     });
-                                }),
+                                }), &format!("studio-outline-heading-{heading_start}"), "Outline heading", self.owns_input, cx),
                         );
 
                     if self.owns_input && self.review.is_none() {

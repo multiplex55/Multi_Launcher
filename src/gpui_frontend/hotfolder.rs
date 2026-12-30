@@ -610,8 +610,12 @@ impl HotFolderExternalActionAdapter for NativeActions {
     }
 }
 
-pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool, lifetime: super::mkmacro::playback::Lifetime, launcher: LauncherPublication, admission: Arc<RestartAdmission>) -> Arc<Mutex<HotFolderRuntimeDriver>> {
-    let driver = HotFolderRuntimeDriver::new_with_activity(root.clone(), Arc::new(MacroActions { lifetime, directory: root.path().to_path_buf(), launcher, admission }), activity);
+pub(super) fn start_runtime(root: &multi_launcher::platform::app_data::AppDataRoot, activity: multi_launcher::activity::ActivityCenter, enabled: bool, lifetime: super::mkmacro::playback::Lifetime, launcher: LauncherPublication, admission: Arc<RestartAdmission>, timer: Option<&multi_launcher::plugins::timer_session::TimerSession>) -> Arc<Mutex<HotFolderRuntimeDriver>> {
+    let adapter = Arc::new(MacroActions { lifetime, directory: root.path().to_path_buf(), launcher, admission });
+    let driver = match timer {
+        Some(timer) => timer.hotfolder_runtime(root.clone(), adapter, activity),
+        None => HotFolderRuntimeDriver::new_with_activity(root.clone(), adapter, activity),
+    };
     if enabled { let _ = driver.start(HotFolderCapabilityInputs::empty()); }
     Arc::new(Mutex::new(driver))
 }
@@ -622,6 +626,15 @@ fn chosen_path(
     path: Option<PathBuf>,
 ) -> Option<PathBuf> {
     path.filter(|_| issued == current)
+}
+
+fn inbox_rule_at<'a>(store: &'a HotFolderRulesSnapshot, revision: u64, id: &str) -> Option<&'a HotFolderRule> {
+    if store.revision != revision || store.is_write_blocked() { return None; }
+    store.rules.iter().find(|rule| rule.id.as_str() == id)
+}
+
+fn inbox_draft_matches(mode: EditorMode, revision: u64, id: &RuleId, expected: u64, requested: &str) -> bool {
+    mode == EditorMode::Existing && revision == expected && id.as_str() == requested
 }
 
 pub(super) struct HotFolderView {
@@ -688,6 +701,7 @@ impl HotFolderView {
         admission: Arc<RestartAdmission>,
         runtime: Arc<Mutex<HotFolderRuntimeDriver>>,
         mount: MountIdentity,
+        load: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -714,8 +728,15 @@ impl HotFolderView {
             launcher_picker: None,
             notice: None,
         };
-        view.load(window, cx);
+        if load { view.load(window, cx); }
         view
+    }
+
+    fn accepts_inbox_rule(&self, revision: u64, rule: &str) -> bool {
+        self.pending.is_none() && self.preview.is_none() && self.delete_confirmation.is_none()
+            && self.clear_confirmation.is_none() && self.macro_picker.is_none() && self.launcher_picker.is_none()
+            && self.editor.as_ref().is_none_or(|editor| inbox_draft_matches(
+                editor.mode, editor.expected_revision, &editor.rule.id, revision, rule))
     }
 
     pub(super) fn restart_blocker(&self, _: &App) -> Option<&'static str> {
@@ -1868,6 +1889,53 @@ impl RootWindow {
 
     #[inline(never)]
     pub(super) fn open_hotfolder_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.mount_hotfolder_view(true, window, cx);
+    }
+
+    pub(super) fn open_inbox_rule(&mut self, rule: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !window.is_window_active() || window.has_active_prompt() || !self.floating_workspace_host_is_current()
+            || !checked_active_dialog_owner(window).is_ok_and(|native| native.is_some() && native == self.native_window)
+            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "hotfolder")
+        { return false; }
+        let revision = {
+            let Ok(driver) = self.hotfolder_runtime.try_lock() else { return false; };
+            let snapshot = driver.snapshot();
+            let Some(store) = snapshot.store.filter(|_| snapshot.loaded) else { return false; };
+            if inbox_rule_at(&store, store.revision, rule).is_none() { return false; }
+            store.revision
+        };
+        if self.hotfolder_view.as_ref().is_some_and(|view| !view.read(cx).accepts_inbox_rule(revision, rule)) {
+            return false;
+        }
+        // The runtime is already loaded. An asynchronous Load here would race the editor.
+        let Some(mount) = self.mount_hotfolder_view(false, window, cx) else { return false; };
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || self.floating_workspace.focused_window() != Some(KEY)
+            || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
+        { return false; }
+        let Some(view) = &self.hotfolder_view else { return false; };
+        let snapshot = match self.hotfolder_runtime.try_lock() {
+            Ok(driver) => driver.snapshot(),
+            Err(_) => return false,
+        };
+        if !snapshot.loaded { return false; }
+        let Some(current) = snapshot.store.as_ref().and_then(|store| inbox_rule_at(store, revision, rule)).cloned()
+            else { return false; };
+        view.update(cx, |view, cx| {
+            if !view.open || view.mount != mount || !view.accepts_inbox_rule(revision, rule) { return false; }
+            if view.editor.is_some() { return true; }
+            view.report = Some(history::RuntimeReport::from_snapshot(&snapshot));
+            view.paused = snapshot.paused;
+            view.snapshot = snapshot.store;
+            view.generation = view.generation.wrapping_add(1);
+            view.notice = None;
+            view.editor = Some(Editor::from_rule(EditorMode::Existing, revision, current, window, cx));
+            cx.notify();
+            true
+        })
+    }
+
+    fn mount_hotfolder_view(&mut self, load: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<MountIdentity> {
         if self.restart_admission.is_fenced()
             || self.plugin_membership_uncertain
             || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "hotfolder")
@@ -1878,7 +1946,7 @@ impl RootWindow {
                 .root_window
                 .is_none_or(|host| host.window_id() != window.window_handle().window_id())
         {
-            return;
+            return None;
         }
         let mount = if let Some(view) = &self.hotfolder_view {
             view.update(cx, |view, cx| {
@@ -1889,7 +1957,7 @@ impl RootWindow {
                         session_epoch: next,
                     };
                     view.open = true;
-                    if view.editor.is_none() {
+                    if load && view.editor.is_none() {
                         view.load(window, cx);
                     }
                     cx.notify();
@@ -1905,7 +1973,7 @@ impl RootWindow {
             let runtime = self.hotfolder_runtime.clone();
             let admission = self.restart_admission.clone();
             self.hotfolder_view =
-                Some(cx.new(|cx| HotFolderView::new(root, admission, runtime, mount, window, cx)));
+                Some(cx.new(|cx| HotFolderView::new(root, admission, runtime, mount, load, window, cx)));
             mount
         };
         if !self.floating_workspace.is_mounted(KEY, mount) {
@@ -1914,6 +1982,7 @@ impl RootWindow {
         }
         self.raise_floating_workspace_window(KEY, mount, window, cx);
         cx.notify();
+        Some(mount)
     }
 
     fn close_hotfolder_view(
@@ -2460,6 +2529,27 @@ mod tests {
         ));
         action.action = "hotfolder:resume".into();
         assert!(!provider_is_current(query, &action, Some(&enabled), None));
+    }
+
+    #[test]
+    fn hotfolder_inbox_requires_exact_live_rule_and_compatible_draft() {
+        use super::{EditorMode, inbox_draft_matches, inbox_rule_at};
+        let temp = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(temp.path().join("settings.json")).unwrap();
+        let mut snapshot = HotFolderRulesStore::new(&root).load().snapshot;
+        let rule = fixture(temp.path());
+        let id = rule.id.as_str();
+        snapshot.rules.push(rule.clone());
+        let rev = snapshot.revision;
+        assert!(inbox_rule_at(&snapshot, rev, id) == Some(&rule));
+        assert!(inbox_rule_at(&snapshot, rev, &format!("{id} ")).is_none());
+        assert!(inbox_rule_at(&snapshot, rev.wrapping_add(1), id).is_none());
+        assert!(inbox_draft_matches(EditorMode::Existing, rev, &rule.id, rev, id));
+        assert!(!inbox_draft_matches(EditorMode::New, rev, &rule.id, rev, id));
+        assert!(!inbox_draft_matches(EditorMode::Existing, rev, &rule.id, rev, "other"));
+        assert!(!inbox_draft_matches(EditorMode::Existing, rev, &rule.id, rev.wrapping_add(1), id));
+        snapshot.rules.clear();
+        assert!(inbox_rule_at(&snapshot, rev, id).is_none());
     }
 
     fn fixture(path: &std::path::Path) -> HotFolderRule {

@@ -262,7 +262,11 @@ enum EditorScope {
     CalendarChild,
     Pad,
     Reference,
+    Snippets,
+    SnippetPreview,
+    StandaloneFill,
     Hotkeys,
+    MarkdownStudio,
     ImageCompare,
     HotFolder,
     Dependencies,
@@ -318,8 +322,16 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         Some(EditorScope::Calendar)
     } else if has("CalculationReference") {
         Some(EditorScope::Reference)
+    } else if has("SnippetFillWindow") {
+        Some(EditorScope::StandaloneFill)
+    } else if has("SnippetPreviewPrompt") {
+        Some(EditorScope::SnippetPreview)
+    } else if has("SnippetsWindow") {
+        Some(EditorScope::Snippets)
     } else if has("HotkeyDirectoryPane") {
         Some(EditorScope::Hotkeys)
+    } else if has("MarkdownStudioPane") {
+        Some(EditorScope::MarkdownStudio)
     } else if has("ImageComparePane") {
         Some(EditorScope::ImageCompare)
     } else if has("HotFolderPane") {
@@ -378,6 +390,9 @@ pub(super) fn dispatch(
     }
     let dialog = context_stack_has_primary(contexts, "Dialog")
         || context_stack_has_primary(contexts, "AlertDialog");
+    if context_stack_has_primary(contexts, "NoteTemplates") {
+        return note_templates::dispatch(receipt, window, app);
+    }
     if context_stack_has_primary(contexts, "PasteParameterPrompt") {
         let mut editor = None;
         let handled = root.update(app, |root, cx| {
@@ -490,7 +505,10 @@ pub(super) fn dispatch(
     let mut calendar = None;
     let mut pad = None;
     let mut reference = None;
+    let mut snippets = None;
+    let mut snippet_preview = None;
     let mut hotkey_directory = None;
+    let mut markdown = None;
     let mut image_compare = None;
     let mut hotfolder = None;
     let mut dependencies = None;
@@ -604,7 +622,25 @@ pub(super) fn dispatch(
                 EditorScope::Pad => pad = root.calculation_pad_view.clone(),
                 EditorScope::QuickNotes => quick_notes = root.quick_notes_view.clone(),
                 EditorScope::Calendar | EditorScope::CalendarChild => calendar = root.calendar_view.clone(),
+                EditorScope::StandaloneFill => {}
+                EditorScope::Snippets | EditorScope::SnippetPreview => {
+                    if let Some(view) = &root.snippets_view {
+                        let state = view.read(cx);
+                        if !state.rehosting
+                            && state.is_mounted_in(window.window_handle().window_id(), state.popout)
+                            && (state.popout || !root.root_menu_or_dialog_open(contexts))
+                            && exact_host(root, root.snippets_popup.as_ref(), state.popout, receipt, window)
+                        {
+                            if scope == EditorScope::SnippetPreview {
+                                snippet_preview = state.preview_jump_child(window);
+                            } else {
+                                snippets = Some(view.clone());
+                            }
+                        }
+                    }
+                }
                 EditorScope::Hotkeys => hotkey_directory = hosted_jump_view(root, root.hotkey_directory.clone(), contexts, receipt, window, cx),
+                EditorScope::MarkdownStudio => markdown = hosted_jump_view(root, root.markdown_studio.clone(), contexts, receipt, window, cx),
                 EditorScope::ImageCompare => image_compare = hosted_jump_view(root, root.image_compare.view.clone(), contexts, receipt, window, cx),
                 EditorScope::HotFolder => {
                     if !root.root_menu_or_dialog_open(contexts) && exact_host(root, None, false, receipt, window) {
@@ -749,8 +785,17 @@ pub(super) fn dispatch(
             }
         });
     }
+    if let Some(view) = snippet_preview {
+        return view.update(app, |view, cx| view.handle_preview_jump(receipt, window, cx));
+    }
+    if let Some(view) = snippets {
+        return view.update(app, |view, cx| view.handle_snippets_jump(receipt, window, cx));
+    }
     if let Some(view) = hotkey_directory {
         return view.update(app, |view, cx| view.handle_hotkey_directory_jump(receipt, window, cx));
+    }
+    if let Some(view) = markdown {
+        return view.update(app, |view, cx| view.handle_markdown_jump(receipt, window, cx));
     }
     if let Some(view) = image_compare {
         return view.update(app, |view, cx| view.handle_image_compare_jump(receipt, window, cx));
@@ -898,7 +943,11 @@ mod tests {
         assert_eq!(route(&["CalculationPadWindow", "CalculationPad"]), Some(Pad));
         assert_eq!(route(&["CalculationPad", "CalculationReference"]), Some(Reference));
         assert_eq!(route(&["CalculationReference"]), Some(Reference));
+        assert_eq!(route(&["SnippetsWindow", "Input"]), Some(Snippets));
+        assert_eq!(route(&["SnippetsWindow", "SnippetPreviewPrompt", "Input"]), Some(SnippetPreview));
+        assert_eq!(route(&["SnippetFillWindow", "Input"]), Some(StandaloneFill));
         assert_eq!(route(&["HotkeyDirectoryPane"]), Some(Hotkeys));
+        assert_eq!(route(&["MarkdownStudioPane", "Input"]), Some(MarkdownStudio));
         assert_eq!(route(&["ImageComparePane"]), Some(ImageCompare));
         assert_eq!(route(&["HotFolderPane"]), Some(HotFolder));
         assert_eq!(route(&["CalculationPadWindow", "CalculationDependencies"]), Some(Dependencies));

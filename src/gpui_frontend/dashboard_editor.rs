@@ -27,6 +27,9 @@ mod timers_properties;
 mod stopwatch_properties;
 mod browser_tabs_properties;
 mod clipboard_snippets_properties;
+mod monitor_properties;
+mod notes_display_properties;
+mod reference_properties;
 mod system_status_properties;
 mod layouts_properties;
 mod now_playing_properties;
@@ -2107,6 +2110,12 @@ impl Editor {
             "browser_tabs" => browser_tabs_properties::Properties { editor, disabled }.into_any_element(),
             "stopwatch" => stopwatch_properties::Properties { editor, disabled }.into_any_element(),
             "clipboard_snippets" => clipboard_snippets_properties::Properties { editor, disabled }.into_any_element(),
+            "windows" | "windows_overview" | "processes" | "recycle_bin" =>
+                monitor_properties::Properties { editor, disabled }.into_any_element(),
+            "notes_graph" | "notes_recent" =>
+                notes_display_properties::Properties { editor, disabled }.into_any_element(),
+            "gesture_recent" | "gesture_cheat_sheet" | "snippets_favorites" =>
+                recent_commands_properties::Properties { editor, disabled }.into_any_element(),
             "system_status" | "volume" => system_status_properties::Properties { editor, disabled }.into_any_element(),
             "system_controls" => system_status_properties::SystemControlsProperties { editor, disabled }.into_any_element(),
             "system" => system_status_properties::SystemActionsProperties { editor, disabled }.into_any_element(),

@@ -6,7 +6,10 @@ pub use checked::{CheckedCalendarOwner, CheckedCalendarSnapshot};
 pub use event_mutation::{RecurrenceScope, calendar_occurrence_is_current, calendar_occurrence_stamp};
 pub(crate) use event_mutation::{apply_delete_scope, duplicate_occurrence, occurrence_index};
 pub use event_mutation::CalendarMutation;
-pub(crate) use inbox_reminders::{CalendarInboxReminders, related_inbox_calendar_occurrence};
+pub(crate) use inbox_reminders::{
+    CalendarInboxReminders, related_inbox_calendar_occurrence,
+    related_inbox_calendar_occurrence_from_events,
+};
 use crate::actions::Action;
 use crate::common::entity_ref::{EntityKind, EntityRef};
 use crate::common::json_watch::{JsonWatcher, watch_json};

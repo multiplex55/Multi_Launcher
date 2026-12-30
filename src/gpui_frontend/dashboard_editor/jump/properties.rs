@@ -1,6 +1,7 @@
 //! Property renderers run during layout. Their weak draft lease registers only
 //! mounted controls in the same frame as the toolbar and token-ordered slots.
 use super::*;
+use multi_launcher::dashboard::checked_editor::reference_properties::ReferenceWidget;
 use calendar_properties::CalendarControl;
 use clipboard_snippets_properties::Count as ClipboardCount;
 use recent_commands_properties::{CountWidget, HistoryToggle};
@@ -9,6 +10,13 @@ mod quick_tools;
 mod recent_notes;
 mod tempfiles;
 mod scratchpad;
+mod monitor;
+mod plugin_home;
+pub(in crate::gpui_frontend::dashboard_editor) use plugin_home::PluginHomeControl;
+mod notes_display;
+mod media;
+mod system;
+mod todo_focus;
 mod pinned_results;
 mod query_list;
 pub(in crate::gpui_frontend::dashboard_editor) use query_list::{QueryListBindings, QueryListControl};
@@ -19,6 +27,10 @@ pub(in crate::gpui_frontend::dashboard_editor) use quick_tools::{QuickBindings, 
 pub(in crate::gpui_frontend::dashboard_editor) use recent_notes::NotesControl;
 pub(in crate::gpui_frontend::dashboard_editor) use tempfiles::TempfilesControl;
 pub(in crate::gpui_frontend::dashboard_editor) use scratchpad::ScratchpadControl;
+pub(in crate::gpui_frontend::dashboard_editor) use monitor::{MonitorBindings, MonitorControl};
+pub(in crate::gpui_frontend::dashboard_editor) use notes_display::NotesDisplayControl;
+pub(in crate::gpui_frontend::dashboard_editor) use media::MediaControl;
+pub(in crate::gpui_frontend::dashboard_editor) use todo_focus::TodoFocusControl;
 pub(in crate::gpui_frontend::dashboard_editor) use pinned_results::{PinnedResultsBindings, PinnedResultsControl};
 pub(in crate::gpui_frontend::dashboard_editor) use todo::{TodoBindings, TodoControl};
 
@@ -29,13 +41,14 @@ enum Property {
     WidgetCount(CountWidget),
     HistoryToggle(HistoryToggle),
     NotesShowCounts,
+    GestureShowDisabled,
     Clipboard(ClipboardCount),
     ShowSystem,
     Reset,
 }
 
 impl Property {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 18] = [
         Self::TimerCount,
         Self::Recent,
         Self::WidgetCount(CountWidget::CommandHistory),
@@ -46,6 +59,10 @@ impl Property {
         Self::WidgetCount(CountWidget::ClipboardRecent),
         Self::WidgetCount(CountWidget::NotesTags),
         Self::NotesShowCounts,
+        Self::WidgetCount(CountWidget::Reference(ReferenceWidget::GestureRecent)),
+        Self::WidgetCount(CountWidget::Reference(ReferenceWidget::GestureCheatSheet)),
+        Self::GestureShowDisabled,
+        Self::WidgetCount(CountWidget::Reference(ReferenceWidget::SnippetsFavorites)),
         Self::Clipboard(ClipboardCount::Clipboard),
         Self::Clipboard(ClipboardCount::Snippets),
         Self::ShowSystem,
@@ -88,7 +105,8 @@ impl Owner {
             "timers" if editor.timers_config(token)?.is_ok() => {
                 Some(Counts::Timers(&editor.current_timers_fields()?.input))
             }
-            "command_history" | "recent_commands" | "frequent_commands" | "clipboard_recent" | "notes_tags" => {
+            "command_history" | "recent_commands" | "frequent_commands" | "clipboard_recent" | "notes_tags"
+            | "gesture_recent" | "gesture_cheat_sheet" | "snippets_favorites" => {
                 let fields = editor.current_count_fields()?;
                 (fields.kind.widget_name() == widget)
                     .then_some(Counts::Single(fields.kind, &fields.input))
@@ -144,6 +162,7 @@ impl Owner {
                     kind == *current && self.widget == kind.widget_name()
                 }
                 (Property::NotesShowCounts, Some(Counts::Single(CountWidget::NotesTags, _))) => self.widget == "notes_tags",
+                (Property::GestureShowDisabled, Some(Counts::Single(CountWidget::Reference(ReferenceWidget::GestureCheatSheet), _))) => self.widget == "gesture_cheat_sheet",
                 (
                     Property::HistoryToggle(_),
                     Some(Counts::Single(CountWidget::CommandHistory, _)),
@@ -179,6 +198,10 @@ impl Owner {
                     CountWidget::FrequentCommands => ("count", "Command count"),
                     CountWidget::ClipboardRecent => ("count", "Clipboard item count"),
                     CountWidget::NotesTags => ("count", "Tag count"),
+                    CountWidget::Reference(widget) => (
+                        if widget == ReferenceWidget::SnippetsFavorites { "snippets-favorites/count" } else { "count" },
+                        reference_properties::count_label(widget),
+                    ),
                 };
                 (
                     format!("slot/{token:?}/widget/{}/{path}", kind.widget_name()),
@@ -190,6 +213,10 @@ impl Owner {
             Property::NotesShowCounts => (
                 format!("slot/{token:?}/widget/notes_tags/show-counts"),
                 "Show counts", TargetKind::Checkbox, 2,
+            ),
+            Property::GestureShowDisabled => (
+                format!("slot/{token:?}/widget/gesture_cheat_sheet/show-disabled"),
+                "Show disabled", TargetKind::Checkbox, 2,
             ),
             Property::HistoryToggle(toggle) => {
                 let (path, label) = match toggle {
@@ -376,6 +403,12 @@ pub(super) struct PropertyTargets {
     notes: Option<recent_notes::Targets>,
     tempfiles: Option<tempfiles::Targets>,
     scratchpad: Option<scratchpad::Targets>,
+    monitor: Option<monitor::Targets>,
+    plugin_home: Option<plugin_home::Targets>,
+    notes_display: Option<notes_display::Targets>,
+    media: Option<media::Targets>,
+    system: Option<system::Targets>,
+    todo_focus: Option<todo_focus::Targets>,
     pinned_results: Option<pinned_results::Targets>,
     query_list: Option<query_list::Targets>,
     weather: Option<weather::Targets>,
@@ -398,6 +431,12 @@ impl PropertyTargets {
         let notes = recent_notes::Targets::new(editor, &owner, cx);
         let tempfiles = tempfiles::Targets::new(editor, &owner, cx);
         let scratchpad = scratchpad::Targets::new(editor, &owner, cx);
+        let monitor = monitor::Targets::new(editor, &owner, cx);
+        let plugin_home = plugin_home::Targets::new(editor, &owner, cx);
+        let notes_display = notes_display::Targets::new(editor, &owner, cx);
+        let media = media::Targets::new(editor, &owner, cx);
+        let system = system::Targets::new(editor, &owner, cx);
+        let todo_focus = todo_focus::Targets::new(editor, &owner, cx);
         let pinned_results = pinned_results::Targets::new(editor, &owner, cx);
         let query_list = query_list::Targets::new(editor, &owner, cx);
         let weather = weather::Targets::new(editor, &owner, cx);
@@ -423,6 +462,12 @@ impl PropertyTargets {
             notes,
             tempfiles,
             scratchpad,
+            monitor,
+            plugin_home,
+            notes_display,
+            media,
+            system,
+            todo_focus,
             pinned_results,
             query_list,
             weather,
@@ -442,6 +487,12 @@ impl PropertyTargets {
             || self.notes.is_some()
             || self.tempfiles.is_some()
             || self.scratchpad.is_some()
+            || self.monitor.is_some()
+            || self.plugin_home.is_some()
+            || self.notes_display.is_some()
+            || self.media.is_some()
+            || self.system.is_some()
+            || self.todo_focus.is_some()
             || self.pinned_results.is_some()
             || self.query_list.is_some()
             || self.weather.is_some()
@@ -485,6 +536,12 @@ impl PropertyTargets {
                         .and_then(|p| p.controls.resolve(core, frame, id))
                 })
                 .or_else(|| self.scratchpad.as_ref()?.controls.resolve(core, frame, id))
+                .or_else(|| self.monitor.as_ref()?.controls.resolve(core, frame, id))
+                .or_else(|| self.plugin_home.as_ref()?.controls.resolve(core, frame, id))
+                .or_else(|| self.notes_display.as_ref()?.controls.resolve(core, frame, id))
+                .or_else(|| self.media.as_ref()?.controls.resolve(core, frame, id))
+                .or_else(|| self.system.as_ref()?.controls.resolve(core, frame, id))
+                .or_else(|| self.todo_focus.as_ref()?.controls.resolve(core, frame, id))
                 .or_else(|| {
                     self.pinned_results
                         .as_ref()
@@ -513,7 +570,7 @@ impl PropertyTargets {
                 .history_toggles
                 .as_ref()
                 .map(|targets| targets[toggle.index()].clone()),
-            (Property::Recent | Property::ShowSystem | Property::NotesShowCounts, _) => Some(self.toggle.clone()),
+            (Property::Recent | Property::ShowSystem | Property::NotesShowCounts | Property::GestureShowDisabled, _) => Some(self.toggle.clone()),
             (Property::Reset, _) => Some(self.reset.clone()),
             _ => None,
         }
@@ -541,6 +598,30 @@ impl PropertyTargets {
                 .is_some_and(|p| p.controls.action_focused(window))
             || self
                 .scratchpad
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
+                .monitor
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
+                .plugin_home
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
+                .notes_display
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
+                .system
+                .as_ref()
+                .is_some_and(|p| p.controls.action_focused(window))
+            || self
+                .todo_focus
                 .as_ref()
                 .is_some_and(|p| p.controls.action_focused(window))
             || self
@@ -575,6 +656,12 @@ impl Editor {
             && self.notes_targets_current()
             && self.tempfiles_targets_current()
             && self.scratchpad_targets_current()
+            && self.monitor_targets_current()
+            && self.plugin_home_targets_current(cx)
+            && self.notes_display_targets_current()
+            && self.media_targets_current()
+            && self.system_targets_current()
+            && self.todo_focus_targets_current()
             && self.pinned_results_targets_current(cx)
             && self.query_list_targets_current()
             && self.weather_targets_current(cx)
@@ -734,6 +821,12 @@ impl Editor {
         self.jump_property_toggle(token, "notes_tags", Property::NotesShowCounts, disabled, checkbox, cx)
     }
 
+    pub(in crate::gpui_frontend::dashboard_editor) fn jump_gesture_show_disabled(
+        &self, token: SlotToken, disabled: bool, checkbox: Checkbox, cx: &App,
+    ) -> AnyElement {
+        self.jump_property_toggle(token, "gesture_cheat_sheet", Property::GestureShowDisabled, disabled, checkbox, cx)
+    }
+
     pub(in crate::gpui_frontend::dashboard_editor) fn jump_timer_recent(
         &self,
         token: SlotToken,
@@ -852,6 +945,30 @@ impl ToolbarJump {
         {
             order = scratchpad.controls.reset_order;
         } else if property == Property::Reset
+            && let Some(monitor) = &targets.monitor
+        {
+            order = monitor.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(plugin_home) = &targets.plugin_home
+        {
+            order = plugin_home.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(notes_display) = &targets.notes_display
+        {
+            order = notes_display.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(media) = &targets.media
+        {
+            order = media.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(system) = &targets.system
+        {
+            order = system.controls.reset_order;
+        } else if property == Property::Reset
+            && let Some(todo_focus) = &targets.todo_focus
+        {
+            order = todo_focus.controls.reset_order;
+        } else if property == Property::Reset
             && let Some(pinned_results) = &targets.pinned_results
         {
             order = pinned_results.controls.reset_order;
@@ -899,7 +1016,7 @@ mod tests {
     };
     use super::{
         CalendarControl, ClipboardCount, CountWidget, Counts, HistoryToggle, Orders, Owner,
-        Property,
+        Property, ReferenceWidget, reference_properties,
     };
     use crate::gpui_frontend::{
         JumpGeometryDraft, JumpGeometryFrame, clipped_jump_geometry, scoped_jump::ScopedJump,
@@ -1028,6 +1145,25 @@ mod tests {
                 ),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn reference_properties_jump_targets_belong_to_the_selected_widget() {
+        let core = mounted();
+        let (scope, _) = collapsed_counts(&core, 0);
+        for widget in [ReferenceWidget::GestureRecent, ReferenceWidget::GestureCheatSheet, ReferenceWidget::SnippetsFavorites] {
+            let kind = CountWidget::Reference(widget);
+            let owner = Owner {
+                token: scope.selected.unwrap(),
+                widget: widget.id().into(),
+                count: Some(Counts::Single(kind, EntityId::from(51))),
+                quick: None,
+            };
+            assert!(owner.allows(scope, Property::WidgetCount(kind)));
+            assert!(!owner.allows(scope, Property::WidgetCount(CountWidget::NotesTags)));
+            assert_eq!(owner.allows(scope, Property::GestureShowDisabled), widget == ReferenceWidget::GestureCheatSheet);
+            assert_eq!(owner.spec(Property::WidgetCount(kind)).1, reference_properties::count_label(widget));
         }
     }
 
@@ -1372,6 +1508,22 @@ mod tests {
             "recent_notes",
             "tempfiles",
             "scratchpad",
+            "windows",
+            "windows_overview",
+            "processes",
+            "recycle_bin",
+            "notes_graph",
+            "notes_recent",
+            "browser_tabs",
+            "now_playing",
+            "layouts",
+            "system_status",
+            "volume",
+            "system_controls",
+            "system",
+            "stopwatch",
+            "todo_focus",
+            "plugin_home",
             "pinned_query_results",
             "query_list",
             "weather_site",

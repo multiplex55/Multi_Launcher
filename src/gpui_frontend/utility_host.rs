@@ -3455,7 +3455,7 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if super::is_downloads_kind(kind) { return true; }
+    if super::is_downloads_kind(kind) || kind == utility_mount::UtilityKind::NotificationInbox { return true; }
     if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
@@ -3569,7 +3569,7 @@ fn timer_gesture_fresh_open_source_current(
     }).unwrap_or(false)
 }
 
-fn timer_gesture_fresh_target_current(
+fn timer_fresh_target_current(
     view: &super::timer_view::TimerView,
     window: &mut Window,
     cx: &mut Context<super::timer_view::TimerView>,
@@ -3852,6 +3852,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::Calendar => &mut root.calendar_host.retiring,
         utility_mount::UtilityKind::CalendarChild => &mut root.calendar_child_host.retiring,
         utility_mount::UtilityKind::TableUtility => &mut root.table_utility_retiring,
+        utility_mount::UtilityKind::NotificationInbox => &mut root.notification_inbox_retiring,
         utility_mount::UtilityKind::QrGenerator => &mut root.qr_generator_retiring,
         #[cfg(windows)]
         utility_mount::UtilityKind::DownloadsTriage => &mut root.downloads_triage_retiring,
@@ -4037,6 +4038,7 @@ impl RootWindow {
             super::screen_recorder_setup::ScreenRecorderSetup,
             super::image_compare::CompareView, super::mouse_settings::Panel,
             super::table_utility::TableUtilityView, super::unused_note_assets::UnusedAssets,
+            super::notification_inbox::InboxView,
             super::qr_generator::QrGeneratorView, super::password_generator::PasswordGeneratorPresenter,
             super::gesture_editor::GestureEditor, dashboard_editor::Editor,
             super::gesture_settings::GestureSettingsEditor, super::plugin_editor::PluginEditorView,
@@ -5312,7 +5314,7 @@ impl RootWindow {
         source_native: NativeWindow,
         source_visibility_revision: u64,
         alarm: bool,
-        gesture: Option<(super::gesture_query::GestureTimerGuidedReceipt, ColdUtilityOrigin)>,
+        owner: Option<super::timer_view::TimerOpenOrigin>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some((source, attempt)) = workspace.update(cx, |view, _| {
@@ -5322,12 +5324,17 @@ impl RootWindow {
         };
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Some(gesture) = gesture.as_ref() {
+            if let Some(owner) = owner.as_ref() {
+                use super::timer_view::TimerOpenOrigin;
+                let source_current = |cx: &mut AsyncApp| match owner {
+                    TimerOpenOrigin::Gesture(gesture) => timer_gesture_fresh_open_source_current(&root, gesture, cx),
+                    TimerOpenOrigin::Inbox(origin) => root.update(cx, |root, cx| origin.current(root, cx)).unwrap_or(false),
+                };
                 if !timer_native_fresh_open_source_current(
                     &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
-                ) || !timer_gesture_fresh_open_source_current(&root, gesture, cx)
+                ) || !source_current(cx)
                     || !update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                        timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, false)
+                        timer_fresh_target_current(view, window, cx, &source, attempt, popup, native, false)
                     }).unwrap_or(false) { return; }
                 let Ok(visible) = native_window_is_visible(native) else { return; };
                 if set_native_window_visible(native, true).is_err() { return; }
@@ -5335,24 +5342,27 @@ impl RootWindow {
                 let completed = (|| {
                     if !timer_native_fresh_open_source_current(
                         &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
-                    ) || !timer_gesture_fresh_open_source_current(&root, gesture, cx)
+                    ) || !source_current(cx)
                         || !update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                            timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, false)
+                            timer_fresh_target_current(view, window, cx, &source, attempt, popup, native, false)
                         }).unwrap_or(false)
                         || activate_native_window(native).is_err()
                         || !update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                            timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, true)
+                            timer_fresh_target_current(view, window, cx, &source, attempt, popup, native, true)
                         }).unwrap_or(false) { return false; }
                     let ready = root.update(cx, |root, cx| {
                         if !timer_native_fresh_open_current_in_root(root, &workspace, popup, native, &source, attempt, cx)
-                            || !gesture.0.current(root, cx) { return false; }
+                            || !match owner {
+                                TimerOpenOrigin::Gesture(gesture) => gesture.0.current(root, cx),
+                                TimerOpenOrigin::Inbox(origin) => origin.current(root, cx),
+                            } { return false; }
                         root.drain_timer_geometry(cx, false);
                         true
                     }).unwrap_or(false);
                     if !ready { return false; }
                     drained = true;
                     update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                        if !timer_gesture_fresh_target_current(view, window, cx, &source, attempt, popup, native, true) { return false; }
+                        if !timer_fresh_target_current(view, window, cx, &source, attempt, popup, native, true) { return false; }
                         view.reset_fresh_form(alarm, window, cx);
                         true
                     }).unwrap_or(false)
@@ -6486,7 +6496,11 @@ impl RootWindow {
                         let _ = root.update(cx, |root, cx| origin.abort(root, workspace.entity_id(), &restored, "The destination could not be activated.", cx));
                     }
                     #[cfg(windows)]
-                    if inherited.is_none() && T::KIND == utility_mount::UtilityKind::FileOperationsCenter {
+                    // Restoring the source issued a fresh mount. Rebind its floating owner too.
+                    if inherited.is_none() && matches!(T::KIND,
+                        utility_mount::UtilityKind::FileOperationsCenter
+                            | utility_mount::UtilityKind::NotificationInbox)
+                    {
                         let _ = root.update(cx, |root, cx| T::recover_to_dock(root, cx));
                     }
                     retire_failed_utility_candidate(&root, window, native, T::KIND, cx).await;
@@ -7015,6 +7029,18 @@ mod tests {
         assert!(UtilityToolKey::parse(DownloadsTriageView::KEY).is_ok());
         assert!(requires_checked_native_host(DownloadsTriageView::KIND));
         assert_file_popup_geometry::<DownloadsTriageView>((862., 712.), (522., 170.));
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn inbox_uses_registered_checked_popup_and_saved_bounds() {
+        use super::super::notification_inbox::InboxView;
+        use super::{HostedUtility, UtilityToolKey, requires_checked_native_host};
+
+        assert_eq!(InboxView::KEY, "notification-inbox");
+        assert!(UtilityToolKey::parse(InboxView::KEY).is_ok());
+        assert!(requires_checked_native_host(InboxView::KIND));
+        assert_file_popup_geometry::<InboxView>((762., 672.), (572., 190.));
     }
 
     #[test]

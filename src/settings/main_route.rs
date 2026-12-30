@@ -10,12 +10,17 @@ use std::path::PathBuf;
 pub enum MainRouteEdit {
     Shortcut(ShortcutEditSnapshot, Option<String>),
     Jump(JumpPreferencesSnapshot, JumpPreferences),
+    ShortcutAndJump {
+        shortcut: (ShortcutEditSnapshot, Option<String>),
+        jump: (JumpPreferencesSnapshot, JumpPreferences),
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MainRouteSnapshot {
     Shortcut(ShortcutEditSnapshot),
     Jump(JumpPreferencesSnapshot),
+    ShortcutAndJump(ShortcutEditSnapshot, JumpPreferencesSnapshot),
 }
 
 pub(crate) struct PreparedMainRoute {
@@ -51,22 +56,34 @@ impl ShortcutEditSnapshot {
 }
 
 impl MainRouteEdit {
-    fn validate_baseline(&self, settings: &Settings, document: &RawDocument) -> anyhow::Result<()> {
+    fn shortcut(&self) -> Option<(&ShortcutEditSnapshot, &Option<String>)> {
         match self {
-            Self::Shortcut(before, desired) => {
-                anyhow::ensure!(before.value() != desired, "No shortcut change to prepare.");
-                anyhow::ensure!(
-                    before.observed(settings, document)? == *before,
-                    "Shortcut changed since opening Settings."
-                );
-            }
-            Self::Jump(before, desired) => {
-                anyhow::ensure!(&before.values != desired, "No Jump change to prepare.");
-                anyhow::ensure!(
-                    jump_snapshot(settings, document)? == *before,
-                    "Jump preferences changed since opening Settings."
-                );
-            }
+            Self::Shortcut(before, after) | Self::ShortcutAndJump { shortcut: (before, after), .. } => Some((before, after)),
+            Self::Jump(..) => None,
+        }
+    }
+
+    fn jump(&self) -> Option<(&JumpPreferencesSnapshot, &JumpPreferences)> {
+        match self {
+            Self::Jump(before, after) | Self::ShortcutAndJump { jump: (before, after), .. } => Some((before, after)),
+            Self::Shortcut(..) => None,
+        }
+    }
+
+    fn validate_baseline(&self, settings: &Settings, document: &RawDocument) -> anyhow::Result<()> {
+        if let Some((before, desired)) = self.shortcut() {
+            anyhow::ensure!(before.value() != desired, "No shortcut change to prepare.");
+            anyhow::ensure!(
+                before.observed(settings, document)? == *before,
+                "Shortcut changed since opening Settings."
+            );
+        }
+        if let Some((before, desired)) = self.jump() {
+            anyhow::ensure!(&before.values != desired, "No Jump change to prepare.");
+            anyhow::ensure!(
+                jump_snapshot(settings, document)? == *before,
+                "Jump preferences changed since opening Settings."
+            );
         }
         Ok(())
     }
@@ -95,22 +112,19 @@ impl MainRouteEdit {
             }
             Ok(())
         };
-        match self {
-            Self::Shortcut(before, desired) => {
-                let key = match before {
-                    ShortcutEditSnapshot::Launcher(_) => "hotkey",
-                    ShortcutEditSnapshot::Stock(before) => before.shortcut.key(),
-                };
-                replace(key, serde_json::to_string(desired)?)?;
-            }
-            Self::Jump(before, desired) => {
-                let replacement = before.replacement(desired.clone())?;
-                for (key, raw) in JUMP_KEYS.into_iter().zip(replacement.raw) {
-                    // An unchanged absent positional slot may have been filled
-                    // with its default while extending the ordinary draft.
-                    if let Some(raw) = raw {
-                        replace(key, raw)?;
-                    }
+        if let Some((before, desired)) = self.shortcut() {
+            let key = match before {
+                ShortcutEditSnapshot::Launcher(_) => "hotkey",
+                ShortcutEditSnapshot::Stock(before) => before.shortcut.key(),
+            };
+            replace(key, serde_json::to_string(desired)?)?;
+        }
+        if let Some((before, desired)) = self.jump() {
+            let replacement = before.replacement(desired.clone())?;
+            for (key, raw) in JUMP_KEYS.into_iter().zip(replacement.raw) {
+                // Extending a legacy array may already have filled absent defaults.
+                if let Some(raw) = raw {
+                    replace(key, raw)?;
                 }
             }
         }
@@ -122,19 +136,25 @@ impl MainRouteEdit {
         settings: &Settings,
         document: &RawDocument,
     ) -> anyhow::Result<MainRouteSnapshot> {
-        match self {
-            Self::Shortcut(before, desired) => {
-                let after = before.observed(settings, document)?;
-                anyhow::ensure!(after.value() == desired, "Invalid shortcut replacement.");
-                Ok(MainRouteSnapshot::Shortcut(after))
+        let shortcut = |before: &ShortcutEditSnapshot, desired: &Option<String>| -> anyhow::Result<_> {
+            let after = before.observed(settings, document)?;
+            anyhow::ensure!(after.value() == desired, "Invalid shortcut replacement.");
+            Ok(after)
+        };
+        let jump = |desired: &JumpPreferences| -> anyhow::Result<_> {
+            let after = jump_snapshot(settings, document)?;
+            anyhow::ensure!(&after.values == desired, "Invalid Jump replacement.");
+            // Validate against all final routes, including any shortcut just moved.
+            desired.validate_for(settings).map_err(anyhow::Error::msg)?;
+            Ok(after)
+        };
+        Ok(match self {
+            Self::Shortcut(before, desired) => MainRouteSnapshot::Shortcut(shortcut(before, desired)?),
+            Self::Jump(_, desired) => MainRouteSnapshot::Jump(jump(desired)?),
+            Self::ShortcutAndJump { shortcut: (before, desired), jump: (_, preferences) } => {
+                MainRouteSnapshot::ShortcutAndJump(shortcut(before, desired)?, jump(preferences)?)
             }
-            Self::Jump(_, desired) => {
-                let after = jump_snapshot(settings, document)?;
-                anyhow::ensure!(&after.values == desired, "Invalid Jump replacement.");
-                desired.validate_for(settings).map_err(anyhow::Error::msg)?;
-                Ok(MainRouteSnapshot::Jump(after))
-            }
-        }
+        })
     }
 }
 
@@ -622,7 +642,16 @@ mod tests {
             Settings::jump_preferences_snapshot(&path).unwrap(),
             JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap(),
         );
+        let mixed = MainRouteEdit::ShortcutAndJump {
+            shortcut: (Settings::shortcut_edit_snapshots(&path).unwrap()[2].clone(), Some("Ctrl+F9".into())),
+            jump: (
+                Settings::jump_preferences_snapshot(&path).unwrap(),
+                JumpPreferences::parse(true, "Ctrl+Shift+F8", "QWER").unwrap(),
+            ),
+        };
         for (stale, route) in [
+            (source.replace(r"\u00468", "F8"), &mixed),
+            (source.replace(r"\u0041sdf", "Asdf"), &mixed),
             (source.replace(r"\u00468", "F8"), &edit),
             (source.replace(r"\u0041sdf", "Asdf"), &jump),
             (
@@ -657,7 +686,14 @@ mod tests {
             Settings::jump_preferences_snapshot(&path).unwrap(),
             JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap(),
         );
-        for edit in [jump, help(&path)] {
+        let mixed = MainRouteEdit::ShortcutAndJump {
+            shortcut: (Settings::shortcut_edit_snapshots(&path).unwrap()[2].clone(), Some("Ctrl+F9".into())),
+            jump: (
+                Settings::jump_preferences_snapshot(&path).unwrap(),
+                JumpPreferences::parse(true, "Ctrl+Shift+F8", "ASDF").unwrap(),
+            ),
+        };
+        for edit in [jump, help(&path), mixed] {
             let prepared =
                 Settings::prepare_main_route(&path, &[search_edit()], None, None, &edit).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -670,10 +706,48 @@ mod tests {
                 MainRouteEdit::Shortcut(..) => MainRouteSnapshot::Shortcut(
                     Settings::shortcut_edit_snapshots(&path).unwrap()[2].clone(),
                 ),
+                MainRouteEdit::ShortcutAndJump { .. } => MainRouteSnapshot::ShortcutAndJump(
+                    Settings::shortcut_edit_snapshots(&path).unwrap()[2].clone(),
+                    Settings::jump_preferences_snapshot(&path).unwrap(),
+                ),
             };
             assert_eq!(prepared.route, expected);
             prepared.rollback().unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn settings_footer_route_combined_jump_checks_only_final_help_and_launcher_bindings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let original = br#"{"hotkey":"Ctrl+Shift+F7","help_hotkey":"Ctrl+Shift+F8","paste_sequence":{"next_hotkey":null,"cancel_hotkey":null},"other":123456789012345678901}"#;
+        std::fs::write(&path, original).unwrap();
+        let rows = Settings::shortcut_edit_snapshots(&path).unwrap();
+        for index in [0, 2] {
+            let route = |chord| MainRouteEdit::ShortcutAndJump {
+                shortcut: (rows[index].clone(), Some("Ctrl+Shift+F9".into())),
+                jump: (
+                    Settings::jump_preferences_snapshot(&path).unwrap(),
+                    JumpPreferences::parse(true, chord, "QWER").unwrap(),
+                ),
+            };
+            let conflict = route("Ctrl+Shift+F9");
+            assert!(Settings::prepare_main_route(&path, &[], None, None, &conflict).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let moved = route(rows[index].value().as_deref().unwrap());
+            let prepared = Settings::prepare_main_route(&path, &[], None, None, &moved).unwrap();
+            prepared.install(&|| true).unwrap();
+            assert_eq!(
+                prepared.route,
+                MainRouteSnapshot::ShortcutAndJump(
+                    Settings::shortcut_edit_snapshots(&path).unwrap()[index].clone(),
+                    Settings::jump_preferences_snapshot(&path).unwrap(),
+                )
+            );
+            assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+            prepared.rollback().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
         }
     }
 

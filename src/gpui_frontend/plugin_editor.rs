@@ -130,6 +130,16 @@ fn editable_membership(name: &str) -> Option<PluginMembershipTarget> {
     PluginMembershipTarget::from_id(name)
 }
 
+// Capability keys are stored by provider name. A built-in name alone cannot
+// identify its owner when external plugin directories were configured.
+fn builtin_authoring_allowed(startup_safe: bool, uncertain: bool, pending: Option<PluginMembershipTarget>) -> bool {
+    startup_safe && !uncertain && pending.is_none()
+}
+
+fn builtin_authoring_current(root: &RootWindow) -> bool {
+    builtin_authoring_allowed(root.plugin_membership_startup_safe, root.plugin_membership_uncertain, root.plugin_membership_pending)
+}
+
 pub(super) fn exact_target_installed(root: &RootWindow, target: &BuiltinPluginEditorControl) -> bool {
     if !root.plugin_membership_startup_safe || root.plugin_membership_uncertain {
         return false;
@@ -261,7 +271,7 @@ fn inherited_siblings(provider: &dyn multi_launcher::plugin::Plugin, leaf: Plugi
 }
 
 pub(super) fn exact_target_available(root: &RootWindow, target: &BuiltinPluginEditorControl) -> bool {
-    exact_target_installed(root, target)
+    builtin_authoring_current(root) && exact_target_installed(root, target)
         && membership_allows_target(target, root.enabled_plugins.as_ref())
 }
 
@@ -401,6 +411,8 @@ impl PluginEditorView {
             || !self.tracked_host(root, id, native, self.popout)
             || !window.is_window_active()
             || root.restart_admission.is_fenced()
+            || window.has_active_prompt()
+            || self.filter.read(cx).has_active_composition()
             || (!allow_review && window.has_active_dialog(cx))
             || (!self.popout && (
                 !root.floating_workspace.is_mounted(FLOATING_KEY, plugin_mount_identity(&self.mount))
@@ -927,9 +939,7 @@ impl PluginEditorView {
         let root = self.root.clone();
         let owner_id = cx.entity_id();
         let start = root.update(cx, |root, cx| {
-            if !root.plugin_membership_startup_safe
-                || root.plugin_membership_uncertain
-                || root.plugin_membership_pending.is_some()
+            if !builtin_authoring_current(root)
                 || root.external_launch.is_pending()
                 || root.enabled_plugins != baseline.enabled
                 || !editor_target_installed(root.search_catalog.providers.plugins(), plugin.id(), PluginEditorControlKind::Enabled)
@@ -1385,6 +1395,8 @@ impl PluginEditorView {
     ) -> bool {
         let contexts = window.context_stack();
         if !self.owns_focus(window, cx)
+            || self.filter.read(cx).has_active_composition()
+            || window.has_active_prompt()
             || window.has_active_dialog(cx)
             || context_stack_has_primary(&contexts, "List")
             || context_stack_has_primary(&contexts, "Dialog")
@@ -1425,6 +1437,9 @@ impl PluginEditorView {
         let root = self.root.clone();
         let owner_id = cx.entity_id();
         let start = root.update(cx, |root, root_cx| {
+            if !builtin_authoring_current(root) {
+                return Err("Plugin ownership is unavailable or changing. Reload membership before editing.".to_owned());
+            }
             if self.effect_host(root, window, root_cx, owner_id, false).is_none() {
                 return Err("Plugin Settings is no longer the active window.".to_owned());
             }
@@ -1735,7 +1750,10 @@ impl Render for PluginEditorView {
         let query = self.filter.read(cx).value().to_lowercase();
         let session = self.session;
         let rendered_request = self.request;
-        let rows = self.root.upgrade().map(|root| editor_rows(root.read(cx), &query)).unwrap_or_default();
+        let (rows, authoring) = self.root.upgrade().map(|root| {
+            let root = root.read(cx);
+            (editor_rows(root, &query), builtin_authoring_current(root))
+        }).unwrap_or_default();
         self.reveal_rows = Default::default();
         let publisher = self.prepare_jump(&rows, cx);
         if let Some(request) = self.exact_reveal.as_ref()
@@ -1763,7 +1781,7 @@ impl Render for PluginEditorView {
                         .tooltip(move |_, cx| {
                             cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(leaf.id())).into()
                         })
-                        .disabled(!capability_editable(member, self.pending))
+                        .disabled(!authoring || !capability_editable(member, self.pending))
                         .accessibility_label(format!("{name} {}", leaf.label()))
                         .self_start()
                         .rounded(px(4.0)).border_1().border_color(gpui::transparent_black())
@@ -1820,7 +1838,7 @@ impl Render for PluginEditorView {
                         plugin.id()
                     )))
                     .checked(checked)
-                    .disabled(self.pending || membership.is_none())
+                    .disabled(!authoring || self.pending || membership.is_none())
                     .accessibility_label(format!("{} Enabled", plugin.id()))
                     .rounded(px(4.0)).border_1().border_color(gpui::transparent_black())
                     .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
@@ -2304,6 +2322,15 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_editor_builtin_authoring_requires_unambiguous_stable_ownership() {
+        use super::{builtin_authoring_allowed, PluginMembershipTarget};
+        assert!(builtin_authoring_allowed(true, false, None));
+        assert!(!builtin_authoring_allowed(false, false, None));
+        assert!(!builtin_authoring_allowed(true, true, None));
+        assert!(!builtin_authoring_allowed(true, false, Some(PluginMembershipTarget::Calculator)));
+    }
+
     #[test]
     fn missing_maintenance_fences_only_related_providers_until_publication() {
         use super::{PluginMembershipTarget::*, missing_maintenance_blocks_change};

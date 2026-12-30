@@ -1,4 +1,5 @@
 use super::*;
+use super::super::jump::TodoFocusControl as Control;
 
 #[derive(IntoElement)]
 pub(in crate::gpui_frontend::dashboard_editor) struct FocusProperties {
@@ -14,7 +15,7 @@ impl RenderOnce for FocusProperties {
 }
 
 impl Editor {
-    pub(super) fn todo_focus_config(&self, token: SlotToken) -> Option<Result<TodoFocusConfig, serde_json::Error>> {
+    pub(in crate::gpui_frontend::dashboard_editor) fn todo_focus_config(&self, token: SlotToken) -> Option<Result<TodoFocusConfig, serde_json::Error>> {
         let draft = self.draft.as_ref()?.try_lock().ok()?;
         let slot = &draft.slots().iter().find(|slot| slot.token == token)?.slot;
         (slot.widget == "todo_focus").then(|| {
@@ -78,25 +79,30 @@ impl Editor {
             else { return Some(panel.into_any_element()); };
         panel = panel.child(Label::new("Status"));
         let mut status_row = div().flex().gap_1();
-        for (status, label) in [(TodoStatusFilter::All, "All"), (TodoStatusFilter::Open, "Open"), (TodoStatusFilter::Done, "Done")] {
+        let jump = self.todo_focus_bindings(token, disabled);
+        for (role, status, label) in [
+            (Control::All, TodoStatusFilter::All, "All"),
+            (Control::Open, TodoStatusFilter::Open, "Open"),
+            (Control::Done, TodoStatusFilter::Done, "Done"),
+        ] {
             let mount = fields.mount.clone();
-            let selected = matches!((config.status, status),
-                (TodoFocusStatusFilter::All, TodoStatusFilter::All) |
-                (TodoFocusStatusFilter::Open, TodoStatusFilter::Open) |
-                (TodoFocusStatusFilter::Done, TodoStatusFilter::Done));
-            status_row = status_row.child(Button::new(SharedString::from(format!("todo-focus-status-{label}")))
-                .small().label(label).disabled(disabled || selected)
+            let button = Button::new(SharedString::from(format!("todo-focus-status-{label}")))
+                .small().label(label).disabled(disabled || role.selected(config.status))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply_todo_property(token, &mount, TodoProperty::Status(status), window, cx);
-                })));
+                }));
+            status_row = status_row.child(jump.button(role, button, cx));
         }
         panel = panel.child(status_row)
             .child(div().flex().items_center().gap_1().child(Label::new("Min priority"))
-                .child(todo_number(fields, PRIORITY, "Minimum priority", f64::from(config.min_priority), disabled, cx)))
+                .child(jump.todo_focus_input(Control::Priority,
+                    todo_number(fields, PRIORITY, "Minimum priority", f64::from(config.min_priority), disabled, cx), cx)))
             .child(div().flex().items_center().gap_1().child(Label::new("Filter tags"))
-                .child(Input::new(&fields.inputs[TAGS]).with_size(Size::Small).aria_label("Todo filter tags").readonly(disabled)))
+                .child(jump.todo_focus_input(Control::Tags,
+                    Input::new(&fields.inputs[TAGS]).with_size(Size::Small).aria_label("Todo filter tags").readonly(disabled), cx)))
             .child(div().flex().items_center().gap_1().child(Label::new("Query override"))
-                .child(Input::new(&fields.inputs[QUERY]).with_size(Size::Small).aria_label("Todo query override").readonly(disabled)));
+                .child(jump.todo_focus_input(Control::Query,
+                    Input::new(&fields.inputs[QUERY]).with_size(Size::Small).aria_label("Todo query override").readonly(disabled), cx)));
         Some(panel.into_any_element())
     }
 }

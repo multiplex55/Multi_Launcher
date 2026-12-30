@@ -1,5 +1,8 @@
 use super::*;
+mod jump;
 use gpui_kit::base::Selectable as _;
+use jump::Role;
+pub(super) use jump::dispatch;
 use multi_launcher::plugins::note;
 
 #[derive(Clone)]
@@ -130,6 +133,8 @@ fn execute(action: TemplateAction, selected: Option<&str>) -> anyhow::Result<Tem
 }
 
 struct Templates {
+    jump: jump::Jump,
+    _draft_changes: [Subscription; 2],
     name: Entity<InputState>,
     content: Entity<TextareaState>,
     names: Vec<String>,
@@ -141,6 +146,7 @@ struct Templates {
 }
 
 pub(super) fn open<T: 'static>(
+    controller: JumpModeController,
     origin: Origin,
     focus: FocusHandle,
     window: &mut Window,
@@ -151,7 +157,25 @@ pub(super) fn open<T: 'static>(
     }
     let name = cx.new(|cx| InputState::new(window, cx));
     let content = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 6));
-    let view = cx.new(|_| Templates {
+    let view = cx.new(|cx| Templates {
+        jump: jump::Jump::new(controller, window, cx),
+        _draft_changes: [
+            cx.subscribe(&name, |view: &mut Templates, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.jump.invalidate();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(
+                &content,
+                |view: &mut Templates, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        view.jump.invalidate();
+                        cx.notify();
+                    }
+                },
+            ),
+        ],
         name,
         content,
         names: Vec::new(),
@@ -163,6 +187,8 @@ pub(super) fn open<T: 'static>(
     });
     view.update(cx, |view, cx| view.refresh(window, cx));
     focus.focus(window, cx);
+    jump::register(&view, window, cx);
+    let scope = view.read(cx).jump.focus.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let pending = view.read(cx).pending || view.read(cx).review.is_some();
         dialog
@@ -172,6 +198,7 @@ pub(super) fn open<T: 'static>(
             .keyboard(!pending)
             .child(view.clone())
     });
+    scope.focus(window, cx);
 }
 
 impl Templates {
@@ -266,6 +293,8 @@ impl Templates {
                 revision,
                 mount: self.origin.mount.clone(),
             }));
+            self.jump.invalidate();
+            self.jump.cancel.focus(window, cx);
         } else {
             self.error = Some("The template is no longer available. Refresh the list.".into());
         }
@@ -285,28 +314,38 @@ impl Templates {
                     .flex()
                     .gap_1()
                     .child(
-                        Button::new("note-template-delete-confirm")
-                            .label(if self.error.is_some() {
-                                "Retry Delete"
-                            } else {
-                                "Delete"
-                            })
-                            .danger()
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.run(TemplateAction::Delete(confirm.clone()), window, cx);
-                            })),
+                        self.jump.button(
+                            Role::Confirm,
+                            Button::new("note-template-delete-confirm")
+                                .label(if self.error.is_some() {
+                                    "Retry Delete"
+                                } else {
+                                    "Delete"
+                                })
+                                .danger()
+                                .disabled(self.pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.run(TemplateAction::Delete(confirm.clone()), window, cx);
+                                })),
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("note-template-delete-cancel")
-                            .label("Cancel")
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if review.cancel(&mut view.review, view.pending) {
-                                    view.error = None;
-                                    cx.notify();
-                                }
-                            })),
+                        self.jump.button(
+                            Role::Cancel,
+                            Button::new("note-template-delete-cancel")
+                                .label("Cancel")
+                                .disabled(self.pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if review.cancel(&mut view.review, view.pending) {
+                                        view.error = None;
+                                        view.jump.invalidate();
+                                        view.jump.focus.focus(window, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                            cx,
+                        ),
                     ),
             )
             .into_any_element()
@@ -377,6 +416,7 @@ impl Templates {
         } else {
             None
         };
+        self.jump.invalidate();
         self.pending = true;
         self.error = None;
         let origin = self.origin.clone();
@@ -439,6 +479,13 @@ impl Templates {
                         }
                         Err(error) => view.error = Some(format!("{error:#}")),
                     }
+                    if decision.is_some() && view.review.is_none()
+                        && window.has_active_dialog(cx) && window.is_window_active()
+                        && view.jump.focus.contains_focused(window, cx)
+                        && view.origin.current(revision)
+                    {
+                        view.jump.focus.focus(window, cx);
+                    }
                     cx.notify();
                 });
             });
@@ -455,8 +502,9 @@ impl Templates {
             .flex_col()
             .gap_1()
             .max_h(px(240.0))
+            .track_scroll(&self.jump.scroll)
             .overflow_y_scroll();
-        for name in &self.names {
+        for (index, name) in self.names.iter().enumerate() {
             let target = name.clone();
             let open_name = name.clone();
             let delete_name = name.clone();
@@ -467,36 +515,52 @@ impl Templates {
                     .items_center()
                     .gap_1()
                     .child(
-                        Button::new(SharedString::from(format!("note-template-select-{name}")))
-                            .label(name.clone())
-                            .small()
-                            .selected(self.selected.as_ref() == Some(name))
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select(target.clone(), window, cx)
-                            })),
+                        self.jump.button(
+                            Role::Select(index),
+                            Button::new(SharedString::from(format!("note-template-select-{name}")))
+                                .label(name.clone())
+                                .small()
+                                .selected(self.selected.as_ref() == Some(name))
+                                .disabled(self.pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.select(target.clone(), window, cx)
+                                })),
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("note-template-open-{name}")))
-                            .label("Open")
-                            .small()
-                            .accessibility_label(format!("Open {name}"))
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.names.contains(&open_name) {
-                                    view.run(TemplateAction::Open(open_name.clone()), window, cx);
-                                }
-                            })),
+                        self.jump.button(
+                            Role::Open(index),
+                            Button::new(SharedString::from(format!("note-template-open-{name}")))
+                                .label("Open")
+                                .small()
+                                .accessibility_label(format!("Open {name}"))
+                                .disabled(self.pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.names.contains(&open_name) {
+                                        view.run(
+                                            TemplateAction::Open(open_name.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("note-template-delete-{name}")))
-                            .label("Delete")
-                            .small()
-                            .accessibility_label(format!("Delete {name}"))
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.review_delete(delete_name.clone(), window, cx)
-                            })),
+                        self.jump.button(
+                            Role::Delete(index),
+                            Button::new(SharedString::from(format!("note-template-delete-{name}")))
+                                .label("Delete")
+                                .small()
+                                .accessibility_label(format!("Delete {name}"))
+                                .disabled(self.pending)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.review_delete(delete_name.clone(), window, cx)
+                                })),
+                            cx,
+                        ),
                     ),
             );
         }
@@ -526,15 +590,23 @@ impl Templates {
             }))
             .child(Label::new("Name"))
             .child(
-                Input::new(&self.name)
-                    .aria_label("Template name")
-                    .disabled(self.pending),
+                self.jump.wrap(
+                    Role::Name,
+                    Input::new(&self.name)
+                        .aria_label("Template name")
+                        .disabled(self.pending),
+                    cx,
+                ),
             )
             .child(Label::new("Content"))
             .child(
-                Textarea::new(&self.content)
-                    .aria_label("Template content")
-                    .disabled(self.pending),
+                self.jump.wrap(
+                    Role::Content,
+                    Textarea::new(&self.content)
+                        .aria_label("Template content")
+                        .disabled(self.pending),
+                    cx,
+                ),
             )
             .child(
                 div()
@@ -542,23 +614,31 @@ impl Templates {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        Button::new("note-template-save")
-                            .label("Save Template")
-                            .small()
-                            .primary()
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+                        self.jump.button(
+                            Role::Save,
+                            Button::new("note-template-save")
+                                .label("Save Template")
+                                .small()
+                                .primary()
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("note-template-clear")
-                            .label("Clear")
-                            .small()
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                if !view.pending && view.review.is_none() {
-                                    view.clear(window, cx)
-                                }
-                            })),
+                        self.jump.button(
+                            Role::Clear,
+                            Button::new("note-template-clear")
+                                .label("Clear")
+                                .small()
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if !view.pending && view.review.is_none() {
+                                        view.clear(window, cx)
+                                    }
+                                })),
+                            cx,
+                        ),
                     ),
             )
             .into_any_element()
@@ -567,6 +647,17 @@ impl Templates {
 
 impl Render for Templates {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let publisher = self.begin_jump(cx);
+        div()
+            .key_context("NoteTemplates")
+            .track_focus(&self.jump.focus)
+            .child(self.render_body(cx))
+            .children(publisher)
+    }
+}
+
+impl Templates {
+    fn render_body(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(review) = self.review.clone() {
             return self.decision(review, cx);
         }
@@ -582,22 +673,32 @@ impl Render for Templates {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        Button::new("note-template-new")
-                            .label("New Template")
-                            .small()
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                if !view.pending && view.review.is_none() {
-                                    view.clear(window, cx)
-                                }
-                            })),
+                        self.jump.button(
+                            Role::New,
+                            Button::new("note-template-new")
+                                .label("New Template")
+                                .small()
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if !view.pending && view.review.is_none() {
+                                        view.clear(window, cx)
+                                    }
+                                })),
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("note-template-refresh")
-                            .label("Refresh")
-                            .small()
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
+                        self.jump.button(
+                            Role::Refresh,
+                            Button::new("note-template-refresh")
+                                .label("Refresh")
+                                .small()
+                                .disabled(self.pending)
+                                .on_click(
+                                    cx.listener(|view, _, window, cx| view.refresh(window, cx)),
+                                ),
+                            cx,
+                        ),
                     ),
             )
             .child(div().flex().gap_3().child(list).child(editor))

@@ -1,7 +1,12 @@
 //! Checked visibility settings for the Now Playing card.
 use super::*;
+use super::jump::MediaControl as Role;
 use multi_launcher::dashboard::checked_editor::NowPlayingProperty as Property;
 use multi_launcher::dashboard::widgets::NowPlayingConfig;
+
+pub(super) fn config(settings: serde_json::Value) -> Result<NowPlayingConfig, serde_json::Error> {
+    if settings.is_null() { Ok(NowPlayingConfig::default()) } else { serde_json::from_value(settings) }
+}
 
 #[derive(IntoElement)]
 pub(super) struct Properties {
@@ -42,15 +47,15 @@ impl Editor {
         let token = self.selected?;
         let (slot, _) = self.slot_metadata(token)?;
         if slot.widget != "now_playing" { return None; }
-        let config = if slot.settings.is_null() { Ok(NowPlayingConfig::default()) }
-            else { serde_json::from_value::<NowPlayingConfig>(slot.settings) };
+        let config = config(slot.settings);
+        let disabled = disabled || self.rehosting;
         let revision = self.revision;
         let mount = self.mount.clone();
         let reset_mount = mount.clone();
         let mut panel = div().id("dashboard-now-playing-properties").flex().flex_col().gap_1()
             .child(Label::new("Show controls"))
-            .child(Button::new("dashboard-now-playing-reset").small().label("Reset to defaults")
-                .disabled(disabled || self.rehosting).on_click(cx.listener(move |view, _, window, cx| {
+            .child(self.jump_reset(token, "now_playing", disabled, Button::new("dashboard-now-playing-reset").small().label("Reset to defaults")
+                .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected != Some(token) || !view.mount_is_current(&reset_mount)
                         || view.revision != revision || !view.current(window, cx) || window.has_active_dialog(cx) { return; }
                     let Some(authority) = view.host_authority(cx) else { return; };
@@ -62,23 +67,24 @@ impl Editor {
                             && view.review_is_current(&authority, revision, window, cx)
                             && view.set_now_playing_property(token, Property::Reset, cx)).unwrap_or(false)
                     });
-                })));
+                })), cx));
         let Ok(config) = config else { return Some(panel.child(Label::new("Invalid Now Playing settings.")).into_any_element()); };
-        for (index, (label, shown, property)) in [
-            ("Show play", config.show_play, Property::Play(!config.show_play)),
-            ("Show pause", config.show_pause, Property::Pause(!config.show_pause)),
-            ("Show previous", config.show_prev, Property::Previous(!config.show_prev)),
-            ("Show next", config.show_next, Property::Next(!config.show_next)),
+        let jump = self.media_bindings(token, "now_playing", disabled);
+        for (index, (role, label, shown, property)) in [
+            (Role::Play, "Show play", config.show_play, Property::Play(!config.show_play)),
+            (Role::Pause, "Show pause", config.show_pause, Property::Pause(!config.show_pause)),
+            (Role::Previous, "Show previous", config.show_prev, Property::Previous(!config.show_prev)),
+            (Role::Next, "Show next", config.show_next, Property::Next(!config.show_next)),
         ].into_iter().enumerate() {
             let mount = mount.clone();
-            panel = panel.child(Button::new(SharedString::from(format!("now-playing-property-{index}"))).small()
+            panel = panel.child(jump.button(role, Button::new(SharedString::from(format!("now-playing-property-{index}"))).small()
                 .label(format!("{label}: {}", if shown { "On" } else { "Off" }))
-                .disabled(disabled || self.rehosting).on_click(cx.listener(move |view, _, window, cx| {
+                .disabled(disabled).on_click(cx.listener(move |view, _, window, cx| {
                     if view.selected == Some(token) && view.mount_is_current(&mount) && view.revision == revision
                         && view.current(window, cx) && !window.has_active_dialog(cx) {
                         view.set_now_playing_property(token, property, cx);
                     }
-                })));
+                })), cx));
         }
         Some(panel.into_any_element())
     }

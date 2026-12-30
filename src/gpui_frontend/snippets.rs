@@ -1,9 +1,59 @@
 //! Retained saved Snippets browser backed by the canonical snippet store.
 use super::*;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::common::persistence::LoadState;
-use multi_launcher::plugins::snippets::{self, SnippetEntry};
+use multi_launcher::plugins::snippets::{self, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, SnippetEntry};
 mod host;
+mod jump;
+
+fn matching_selection(selected: Option<(u64, usize)>, generation: u64, rows: &[SnippetEntry],
+    filter: &str, tags: &[String]) -> Option<(u64, usize)> {
+    selected.filter(|&(epoch, row)| epoch == generation && rows.get(row)
+        .is_some_and(|entry| snippets::snippet_matches_list_filter(entry, filter, tags)))
+}
+
+fn tag_heading(count: usize) -> String {
+    format!("Tags ({count}/{MAX_SNIPPET_TAGS})")
+}
+
+fn tag_placeholder() -> String {
+    format!("Add a tag (up to {MAX_SNIPPET_TAG_CHARS} characters)")
+}
+
+const PLACEHOLDER_EXAMPLE: &str = "Example — Hello {{name}}. Your appointment is on {{date}}. Today is {{sys.date}}.";
+
+fn row_tags(tags: &[String]) -> String {
+    tags.iter().map(|tag| format!("#{tag}")).collect::<Vec<_>>().join("  ")
+}
+
+fn field_help(prompted: bool, revealed: bool, retained: bool, keys: &[String]) -> Option<&'static str> {
+    if !prompted {
+        retained.then_some("Field settings are retained while prompting is off.")
+    } else if !revealed {
+        Some("Field settings are hidden until contents are revealed.")
+    } else if keys.is_empty() {
+        Some(if retained {
+            "Add at least one placeholder, for example {{name}}, to enable prompting. Previously configured field settings are retained until Save."
+        } else {
+            "Add at least one placeholder, for example {{name}}, to enable prompting."
+        })
+    } else {
+        Some("Fields follow their first appearance in the text.")
+    }
+}
+
+fn discover_template(text: &str, definitions: &[snippets::SnippetFieldDefinition])
+    -> Result<multi_launcher::snippet_prompt::EditorDiscovery, String> {
+    multi_launcher::snippet_prompt::discover_editor_fields(text, definitions).map_err(|_| {
+        // The public discovery API erases parse details. Draft preparation exposes
+        // the canonical parser diagnostic without modifying the retained fields.
+        let mut draft = new_snippet();
+        draft.prompt_for_fields = true;
+        snippets::prepare_snippet_draft(&draft, text).err()
+            .unwrap_or_else(|| "Invalid prompted template".to_owned())
+    })
+}
 mod transfer;
 pub(super) const SAVE_WAIT: &str = "Finish or cancel the Snippets review, or wait for its save.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -469,6 +519,7 @@ fn provisional_mount_current(expected: &utility_mount::MountReceipt, current: &u
 }
 
 pub(super) struct SnippetsView {
+    jump: jump::Jump,
     pub open: bool,
     pub(super) root: WeakEntity<RootWindow>,
     owner: utility_mount::MountOwner,
@@ -876,15 +927,15 @@ impl SnippetsView {
             for field in &mut edit.fields { field.detach(cx); }
             edit.alias = cx.new(|cx| InputState::new(window, cx).placeholder("Alias"));
             edit.alias.update(cx, |input, cx| input.set_value(alias_value, window, cx));
-            edit.tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add tag"));
+            edit.tag_input = cx.new(|cx| InputState::new(window, cx).placeholder(tag_placeholder()));
             edit.tag_input.update(cx, |input, cx| input.set_value(tag_value, window, cx));
             edit.body = body_value.map(|value| {
                 let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 14).placeholder("Snippet text"));
                 body.update(cx, |input, cx| input.set_value(value, window, cx));
                 body
             });
-            edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |_: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) { cx.notify(); }
+            edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
             }));
             for (index, field) in edit.fields.iter_mut().enumerate() {
                 let was_attached = source_field_slots.as_ref().is_some_and(|slots| {
@@ -904,7 +955,7 @@ impl SnippetsView {
         }
         cx.notify();
     }
-    fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>, native: Option<NativeWindow>, admission: Arc<RestartAdmission>, path: PathBuf) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>, native: Option<NativeWindow>, admission: Arc<RestartAdmission>, path: PathBuf, controller: JumpModeController) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter snippets"));
@@ -912,7 +963,7 @@ impl SnippetsView {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
         let floating_workspace_key = floating_key_for_receipt(&mount);
-        Self { open: false, root, owner, mount, host: window.window_handle(), native, popout: false, rehosting: false, floating_dock_staged: false, admission, cold_popout: false, pending_named: None, cold_origin: None, gesture_open: None, provisional_open: None, presentation_error: None, geometry_error: None, path, focus: cx.focus_handle(), save_focus: cx.focus_handle(), preview_focus: cx.focus_handle(), filter,
+        Self { jump: jump::Jump::new(controller), open: false, root, owner, mount, host: window.window_handle(), native, popout: false, rehosting: false, floating_dock_staged: false, admission, cold_popout: false, pending_named: None, cold_origin: None, gesture_open: None, provisional_open: None, presentation_error: None, geometry_error: None, path, focus: cx.focus_handle(), save_focus: cx.focus_handle(), preview_focus: cx.focus_handle(), filter,
             _filter_sub: subscription, selected_tags: Vec::new(), rows: Arc::new(Vec::new()), generation: 0,
             loading: false, diagnostic: None, selected: None, edit: None, removal: None,
             removal_focus: cx.focus_handle(), removal_cancel_focus: cx.focus_handle(), removal_confirm_focus: cx.focus_handle(), instance: 0, pending: false,
@@ -1442,14 +1493,14 @@ impl SnippetsView {
     fn begin_draft(&mut self, kind: DraftKind, entry: SnippetEntry, window: &mut Window, cx: &mut Context<Self>) {
         let generation = self.generation;
         let alias = cx.new(|cx| InputState::new(window, cx).placeholder("Alias"));
-        let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder("Add tag"));
+        let tag_input = cx.new(|cx| InputState::new(window, cx).placeholder(tag_placeholder()));
         let body = (!entry.hide_contents).then(|| cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 14).placeholder("Snippet text")));
         alias.update(cx, |input, cx| input.set_value(entry.alias.clone(), window, cx));
         let alias_initial_display = alias.read(cx).value().to_string();
         if let Some(body) = &body { body.update(cx, |input, cx| input.set_value(entry.text.clone(), window, cx)); }
         self.instance = self.instance.wrapping_add(1);
-        let body_sub = body.as_ref().map(|body| cx.subscribe(body, |_: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) { cx.notify(); }
+        let body_sub = body.as_ref().map(|body| cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
         }));
         let fields = entry.fields.iter().cloned().map(|definition| AuthorField { definition, label: None,
             label_initial_display: String::new(), default_value: None }).collect();
@@ -1468,8 +1519,8 @@ impl SnippetsView {
             let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(6, 14).placeholder("Snippet text"));
             body.update(cx, |input, cx| input.set_value(edit.body_private.clone(), window, cx));
             edit.body = Some(body);
-            edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |_: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) { cx.notify(); }
+            edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) { view.jump.invalidate(); cx.notify(); }
             }));
         } else if let Some(body) = edit.body.take() {
             if body.focus_handle(cx).is_focused(window) { self.focus.focus(window, cx); }
@@ -1481,13 +1532,13 @@ impl SnippetsView {
         cx.notify();
     }
 
-    fn discover_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
-        if self.pending || self.preview_pending || self.preview_child.is_some() { return Vec::new(); }
-        let Some(edit) = self.edit.as_mut() else { return Vec::new(); };
-        if !edit.revealed || !edit.prompt_for_fields { return Vec::new(); }
+    fn discover_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<Vec<String>, String> {
+        if self.pending || self.preview_pending || self.preview_child.is_some() { return Ok(Vec::new()); }
+        let Some(edit) = self.edit.as_mut() else { return Ok(Vec::new()); };
+        if !edit.revealed || !edit.prompt_for_fields { return Ok(Vec::new()); }
         let text = edit.body.as_ref().map(|body| body.read(cx).value().to_string()).unwrap_or_else(|| edit.body_private.clone());
         let definitions: Vec<_> = edit.fields.iter().map(|field| field.current(cx)).collect();
-        let Ok(discovery) = multi_launcher::snippet_prompt::discover_editor_fields(&text, &definitions) else { return Vec::new(); };
+        let discovery = discover_template(&text, &definitions)?;
         for definition in discovery.fields {
             if !edit.fields.iter().any(|field| field.definition.name == definition.name) {
                 edit.fields.push(AuthorField { definition, label: None, label_initial_display: String::new(), default_value: None });
@@ -1496,7 +1547,7 @@ impl SnippetsView {
         for field in &mut edit.fields {
             if discovery.keys.contains(&field.definition.name) { field.attach(window, cx); }
         }
-        discovery.keys
+        Ok(discovery.keys)
     }
 
     fn editor_candidate(&self, instance: u64, cx: &App) -> Result<(Arc<Vec<SnippetEntry>>, Vec<SnippetEntry>, Option<usize>, String), String> {
@@ -1539,9 +1590,18 @@ impl SnippetsView {
         }
     }
 
-    pub(super) fn return_from_preview(&mut self, receipt: &PreviewLifecycleReceipt, child: EntityId,
-        focus: Option<FocusHandle>, owns: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !preview_lifecycle_is_current(
+    pub(super) fn preview_jump_child(&self, window: &Window) -> Option<Entity<super::snippet_fill::SnippetFill>> {
+        if self.rehosting || self.preview_pending || self.admission.is_fenced()
+            || !self.is_mounted_in(window.window_handle().window_id(), self.popout) { return None; }
+        self.preview_child.clone()
+    }
+
+    pub(super) fn preview_jump_current(&self, receipt: &PreviewLifecycleReceipt, child: EntityId, window: &Window) -> bool {
+        self.preview_jump_child(window).is_some() && self.preview_owner_current(receipt, child, window)
+    }
+
+    fn preview_owner_current(&self, receipt: &PreviewLifecycleReceipt, child: EntityId, window: &Window) -> bool {
+        preview_lifecycle_is_current(
             &receipt.parent_mount,
             &self.mount,
             self.preview_child.is_some() && !self.preview_pending,
@@ -1553,7 +1613,12 @@ impl SnippetsView {
             receipt.sequence,
             self.preview_lifecycle,
         )
-            || !preview_child_is_current(self.preview_child.as_ref().map(|current| current.entity_id()), child) { return; }
+            && preview_child_is_current(self.preview_child.as_ref().map(|current| current.entity_id()), child)
+    }
+
+    pub(super) fn return_from_preview(&mut self, receipt: &PreviewLifecycleReceipt, child: EntityId,
+        focus: Option<FocusHandle>, owns: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.preview_owner_current(receipt, child, window) { return; }
         self.preview_child = None;
         self.set_editor_readonly(false, cx);
         if owns && window.is_window_active() && !window.has_active_dialog(cx)
@@ -2129,7 +2194,12 @@ impl Render for SnippetsView {
         if self.rehosting { return div().id("snippets-rehosting").track_focus(&self.focus).child(Label::new("Moving Snippets…")); }
         let mount = self.mount.clone();
         let key_mount = mount.clone();
-        let mut panel = div().id("snippets-browser").track_focus(&self.focus)
+        if self.edit.is_none() && self.removal.is_none() && !self.loading {
+            self.selected = matching_selection(self.selected, self.generation, &self.rows,
+                self.filter.read(cx).value().as_str(), &self.selected_tags);
+        }
+        self.begin_jump(window, cx);
+        let mut panel = div().id("snippets-browser").key_context("SnippetsWindow").track_focus(&self.focus)
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if key_mount.is_current() && key_mount.matches(&view.mount)
                     && event.is_held && event.keystroke.modifiers == Modifiers::default()
@@ -2153,11 +2223,11 @@ impl Render for SnippetsView {
             }))
             .w_full().flex().flex_col().gap_2().p_3();
         let rehost = mount.clone();
-        panel = panel.child(div().flex().child(Button::new("snippets-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
+        panel = panel.child(div().flex().child(self.jump.button("rehost", true, None, Button::new("snippets-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
             .disabled(self.rehosting || self.busy())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if rehost.is_current() && rehost.matches(&view.mount) { view.request_rehost(!view.popout, window, cx); }
-            }))));
+            })), cx)));
         if let Some(error) = &self.presentation_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(error) = &self.geometry_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(child) = &self.preview_child {
@@ -2186,28 +2256,28 @@ impl Render for SnippetsView {
             panel = panel.child(Label::new("Saved snippets")).child(
                 div().flex().items_center().gap_2()
                     .child(Label::new("Filter"))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter).aria_label("Filter snippets")))
-                    .child(Button::new("snippet-clear-filter").label("Clear Filters").disabled(!has_filters || self.removal.is_some() || self.pending)
+                    .child(div().flex_1().min_w_0().child(self.jump.input("filter", self.filter.focus_handle(cx), Input::new(&self.filter).aria_label("Filter snippets"), cx)))
+                    .child(self.jump.button("clear-filter", has_filters, None, Button::new("snippet-clear-filter").label("Clear Filters").disabled(!has_filters || self.removal.is_some() || self.pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if clear.is_current() && clear.matches(&view.mount) && view.open && view.removal.is_none() && !view.pending {
                                 view.selected_tags.clear();
                                 view.filter.update(cx, |input, cx| input.set_value("", window, cx));
                                 cx.notify();
                             }
-                        })))
+                        })), cx))
             );
             let mut tag_row = div().flex().flex_wrap().gap_2();
             if !tags.is_empty() { tag_row = tag_row.child(Label::new("Tags")); }
             for (index, tag) in tags.into_iter().enumerate() {
                 let selected = self.selected_tags.iter().any(|value| value.to_lowercase() == tag.to_lowercase());
                 let receipt = mount.clone();
-                tag_row = tag_row.child(Button::new(SharedString::from(format!("snippet-filter-tag-{index}")))
+                tag_row = tag_row.child(self.jump.button(&format!("filter-tag-{index}"), true, None, Button::new(SharedString::from(format!("snippet-filter-tag-{index}")))
                     .label(tag.clone()).selected(selected).on_click(cx.listener(move |view, _, _, cx| {
                         if !receipt.is_current() || !receipt.matches(&view.mount) || !view.open || view.removal.is_some() || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
                         if view.selected_tags.iter().any(|value| value.to_lowercase() == tag.to_lowercase()) { view.selected_tags.retain(|value| value.to_lowercase() != tag.to_lowercase()); }
                         else { view.selected_tags.push(tag.clone()); }
                         cx.notify();
-                    })));
+                    })), cx));
             }
             panel = panel.child(tag_row);
         }
@@ -2222,11 +2292,11 @@ impl Render for SnippetsView {
                 .child(Label::new(format!("Remove snippet {}?", review.entry.alias)))
                 .child(Label::new(snippets::snippet_preview_text(&review.entry)))
                 .child(div().flex().gap_2()
-                    .child(Button::new("snippet-remove-confirm").label("Remove").track_focus(&self.removal_confirm_focus).disabled(self.pending)
+                    .child(self.jump.button("remove-confirm", self.diagnostic.is_none(), Some(&self.removal_confirm_focus), Button::new("snippet-remove-confirm").label("Remove").disabled(self.pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if confirm.is_current() && confirm.matches(&view.mount) { view.confirm_removal(instance, window, cx); }
-                        })))
-                    .child(Button::new("snippet-remove-cancel").label("Cancel").track_focus(&self.removal_cancel_focus).disabled(self.pending)
+                        })), cx))
+                    .child(self.jump.button("remove-cancel", true, Some(&self.removal_cancel_focus), Button::new("snippet-remove-cancel").label("Cancel").disabled(self.pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if cancel.is_current() && cancel.matches(&view.mount) && !view.pending
                                 && view.removal.as_ref().is_some_and(|review| review.instance == instance)
@@ -2237,20 +2307,21 @@ impl Render for SnippetsView {
                                 view.clear_wait(cx);
                                 cx.notify();
                             }
-                        })))));
+                        })), cx))));
         } else {
             panel = panel.child(SnippetsBody { view: cx.entity(), mount: mount.clone() });
         }
         if self.edit.is_some() {
-            return panel;
+            return panel.children(self.jump.publisher(self.active_outer_scroll(), cx));
         }
         let reload = mount.clone();
         let close = mount;
         panel.child(div().flex().gap_2()
-            .child(Button::new("snippet-reload").label("Reload").disabled(self.loading || self.edit.is_some() || self.removal.is_some() || self.pending)
-                .on_click(cx.listener(move |view, _, _, cx| { if reload.is_current() && reload.matches(&view.mount) { view.refresh(cx); } })))
-            .child(Button::new("snippet-close").label("Close").disabled(self.pending || self.removal.is_some())
-                .on_click(cx.listener(move |view, _, window, cx| { if close.is_current() && close.matches(&view.mount) { view.close(window, cx); } }))))
+            .child(self.jump.button("reload", true, None, Button::new("snippet-reload").label("Reload").disabled(self.loading || self.edit.is_some() || self.removal.is_some() || self.pending)
+                .on_click(cx.listener(move |view, _, _, cx| { if reload.is_current() && reload.matches(&view.mount) { view.refresh(cx); } })), cx))
+            .child(self.jump.button("close", true, None, Button::new("snippet-close").label("Close").disabled(self.pending || self.removal.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| { if close.is_current() && close.matches(&view.mount) { view.close(window, cx); } })), cx)))
+            .children(self.jump.publisher(self.active_outer_scroll(), cx))
     }
 }
 
@@ -2318,7 +2389,7 @@ impl SnippetsView {
         mut panel: Stateful<Div>,
         edit: &EditDraft,
         mount: &utility_mount::MountReceipt,
-        discovered: Vec<String>,
+        discovered: Result<Vec<String>, String>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let instance = edit.instance;
@@ -2332,15 +2403,15 @@ impl SnippetsView {
         let tag_input = edit.tag_input.clone();
         panel = panel.child(Label::new(if edit.kind == DraftKind::New { "Add snippet" } else { "Edit snippet" }))
             .child(Label::new("Alias"))
-            .child(Input::new(&edit.alias).aria_label("Snippet alias"));
+            .child(self.jump.input("alias", edit.alias.focus_handle(cx), Input::new(&edit.alias).aria_label("Snippet alias"), cx));
         panel = panel.child(div().flex().gap_2()
-            .child(Button::new("snippet-reveal").label(if revealed { "Hide" } else { "Reveal" }).disabled(self.pending || self.preview_pending)
+            .child(self.jump.button("reveal", true, None, Button::new("snippet-reveal").label(if revealed { "Hide" } else { "Reveal" }).disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if reveal_mount.is_current() && reveal_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
                         view.set_revealed(instance, !revealed, window, cx);
                     }
-                })))
-            .child(Button::new("snippet-privacy").label(if hidden { "Hidden in previews" } else { "Visible in previews" }).disabled(self.pending || self.preview_pending)
+                })), cx))
+            .child(self.jump.button("privacy", true, None, Button::new("snippet-privacy").label(if hidden { "Hidden in previews" } else { "Visible in previews" }).disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if edit_mount.is_current() && edit_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
                         let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
@@ -2350,13 +2421,13 @@ impl SnippetsView {
                         }
                         cx.notify();
                     }
-                }))));
+                })), cx)));
         panel = panel.child(div().text_sm().whitespace_normal().child(
             "Hiding masks previews only. Saved text, clipboard and history remain in plain text."));
         let prompted = edit.prompt_for_fields;
         {
             let toggle_mount = mount.clone();
-            panel = panel.child(div().flex().child(Button::new("snippet-prompt-fields")
+            panel = panel.child(div().flex().child(self.jump.button("prompt-fields", true, None, Button::new("snippet-prompt-fields")
                 .label(if prompted { "Prompt for Fields: On" } else { "Prompt for Fields: Off" })
                 .disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -2366,16 +2437,21 @@ impl SnippetsView {
                             cx.notify();
                         }
                     }
-                }))));
+                })), cx)));
         }
         panel = panel.child(div().text_sm().whitespace_normal().child(
-            r"Use {{name}} for a prompted field or \{{name}} for literal braces. Automatic values include {{sys.date}}, {{sys.time}}, {{sys.clipboard}} and {{sys.window_title}}."));
-        panel = panel.child(Label::new(format!("Tags ({})", edit.tags.len())));
+            r"Turn on Prompt for Fields to request values for {{field}} before copying. Use \{{field}} for literal braces."))
+            .child(div().text_sm().whitespace_normal().child(PLACEHOLDER_EXAMPLE))
+            .child(div().text_sm().whitespace_normal().child(
+                "{{date}} asks for input. Automatic values include {{sys.date}}, {{sys.time}}, {{sys.clipboard}} and {{sys.window_title}}."));
+        panel = panel.child(Label::new(tag_heading(edit.tags.len())))
+            .child(div().text_sm().whitespace_normal().child(
+                "Tags are searchable labels. Adding or removing them leaves the snippet text unchanged."));
         let mut tag_edit = div().flex().flex_wrap().gap_2();
         for (index, tag) in edit.tags.iter().enumerate() {
             let receipt = mount.clone();
             let tag = tag.clone();
-            tag_edit = tag_edit.child(Button::new(SharedString::from(format!("snippet-remove-tag-{instance}-{index}")))
+            tag_edit = tag_edit.child(self.jump.button(&format!("remove-tag-{index}"), true, None, Button::new(SharedString::from(format!("snippet-remove-tag-{instance}-{index}")))
                 .label(format!("Remove {tag}"))
                 .disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -2383,7 +2459,7 @@ impl SnippetsView {
                     if let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance)
                         && edit.tags.get(index) == Some(&tag)
                     { edit.tags.remove(index); cx.notify(); }
-                })));
+                })), cx));
         }
         panel = panel.child(div().flex().items_center().gap_2()
             .child(div().flex_1().min_w_0()
@@ -2395,17 +2471,22 @@ impl SnippetsView {
                     window.prevent_default();
                     cx.stop_propagation();
                 }))
-                .child(Input::new(&edit.tag_input).aria_label("Add snippet tag")))
-            .child(Button::new("snippet-add-tag").label("Add tag").disabled(self.pending || self.preview_pending)
+                .child(self.jump.input("tag-input", edit.tag_input.focus_handle(cx), Input::new(&edit.tag_input).aria_label("Add snippet tag"), cx)))
+            .child(self.jump.button("add-tag", true, None, Button::new("snippet-add-tag").label("Add tag").disabled(self.pending || self.preview_pending)
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.add_tag(instance, &add_tag_mount, window, cx);
-            })))).child(tag_edit);
+            })), cx))).child(tag_edit);
+        if edit.tags.is_empty() {
+            panel = panel.child(div().text_sm().whitespace_normal().child(format!(
+                "No tags yet. Add up to {MAX_SNIPPET_TAGS} labels. Repeated spaces within a tag are combined."
+            )));
+        }
         let suggestions = tag_choices(&edit.snapshot, &[], &edit.tags);
         if !suggestions.is_empty() {
             let mut row = div().flex().flex_wrap().items_center().gap_2().child(Label::new("Add existing"));
             for (index, tag) in suggestions.into_iter().enumerate() {
                 let receipt = mount.clone();
-                row = row.child(Button::new(SharedString::from(format!("snippet-existing-tag-{instance}-{index}")))
+                row = row.child(self.jump.button(&format!("existing-tag-{index}"), true, None, Button::new(SharedString::from(format!("snippet-existing-tag-{instance}-{index}")))
                     .label(tag.clone()).disabled(self.pending || self.preview_pending)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if !receipt.is_current() || !receipt.matches(&view.mount) || view.busy() || view.preview_child.is_some() { return; }
@@ -2413,28 +2494,39 @@ impl SnippetsView {
                         if !edit_is_current(edit, view.generation, &view.rows, instance) { return; }
                         view.feedback = add_normalized_tag(&mut edit.tags, &tag).err().map(str::to_owned);
                         cx.notify();
-                    })));
+                    })), cx));
             }
             panel = panel.child(row);
         }
         panel = panel.child(Label::new("Text"));
-        if let Some(body) = &edit.body { panel = panel.child(Textarea::new(body).aria_label("Snippet text")); }
+        if let Some(body) = &edit.body { panel = panel.child(self.jump.input("body", body.focus_handle(cx), Textarea::new(body).aria_label("Snippet text"), cx)); }
         else { panel = panel.child(Label::new("Contents hidden")); }
-        if revealed && prompted {
-            panel = panel.child(SnippetPromptFields {
-                view: cx.entity(),
-                mount: mount.clone(),
-                instance,
-                discovered,
-            });
+        if !self.pending && !self.preview_pending {
+            if prompted { panel = panel.child(Label::new("Prompt fields")); }
+            match discovered {
+                Err(error) => {
+                    panel = panel.child(Label::new(format!("Template error: {error}")).text_color(cx.theme().danger))
+                        .child(Label::new("Existing field settings remain in this draft until the template is valid."));
+                }
+                Ok(keys) => {
+                    if let Some(help) = field_help(prompted, revealed, !edit.fields.is_empty(), &keys) {
+                        panel = panel.child(div().text_sm().whitespace_normal().child(help));
+                    }
+                    if !keys.is_empty() {
+                        panel = panel.child(SnippetPromptFields {
+                            view: cx.entity(), mount: mount.clone(), instance, discovered: keys,
+                        });
+                    }
+                }
+            }
         }
         let can_preview = revealed && edit.body.as_ref().is_some_and(|body| preview_enabled(prompted, body.read(cx).value().as_str()));
         panel = panel.child(div().flex().flex_wrap().gap_2()
-            .child(Button::new("snippet-save").label("Save").track_focus(&self.save_focus).disabled(self.pending || self.preview_pending || self.diagnostic.is_some())
-                .on_click(cx.listener(move |view, _, window, cx| view.save(instance, window, cx))))
-            .child(Button::new("snippet-preview").label("Test / Preview").track_focus(&self.preview_focus).disabled(self.rehosting || self.pending || self.preview_pending || !can_preview || self.diagnostic.is_some())
-                .on_click(cx.listener(move |view, _, window, cx| view.start_preview(instance, window, cx))))
-            .child(Button::new("snippet-cancel-edit").label("Cancel").disabled(self.pending || self.preview_pending)
+            .child(self.jump.button("save", self.diagnostic.is_none(), Some(&self.save_focus), Button::new("snippet-save").label("Save").disabled(self.pending || self.preview_pending || self.diagnostic.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| view.save(instance, window, cx))), cx))
+            .child(self.jump.button("preview", can_preview && self.diagnostic.is_none(), Some(&self.preview_focus), Button::new("snippet-preview").label("Test / Preview").disabled(self.rehosting || self.pending || self.preview_pending || !can_preview || self.diagnostic.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| view.start_preview(instance, window, cx))), cx))
+            .child(self.jump.button("cancel-edit", true, None, Button::new("snippet-cancel-edit").label("Cancel").disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if cancel_mount.is_current() && cancel_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some()
                         && view.edit.as_ref().is_some_and(|edit| edit.instance == instance) {
@@ -2442,7 +2534,7 @@ impl SnippetsView {
                         if view.diagnostic.is_some() { view.refresh(cx); }
                         view.filter.focus_handle(cx).focus(window, cx); cx.notify();
                     }
-                }))));
+                })), cx)));
         panel
     }
 
@@ -2467,10 +2559,10 @@ impl SnippetsView {
             let kind_mount = mount.clone();
             panel = panel.child(div().id(SharedString::from(format!("snippet-field-{instance}-{order}"))).flex().flex_col().gap_1()
                 .child(Label::new(format!("Field {key}")))
-                .child(Input::new(label).aria_label(format!("Label for {key}")))
-                .child(Textarea::new(default).aria_label(format!("Default for {key}")))
+                .child(self.jump.input(&format!("label-{order}"), label.focus_handle(cx), Input::new(label).aria_label(format!("Label for {key}")), cx))
+                .child(self.jump.input(&format!("default-{order}"), default.focus_handle(cx), Textarea::new(default).aria_label(format!("Default for {key}")), cx))
                 .child(div().flex().gap_2()
-                    .child(Button::new(SharedString::from(format!("snippet-field-required-{instance}-{order}")))
+                    .child(self.jump.button(&format!("field-required-{order}"), true, None, Button::new(SharedString::from(format!("snippet-field-required-{instance}-{order}")))
                         .label(if required { "Required" } else { "Optional" }).disabled(self.pending || self.preview_pending)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if !required_mount.is_current() || !required_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
@@ -2478,8 +2570,8 @@ impl SnippetsView {
                                 .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == required_key)) {
                                 field.definition.required = !field.definition.required; cx.notify();
                             }
-                        })))
-                    .child(Button::new(SharedString::from(format!("snippet-field-kind-{instance}-{order}")))
+                        })), cx))
+                    .child(self.jump.button(&format!("field-kind-{order}"), true, None, Button::new(SharedString::from(format!("snippet-field-kind-{instance}-{order}")))
                         .label(if kind == snippets::SnippetInputKind::SingleLine { "Single line" } else { "Multiline" }).disabled(self.pending || self.preview_pending)
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if !kind_mount.is_current() || !kind_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
@@ -2487,7 +2579,7 @@ impl SnippetsView {
                                 .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == kind_key)) {
                                 field.definition.input_kind = if field.definition.input_kind == snippets::SnippetInputKind::SingleLine { snippets::SnippetInputKind::Multiline } else { snippets::SnippetInputKind::SingleLine }; cx.notify();
                             }
-                        })))));
+                        })), cx))));
         }
         panel
     }
@@ -2500,51 +2592,57 @@ impl SnippetsView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let filter = self.filter.read(cx).value().to_string();
-        let mut list = div().id("snippet-list-scroll").overflow_y_scroll().max_h(px(195.)).flex_shrink_0().flex().flex_col().gap_1();
-        let mut empty = true;
+        let mut list = div().id("snippet-list-scroll").track_scroll(&self.jump.scroll).overflow_y_scroll().max_h(px(195.)).flex_shrink_0().flex().flex_col().gap_1();
+        let mut count = 0;
         for (index, entry) in self.rows.iter().enumerate() {
             if !snippets::snippet_matches_list_filter(entry, &filter, &self.selected_tags) { continue; }
-            empty = false;
+            count += 1;
             let generation = self.generation;
             let select = mount.clone();
             let edit_mount = mount.clone();
             let remove_mount = mount.clone();
             let selected = self.selected == Some((generation, index));
-            list = list.child(div().id(SharedString::from(format!("snippet-row-{generation}-{index}"))).flex().gap_2()
-                .child(div().flex_1().min_w_0().overflow_hidden().child(Button::new(SharedString::from(format!("snippet-select-{generation}-{index}")))
+            list = list.child(div().id(SharedString::from(format!("snippet-row-{generation}-{index}"))).flex().flex_col().flex_shrink_0().gap_1()
+                .child(div().flex().gap_2()
+                .child(div().flex_1().min_w_0().overflow_hidden().child(self.jump.button(&format!("select-{index}"), self.diagnostic.is_none(), None, Button::new(SharedString::from(format!("snippet-select-{generation}-{index}")))
                     .label(format!("{}: {}", list_alias(&entry.alias), snippets::snippet_preview_text(entry)))
                     .selected(selected).disabled(self.loading || self.diagnostic.is_some())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if select.is_current() && select.matches(&view.mount) && view.row_visible(generation, index, cx) {
                             view.selected = Some((generation, index)); cx.notify();
                         }
-                    }))))
-                .child(Button::new(SharedString::from(format!("snippet-edit-{generation}-{index}"))).label("Edit")
+                    })), cx)))
+                .child(self.jump.button(&format!("edit-{index}"), self.diagnostic.is_none(), None, Button::new(SharedString::from(format!("snippet-edit-{generation}-{index}"))).label("Edit")
                     .disabled(self.loading || self.diagnostic.is_some())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if edit_mount.is_current() && edit_mount.matches(&view.mount) && view.row_visible(generation, index, cx) {
                             view.selected = Some((generation, index)); view.begin_edit(generation, index, window, cx);
                         }
-                    })))
-                .child(Button::new(SharedString::from(format!("snippet-remove-{generation}-{index}"))).label("Remove…")
+                    })), cx))
+                .child(self.jump.button(&format!("remove-{index}"), self.diagnostic.is_none(), None, Button::new(SharedString::from(format!("snippet-remove-{generation}-{index}"))).label("Remove…")
                     .disabled(self.loading || self.diagnostic.is_some())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if remove_mount.is_current() && remove_mount.matches(&view.mount) {
                             view.request_removal(generation, index, window, cx);
                         }
-                    }))));
+                    })), cx)))
+                .when(!entry.tags.is_empty(), |row| row.child(div().text_sm().whitespace_normal().child(row_tags(&entry.tags)))));
         }
-        if empty && !self.loading && self.diagnostic.is_none() {
+        if !self.loading && self.diagnostic.is_none() {
+            let suffix = if self.selected_tags.is_empty() { "" } else { " · all selected tags required" };
+            panel = panel.child(Label::new(format!("{count} of {} snippets{suffix}", self.rows.len())));
+        }
+        if count == 0 && !self.loading && self.diagnostic.is_none() {
             list = list.child(Label::new("No snippets match the current filters"));
         }
         let add = mount.clone();
-        panel = panel.child(list).child(div().flex().child(Button::new("snippet-add").label("Add Snippet")
+        panel = panel.child(list).child(div().flex().child(self.jump.button("add", self.diagnostic.is_none(), None, Button::new("snippet-add").label("Add Snippet")
             .disabled(self.loading || self.pending || self.diagnostic.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if add.is_current() && add.matches(&view.mount) && !window.has_active_dialog(cx) && window.is_window_active() {
                     view.begin_new(window, cx);
                 }
-            }))));
+            })), cx)));
         panel
     }
 }
@@ -2788,7 +2886,7 @@ impl RootWindow {
                     let weak = cx.entity().downgrade();
                     let admission = root.restart_admission.clone();
                     let previous = root.snippets_view.clone();
-                    let view = root.snippets_view.as_ref().filter(|view| view.read(cx).open).cloned().unwrap_or_else(|| cx.new(|cx| SnippetsView::new(window, cx, weak, Some(native), admission, path)));
+                    let view = root.snippets_view.as_ref().filter(|view| view.read(cx).open).cloned().unwrap_or_else(|| cx.new(|cx| SnippetsView::new(window, cx, weak, Some(native), admission, path, root.search_jump_mode.fresh())));
                     let prefers_popout = (gesture.is_none() || !view.read(cx).open) && multi_launcher::settings::UtilityToolKey::parse("snippets").ok().is_some_and(|key|
                         root.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
                     let opened = view.update(cx, |view, cx| {
@@ -2918,7 +3016,7 @@ impl RootWindow {
         let path = self.app_data_root.path().join(snippets::SNIPPETS_FILE);
         let root = cx.entity().downgrade();
         let admission = self.restart_admission.clone();
-        let view = cx.new(|cx| SnippetsView::new(window, cx, root, Some(native), admission, path));
+        let view = cx.new(|cx| SnippetsView::new(window, cx, root, Some(native), admission, path, self.search_jump_mode.fresh()));
         if prefers_popout {
             let lease = Arc::new(AtomicBool::new(true));
             let blur = lease.clone();
@@ -2961,7 +3059,7 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         let native = self.native_window;
         let admission = self.restart_admission.clone();
-        let view = self.snippets_view.as_ref().filter(|view| view.read(cx).open).cloned().unwrap_or_else(|| cx.new(|cx| SnippetsView::new(window, cx, root, native, admission, path)));
+        let view = self.snippets_view.as_ref().filter(|view| view.read(cx).open).cloned().unwrap_or_else(|| cx.new(|cx| SnippetsView::new(window, cx, root, native, admission, path, self.search_jump_mode.fresh())));
         let was_open = view.read(cx).open;
         let previous_key = view.read(cx).floating_workspace_key();
         let prefers_popout = !was_open && multi_launcher::settings::UtilityToolKey::parse("snippets").ok().is_some_and(|key|
@@ -3300,6 +3398,53 @@ mod tests {
         assert_eq!(super::edited_alias("line\r\nbreak", "line break", "line break"), "line\r\nbreak");
         assert_eq!(super::edited_alias("line\r\nbreak", "line break", "new alias"), "new alias");
     }
+    #[test]
+    fn snippet_browser_authoring_hints_match_tag_limits_and_placeholder_behavior() {
+        use super::{MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, PLACEHOLDER_EXAMPLE};
+        assert_eq!(super::tag_heading(2), "Tags (2/16)");
+        assert_eq!(super::tag_placeholder(), "Add a tag (up to 64 characters)");
+        let mut tags: Vec<_> = (1..MAX_SNIPPET_TAGS).map(|i| i.to_string()).collect();
+        assert!(super::add_normalized_tag(&mut tags, &"東".repeat(MAX_SNIPPET_TAG_CHARS + 1)).is_err());
+        assert!(super::add_normalized_tag(&mut tags, &"東".repeat(MAX_SNIPPET_TAG_CHARS)).is_ok());
+        assert_eq!(super::tag_heading(tags.len()), "Tags (16/16)");
+        assert!(super::add_normalized_tag(&mut tags, "extra").is_err());
+        let fields = super::discover_template(PLACEHOLDER_EXAMPLE, &[]).unwrap();
+        assert_eq!(fields.keys, ["name", "date"]);
+    }
+
+    #[test]
+    fn snippet_browser_template_recovery_preserves_settings_and_masks_unrevealed_help() {
+        let mut field = multi_launcher::plugins::snippets::SnippetFieldDefinition::new("name");
+        field.label = "Recipient".into();
+        field.default_value = "private example".into();
+        let retained = [field.clone()];
+        let malformed = super::discover_template("{{name", &retained).err().unwrap();
+        assert!(!malformed.is_empty() && !malformed.contains("private example"));
+        let missing = super::discover_template("plain text", &retained).unwrap();
+        assert!(missing.keys.is_empty());
+        assert!(super::field_help(true, true, true, &[]).unwrap().contains("retained until Save"));
+        assert!(super::field_help(false, true, true, &[]).unwrap().contains("prompting is off"));
+        assert_eq!(super::field_help(true, false, true, &[]), Some("Field settings are hidden until contents are revealed."));
+        let restored = super::discover_template("{{first}} {{name}} {{first}}", &missing.fields).unwrap();
+        assert_eq!(restored.keys, ["first", "name"]);
+        assert!(restored.fields.contains(&field));
+    }
+
+    #[test]
+    fn snippet_browser_tags_and_filters_clear_invisible_selection_without_exposing_text() {
+        let mut hidden = entry("East", "private value");
+        hidden.hide_contents = true;
+        hidden.tags = vec!["Work".into(), "Été".into()];
+        assert_eq!(super::row_tags(&hidden.tags), "#Work  #Été");
+        assert_eq!(multi_launcher::plugins::snippets::snippet_preview_text(&hidden), "******");
+        let rows = [hidden, entry("West", "two")];
+        let selected = Some((2, 0));
+        assert_eq!(super::matching_selection(selected, 2, &rows, "east", &["WORK".into(), "été".into()]), selected);
+        assert_eq!(super::matching_selection(selected, 2, &rows, "West", &[]), None);
+        assert_eq!(super::matching_selection(selected, 2, &rows, "", &["Work".into(), "Other".into()]), None);
+        assert_eq!(super::matching_selection(selected, 3, &rows, "", &[]), None);
+    }
+
     #[test]
     fn snippet_browser_choices_keep_first_spelling_and_exclude_assigned_tags() {
         let mut first = entry("a", "first");

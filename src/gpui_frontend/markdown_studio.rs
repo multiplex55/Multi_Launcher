@@ -32,6 +32,7 @@ pub(super) mod fence;
 mod floating;
 mod links;
 mod outline;
+mod jump;
 mod preview_work;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
@@ -158,6 +159,7 @@ struct AuthoringMenu {
 }
 
 pub(super) struct Studio {
+    jump: jump::Paint,
     pub(super) root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
     pub(super) native: Option<NativeWindow>,
@@ -220,6 +222,7 @@ impl Studio {
             gesture_open: None,
             provisional_open: None,
             document: Some(MarkdownDocument::new()),
+            jump: Default::default(),
             document_epoch: 1,
             source,
             source_subscription,
@@ -540,6 +543,7 @@ impl Studio {
         let drag_hover = self.outline_moves.drag_hover(&stamp);
         Some(
             outline::View {
+                jump: self.jump.clone(),
                 studio: cx.entity().downgrade(),
                 stamp,
                 data,
@@ -1600,6 +1604,7 @@ fn transition_outcome(outcome: MarkdownTransitionOutcome) -> FileOutcome {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let publisher = self.prepare_jump(window, cx);
         let prompt = self.document.as_ref().and_then(MarkdownDocument::pending_transition)
             .map(|transition| transition.review_prompt());
         let busy = self.busy();
@@ -1632,10 +1637,10 @@ impl Render for Studio {
             .items_center()
             .gap_1()
             .child(
-                Button::new("studio-new")
+                self.jump.button(Button::new("studio-new")
                     .label("New")
                     .disabled(locked)
-                    .on_click(cx.listener(|studio, _, window, cx| studio.new_document(window, cx))),
+                    .on_click(cx.listener(|studio, _, window, cx| studio.new_document(window, cx))), "studio-new", "New", !locked, cx),
             )
             .children(
                 [
@@ -1645,12 +1650,12 @@ impl Render for Studio {
                 ]
                 .into_iter()
                 .map(|(id, label, action)| {
-                    Button::new(id)
+                    self.jump.button(Button::new(id)
                         .label(label)
                         .disabled(file_locked)
                         .on_click(cx.listener(move |studio, _, window, cx| {
                             studio.file_action(action, window, cx)
-                        }))
+                        })), id, label, !file_locked, cx)
                 }),
             )
             .child(self.render_export_menu(locked, cx))
@@ -1669,18 +1674,18 @@ impl Render for Studio {
             )
             .when(dirty, |bar| bar.child(Label::new("Unsaved changes").font_semibold()))
             .child(
-                Button::new("studio-close")
+                self.jump.button(Button::new("studio-close")
                     .label("Close")
                     .disabled(locked)
-                    .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))),
+                    .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))), "studio-close", "Close", !locked, cx),
             )
             .child(
-                Button::new("studio-presentation")
+                self.jump.button(Button::new("studio-presentation")
                     .label(if self.popout { "Dock" } else { "Pop Out" })
                     .disabled(locked)
                     .on_click(cx.listener(|studio, _, window, cx| {
                         studio.request_rehost(!studio.popout, window, cx)
-                    })),
+                    })), "studio-presentation", "Dock or Pop Out", !locked, cx),
             );
         let mut modes = div()
             .flex()
@@ -1695,7 +1700,7 @@ impl Render for Studio {
                 ]
                 .into_iter()
                 .map(|(id, label, mode)| {
-                    Button::new(id)
+                    self.jump.button(Button::new(id)
                         .label(label)
                         .selected(self.mode == mode)
                         .disabled(locked)
@@ -1707,24 +1712,24 @@ impl Render for Studio {
                                 studio.focus_host(window, cx);
                                 cx.notify();
                             }
-                        }))
+                        })), id, label, !locked, cx)
                 }),
             )
             .child(
-                Button::new("studio-undo")
+                self.jump.button(Button::new("studio-undo")
                     .label("Undo")
                     .disabled(locked || !can_undo)
                     .on_click(
                         cx.listener(|studio, _, window, cx| studio.edit_history(false, window, cx)),
-                    ),
+                    ), "studio-undo", "Undo", !locked && can_undo, cx),
             )
             .child(
-                Button::new("studio-redo")
+                self.jump.button(Button::new("studio-redo")
                     .label("Redo")
                     .disabled(locked || !can_redo)
                     .on_click(
                         cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
-                    ),
+                    ), "studio-redo", "Redo", !locked && can_redo, cx),
             );
         let mut authoring_controls = Vec::new();
         if self.mode != ViewMode::Preview {
@@ -1735,7 +1740,7 @@ impl Render for Studio {
                 div()
                     .relative()
                     .child(
-                        Button::new("studio-format")
+                        self.jump.button(Button::new("studio-format")
                             .label("Format")
                             .disabled(locked || !authoring_available)
                             .on_click(cx.listener(move |studio, _, window, cx| {
@@ -1752,7 +1757,7 @@ impl Render for Studio {
                                         );
                                     }
                                 }
-                            })),
+                            })), "studio-format", "Format", !locked && authoring_available, cx),
                     )
                     .child(
                         canvas(
@@ -1778,7 +1783,7 @@ impl Render for Studio {
                 div()
                     .relative()
                     .child(
-                        Button::new("studio-insert")
+                        self.jump.button(Button::new("studio-insert")
                             .label("Insert")
                             .disabled(locked || !authoring_available)
                             .on_click(cx.listener(move |studio, _, window, cx| {
@@ -1795,7 +1800,7 @@ impl Render for Studio {
                                         );
                                     }
                                 }
-                            })),
+                            })), "studio-insert", "Insert", !locked && authoring_available, cx),
                     )
                     .child(
                         canvas(
@@ -1822,7 +1827,7 @@ impl Render for Studio {
                 div()
                     .relative()
                     .child(
-                        Button::new("studio-table")
+                        self.jump.button(Button::new("studio-table")
                             .label("Table")
                             .disabled(locked || !authoring_available)
                             .on_click(cx.listener(move |studio, _, window, cx| {
@@ -1839,7 +1844,7 @@ impl Render for Studio {
                                         );
                                     }
                                 }
-                            })),
+                            })), "studio-table", "Table", !locked && authoring_available, cx),
                     )
                     .child(
                         canvas(
@@ -1882,10 +1887,8 @@ impl Render for Studio {
                     .min_w_0()
                     .child(Label::new("Markdown source").font_semibold())
                     .child(
-                        Textarea::new(&self.source)
-                            .flex_1()
-                            .min_h_0()
-                            .disabled(locked),
+                        self.jump.source(Textarea::new(&self.source).flex_1().min_h_0().disabled(locked),
+                            &self.source, !locked, cx),
                     );
                 if let Some(outline) = outline {
                     source = source.child(outline);
@@ -1909,11 +1912,11 @@ impl Render for Studio {
                         .children(self.preview_fences.iter().flat_map(|preview| {
                             preview.mermaid_fences().iter().enumerate().map(|(index, _)| {
                                 let preview = preview.clone();
-                                Button::new(("studio-open-diagram", index))
+                                self.jump.button(Button::new(("studio-open-diagram", index))
                                     .label(format!("Open Diagram {}", index + 1))
                                     .on_click(cx.listener(move |studio, _, window, cx| {
                                         studio.open_diagram_fence(preview.clone(), index, window, cx);
-                                    }))
+                                    })), &format!("diagram/{index}"), "Open Diagram", !locked, cx)
                             })
                         }))
                         .child(
@@ -1967,6 +1970,7 @@ impl Render for Studio {
             .gap_2()
             .p_2()
             .track_focus(&self.focus)
+            .key_context("MarkdownStudioPane")
             .capture_key_down(cx.listener(|studio, event: &KeyDownEvent, window, cx| {
                 studio.document_shortcut(event, window, cx);
             }))
@@ -2033,7 +2037,7 @@ impl Render for Studio {
                                 ]
                                 .into_iter()
                                 .map(|(id, label, decision)| {
-                                    Button::new(id)
+                                    self.jump.button(Button::new(id)
                                         .label(label)
                                         .disabled(busy || self.export.is_some())
                                         .on_click(cx.listener(move |studio, _, window, cx| {
@@ -2042,7 +2046,7 @@ impl Render for Studio {
                                                 window,
                                                 cx,
                                             )
-                                        }))
+                                        })), id, label, !(busy || self.export.is_some()), cx)
                                 }),
                             ),
                         ),
@@ -2050,6 +2054,7 @@ impl Render for Studio {
             })
             .child(panes)
             .children(authoring_menu)
+            .children(publisher)
     }
 }
 

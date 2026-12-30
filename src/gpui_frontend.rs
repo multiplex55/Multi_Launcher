@@ -148,6 +148,7 @@ mod screen_draw_toolbar;
 mod pinboard_capture;
 mod pinboard_host;
 mod pinboard_list;
+mod inbox_publishers;
 mod notification_inbox;
 mod snippets;
 mod snippet_fill;
@@ -3393,6 +3394,8 @@ struct RootWindow {
     pinboard_host: pinboard_host::Host,
     pinboard_list_view: Option<Entity<pinboard_list::PinboardListView>>,
     notification_inbox_view: Option<Entity<notification_inbox::InboxView>>,
+    notification_inbox_popup: Option<utility_mount::UtilityPopup>,
+    notification_inbox_retiring: Vec<RetiringHashWindow>,
     notification_inbox_retirements: notification_inbox::Retirements,
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
@@ -5459,6 +5462,7 @@ enum RootCloseBlocker {
     ImageCompare,
     TableUtility,
     DateTimeStudio,
+    NotificationInbox,
     QrGenerator,
     PasswordGenerator,
     #[cfg(windows)]
@@ -7588,7 +7592,7 @@ impl RootWindow {
                 notification_inbox::KEY => self
                     .notification_inbox_view
                     .as_ref()
-                    .is_some_and(|view| view.read(cx).is_current(mount)),
+                    .is_some_and(|view| view.read(cx).is_attached(mount)),
                 todo_list::KEY => self.todo_list_view.as_ref().is_some_and(|view| {
                     let view = view.read(cx);
                     view.open && view.mount == mount
@@ -11108,6 +11112,7 @@ impl RootWindow {
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
         self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, false);
+        self.drain_host_geometry::<notification_inbox::InboxView>(cx, false);
         self.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, false);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
@@ -11376,6 +11381,14 @@ impl RootWindow {
                 child_windows.push(popup.window);
                 native_windows.push(popup.native.ok_or_else(|| "Downloads Triage has no checked native handle.".to_owned())?);
             }
+        }
+        if self.blocks_inbox_root_close(cx) {
+            return Err("Notification Inbox is busy or changing presentation.".into());
+        }
+        if let Some(popup) = &self.notification_inbox_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Notification Inbox has no checked native handle.".into()); }
         }
         if self.blocks_qr_root_close(cx) {
             return Err("QR Generator is busy or changing presentation.".into());
@@ -12141,6 +12154,7 @@ impl RootWindow {
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
         self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+        self.drain_host_geometry::<notification_inbox::InboxView>(cx, true);
         self.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
@@ -12157,6 +12171,7 @@ impl RootWindow {
         self.drain_file_preview_geometry(cx, true);
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
+        <notification_inbox::InboxView as utility_host::HostedUtility>::retire(self, cx);
         <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(self, cx);
         self.shutdown_password_generator();
         self.screen_recorder.retire();
@@ -19587,6 +19602,7 @@ impl RootWindow {
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
             Some(RootCloseBlocker::PasswordGenerator) => { self.restart_status = Some("Wait for Password Generator to finish changing presentation.".into()); }
+            Some(RootCloseBlocker::NotificationInbox) => { self.restart_status = Some("Wait for Notification Inbox to finish the current operation.".into()); }
             Some(RootCloseBlocker::QrGenerator) => { self.restart_status = Some("Wait for QR Generator to finish saving or changing presentation.".into()); }
             #[cfg(windows)]
             Some(RootCloseBlocker::DownloadsTriage) => { self.restart_status = Some("Wait for Downloads Triage to finish the current operation.".into()); }
@@ -19756,6 +19772,7 @@ impl RootWindow {
             || self.diff_host.popup.is_some()
             || self.calendar_host.popup.is_some()
             || self.calendar_child_host.popup.is_some()
+            || self.notification_inbox_popup.is_some() || !self.notification_inbox_retiring.is_empty()
             || self.qr_generator_popup.is_some() || !self.qr_generator_retiring.is_empty()
             || self.password_generator.popup.is_some() || !self.password_generator.retiring.is_empty()
             || self.downloads_has_native_windows()
@@ -19933,6 +19950,7 @@ impl RootWindow {
         self.drain_host_geometry::<calendar_view::CalendarView>(cx, true);
         self.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, true);
         self.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+        self.drain_host_geometry::<notification_inbox::InboxView>(cx, true);
         self.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
         self.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
         self.drain_host_geometry::<table_utility::TableUtilityView>(cx, true);
@@ -19951,6 +19969,7 @@ impl RootWindow {
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
+        <notification_inbox::InboxView as utility_host::HostedUtility>::retire(self, cx);
         <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(self, cx);
         self.shutdown_password_generator();
         self.screen_recorder.retire();
@@ -20056,6 +20075,7 @@ impl RootWindow {
             <downloads_triage::DownloadsTriageView as utility_host::HostedUtility>::retire(self, cx);
             retiring_search.append(&mut self.downloads_triage_retiring);
         }
+        retiring_search.append(&mut self.notification_inbox_retiring);
         retiring_search.append(&mut self.qr_generator_retiring);
         retiring_search.append(&mut self.password_generator.retiring);
         retiring_search.extend(std::mem::take(&mut self.table_utility_retiring));
@@ -20183,6 +20203,7 @@ impl RootWindow {
         if self.date_time_studio.view.as_ref().is_some_and(|view| view.read(cx).composing(cx) || view.read(cx).rehosting) || self.date_time_studio.retiring.iter().any(|w| w.native_window.is_none_or(native_window_is_valid)) { return Some(RootCloseBlocker::DateTimeStudio); }
         #[cfg(windows)]
         if self.blocks_downloads_root_close(cx) { return Some(RootCloseBlocker::DownloadsTriage); }
+        if self.blocks_inbox_root_close(cx) { return Some(RootCloseBlocker::NotificationInbox); }
         if self.blocks_qr_root_close(cx) { return Some(RootCloseBlocker::QrGenerator); }
         if self.password_host_busy(cx) { return Some(RootCloseBlocker::PasswordGenerator); }
         if self.blocks_table_utility_root_close(cx) { return Some(RootCloseBlocker::TableUtility); }
@@ -23581,6 +23602,9 @@ impl RootWindow {
             utility_mount::UtilityKind::DownloadsTriage => self.downloads_triage.as_ref().is_some_and(|view| {
                 view.read(cx).accepts_dock(receipt, window)
             }),
+            utility_mount::UtilityKind::NotificationInbox => self.notification_inbox_view.as_ref().is_some_and(|view| {
+                view.read(cx).accepts_dock(receipt, window)
+            }),
             utility_mount::UtilityKind::QrGenerator => self.qr_generator_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_attached(view.mount) && view.host == window && view.accepts_mount(receipt)
@@ -24747,11 +24771,22 @@ pub(crate) fn run_foundation_window(
     let gesture_owner_for_run = gesture_lifetime.clone();
     let mkmacro_runtime_lifetime: mkmacro::playback::Lifetime = Default::default();
     let hotfolder_launcher = launcher_search_catalog.hotfolder_launcher.clone();
-    let hotfolder_runtime = hotfolder::start_runtime(&app_data_root, activity_center.clone(), enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")), mkmacro_runtime_lifetime.clone(), hotfolder_launcher.clone(), restart_admission.clone());
+    let timer_wake = Arc::new(HashWakeSignal::default());
+    let timer_notify = timer_wake.clone();
+    let (timer_lifetime, timer_start_error) = match multi_launcher::plugins::timer_session::TimerSession::start(app_data_root.clone(), Arc::new(move || timer_notify.notify())) {
+        Ok(session) => (Some(Arc::new(session)), None),
+        Err(error) => (None, Some(error)),
+    };
+    inbox_publishers::attach(timer_lifetime.as_ref(), &activity_center, &mkmacro_runtime_lifetime);
+    let hotfolder_runtime = hotfolder::start_runtime(
+        &app_data_root, activity_center.clone(),
+        enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("hotfolder")),
+        mkmacro_runtime_lifetime.clone(), hotfolder_launcher.clone(), restart_admission.clone(),
+        timer_lifetime.as_deref(),
+    );
     let hotfolder_runtime_for_root = hotfolder_runtime.clone();
     let mkmacro_runtime_for_run = mkmacro_runtime_lifetime.clone();
     let gesture_wake_for_run = gesture_wake.clone();
-    let timer_wake = Arc::new(HashWakeSignal::default());
     let todo_wake = Arc::new(HashWakeSignal::default());
     let calendar_wake = Arc::new(HashWakeSignal::default());
     let dashboard_wake = Arc::new(HashWakeSignal::default());
@@ -24793,11 +24828,6 @@ pub(crate) fn run_foundation_window(
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(owner);
             wake.notify();
         })
-    };
-    let timer_notify = timer_wake.clone();
-    let (timer_lifetime, timer_start_error) = match multi_launcher::plugins::timer_session::TimerSession::start(app_data_root.clone(), Arc::new(move || timer_notify.notify())) {
-        Ok(session) => (Some(Arc::new(session)), None),
-        Err(error) => (None, Some(error)),
     };
     let timer_busy = Arc::new(AtomicBool::new(timer_lifetime.is_some()));
     let timer_restore_result = Arc::new(Mutex::new(None::<Result<(), String>>));
@@ -24907,12 +24937,15 @@ pub(crate) fn run_foundation_window(
                     root.screen_recorder.retire();
                     table_windows.append(&mut root.screen_recorder.retiring);
                     root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, true);
+                    root.drain_host_geometry::<notification_inbox::InboxView>(cx, true);
                     root.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, true);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, true);
                     root.date_time_studio.retire();
                     table_windows.append(&mut root.date_time_studio.retiring);
+                    <notification_inbox::InboxView as utility_host::HostedUtility>::retire(root, cx);
                     <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(root, cx);
                     root.shutdown_password_generator();
+                    table_windows.append(&mut root.notification_inbox_retiring);
                     table_windows.append(&mut root.qr_generator_retiring);
                     table_windows.append(&mut root.password_generator.retiring);
                     root.image_compare.retire(None, cx);
@@ -25352,6 +25385,8 @@ pub(crate) fn run_foundation_window(
                 pinboard_host: Default::default(),
                 pinboard_list_view: None,
                 notification_inbox_view: None,
+                notification_inbox_popup: None,
+                notification_inbox_retiring: Vec::new(),
                 notification_inbox_retirements: Default::default(),
                 json_view: None,
                 xml_view: None,
@@ -26199,6 +26234,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::PasswordGenerator) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Password Generator to finish changing presentation.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::NotificationInbox) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Notification Inbox to finish the current operation.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::QrGenerator) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for QR Generator to finish saving or changing presentation.".into()); cx.notify(); }); false }
                     #[cfg(windows)]
                     Some(RootCloseBlocker::DownloadsTriage) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for Downloads Triage to finish the current operation.".into()); cx.notify(); }); false }
@@ -26438,6 +26474,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_host_geometry::<calendar_view::CalendarView>(cx, false);
                         root.drain_host_geometry::<calendar_view::child::CalendarChild>(cx, false);
                     root.drain_host_geometry::<password_generator::PasswordGeneratorPresenter>(cx, false);
+                    root.drain_host_geometry::<notification_inbox::InboxView>(cx, false);
                     root.drain_host_geometry::<qr_generator::QrGeneratorView>(cx, false);
                     root.drain_host_geometry::<date_time_studio::BetweenPresenter>(cx, false);
                         root.drain_host_geometry::<table_utility::TableUtilityView>(cx, false);
@@ -27392,6 +27429,7 @@ pub(crate) fn run_foundation_window(
                                 let date_studio_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DateTimeStudio).map(|(receipt, _)| receipt.clone());
                                 let password_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasswordGenerator).map(|(receipt, _)| receipt.clone());
                                 let downloads_receipt = utility.filter(|(_, kind)| is_downloads_kind(*kind)).map(|(receipt, _)| receipt.clone());
+                                let inbox_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotificationInbox).map(|(receipt, _)| receipt.clone());
                                 let qr_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::QrGenerator).map(|(receipt, _)| receipt.clone());
                                 let table_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TableUtility).map(|(receipt, _)| receipt.clone());
                                 let screen_recorder_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ScreenRecorderSetup).map(|(receipt, _)| receipt.clone());
@@ -27708,6 +27746,10 @@ pub(crate) fn run_foundation_window(
                                         utility_focus_delivered = root.focus_downloads_dock(&receipt, window, cx);
                                         cx.notify();
                                     }
+                                } else if let Some(receipt) = inbox_receipt {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_inbox_dock(&receipt, window, cx);
+                                    cx.notify();
                                 } else if let Some(receipt) = qr_receipt {
                                     search_focus_selected = false;
                                     let host = window.window_handle().window_id();
@@ -28294,6 +28336,10 @@ pub(crate) fn run_foundation_window(
                                             #[cfg(not(windows))]
                                             { false }
                                         })
+                                        && (*kind != utility_mount::UtilityKind::NotificationInbox
+                                            || root.notification_inbox_view.as_ref().is_some_and(|view| {
+                                                view.read(app).dock_anchor_is_focused(window)
+                                            }))
                                         && (*kind != utility_mount::UtilityKind::QrGenerator
                                             || root.qr_generator_view.as_ref().is_some_and(|view| {
                                                 view.read(app).dock_anchor_is_focused(window)

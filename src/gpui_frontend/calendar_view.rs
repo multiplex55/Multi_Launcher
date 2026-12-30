@@ -4,6 +4,7 @@ mod editor;
 #[path = "calendar_child.rs"]
 pub(super) mod child;
 mod month;
+mod inbox;
 mod jump;
 #[path = "calendar_child_jump.rs"]
 mod child_jump;
@@ -92,6 +93,12 @@ fn calendar_open_terminal_current(
 
 fn preserve_calendar_presentation(open: bool, editing: bool, mutation_pending: bool) -> bool {
     open && (editing || mutation_pending)
+}
+
+fn reminder_refresh_due(actionable: bool, revision: u64, sent: Option<u64>) -> bool {
+    // Revision one is the initial load. The Inbox worker reads that on startup.
+    // Multiple watcher notifications may refer to the same published revision.
+    actionable && revision > 1 && sent != Some(revision)
 }
 
 fn calendar_transfer_allowed(open: bool, mounted: bool, rehosting: bool, busy: bool,
@@ -374,6 +381,7 @@ fn details_time(instance: &EventInstance) -> String {
 }
 #[derive(Clone)]
 enum OpenRoute {
+    Inbox(inbox::Request),
     Search { action: Action, origin: LauncherResultOrigin, generation: u64 },
     Gesture(Arc<super::gesture_query::GestureOmniReceipt>),
     GestureDirect(Arc<super::gesture_query::GestureCalendarOpenReceipt>),
@@ -392,6 +400,7 @@ impl OpenRoute {
         match self {
             Self::Gesture(receipt) => receipt.root_current(root, cx),
             Self::GestureDirect(receipt) => receipt.root_current(root, cx),
+            Self::Inbox(request) => request.current(root, cx),
             Self::Dashboard(origin) => origin.current(root, cx),
             Self::Pinned(origin) => origin.calendar_detached_current(root),
             Self::Search { action, origin, generation } => root.launcher_results.query == query
@@ -1156,6 +1165,10 @@ impl CalendarView {
         let admission = root.restart_admission.clone();
         let popout = self.popout;
         let snapshot = owner.snapshot();
+        if let OpenRoute::Inbox(request) = receipt.route {
+            self.open_inbox_occurrence(request, snapshot, window, cx);
+            return;
+        }
         if let OpenRoute::GestureDirect(source) = &receipt.route
             && !source.matches_owner(&owner, &snapshot) { return; }
         if let OpenRoute::Dashboard(origin) = &receipt.route
@@ -1209,6 +1222,7 @@ impl CalendarView {
                         OpenRoute::Gesture(source) => source.identity_current(),
                         OpenRoute::GestureDirect(source) => source.worker_current(&visibility),
                         OpenRoute::Search { .. } => true,
+                        OpenRoute::Inbox(_) => false,
                     }
                     && receipt
                         .source
@@ -1307,7 +1321,10 @@ impl CalendarView {
             EditorAction::Cancel if editor.dirty(cx) => editor.confirm_discard(window, cx),
             EditorAction::Keep => editor.keep_editing(window, cx),
             EditorAction::Cancel | EditorAction::Discard => { self.finish_child(window, cx); }
-            other => editor.action(other),
+            other => {
+                editor.action(other);
+                editor.recheck(cx);
+            }
         }
         cx.notify();
     }
@@ -1317,12 +1334,13 @@ impl CalendarView {
             || self.editor.as_ref().is_some_and(|e| e.composing(cx) || e.confirming_discard) {
             return;
         }
-        let editor = self.editor.as_ref().expect("checked editor");
+        let editor = self.editor.as_mut().expect("checked editor");
         let snapshot = editor.snapshot.clone();
+        editor.clear_validation();
         match editor.mutation(cx) {
             Ok(mutation) => self.commit_mutation(snapshot, mutation, window, cx),
             Err(error) => {
-                self.editor.as_mut().expect("checked editor").error = Some(error);
+                editor.show_validation(error, window, cx);
                 cx.notify();
             }
         }
@@ -1462,6 +1480,10 @@ impl CalendarView {
     }
 
     fn select(&mut self, receipt: AgendaReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_checked(receipt, None, window, cx);
+    }
+
+    fn select_checked(&mut self, receipt: AgendaReceipt, inbox: Option<inbox::Request>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(window, cx)
             || window.has_active_dialog(cx)
             || window.has_active_prompt()
@@ -1540,6 +1562,7 @@ impl CalendarView {
                             .map(|owner| owner.snapshot())
                     });
                     if valid
+                        && inbox.as_ref().is_none_or(|request| view.inbox_receipt_current(request, &receipt, cx))
                         && lease.load(Ordering::Acquire)
                         && view.child_can_open(child::Kind::Details, false, cx)
                         && mount.is_current()
@@ -2115,6 +2138,7 @@ impl RootWindow {
     pub(super) fn start_calendar_wake(&mut self, cx: &mut Context<Self>) {
         let wake = self.calendar_wake.clone();
         cx.spawn(async move |root, cx| {
+            let mut reminder_revision = None;
             while wake.wait().await {
                 let view = root
                     .update(cx, |root, cx| {
@@ -2123,6 +2147,14 @@ impl RootWindow {
                                 .and_then(|result| result.as_ref().ok())
                                 .map(|owner| (owner.clone(), owner.snapshot()))
                         });
+                        // Checked editor mutations, dashboard adds and external event
+                        // changes share this publication after the disk write succeeds.
+                        if let Some((_, snapshot)) = &source
+                            && reminder_refresh_due(snapshot.actionable, snapshot.revision, reminder_revision)
+                            && root.timer_session.as_ref().is_some_and(|session| session.calendar_changed())
+                        {
+                            reminder_revision = Some(snapshot.revision);
+                        }
                         root.calendar_results.observe_source(source);
                         if root.dashboard_body_owned(cx) {
                             cx.notify();
@@ -2403,6 +2435,17 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calendar_reminder_refresh_skips_startup_failed_loads_and_duplicate_wakes() {
+        use super::reminder_refresh_due;
+        assert!(!reminder_refresh_due(false, 0, None));
+        assert!(!reminder_refresh_due(true, 1, None));
+        assert!(reminder_refresh_due(true, 2, None));
+        assert!(!reminder_refresh_due(true, 2, Some(2)));
+        assert!(!reminder_refresh_due(false, 3, Some(2)));
+        assert!(reminder_refresh_due(true, 4, Some(2)));
+    }
+
     #[test]
     fn calendar_membership_blocks_live_parent_and_each_pending_activity() {
         use super::calendar_membership_view_busy as busy;

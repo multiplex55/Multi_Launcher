@@ -1130,7 +1130,7 @@ impl SettingsSaveWorkerRegistry {
                 crate::paste_sequence::admission::physical_paste_bridge(),
                 |settings, jump| match jump {
                     None => crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration(settings),
-                    Some(before) => crate::hotkey::reconfiguration::prepare_jump_reconfiguration(settings, before),
+                    Some(scope) => crate::hotkey::reconfiguration::prepare_jump_scope(settings, scope),
                 })
         })
     }
@@ -3196,10 +3196,15 @@ fn run_main_route_save<P>(
     sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
     paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
 ) -> Result<LauncherHotkeySaveAcknowledgement<MainRouteReceipt>, String>
-where P: FnOnce(Settings, Option<crate::settings::JumpPreferences>) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+where P: FnOnce(Settings, Option<crate::hotkey::reconfiguration::JumpPreparation>) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
+    use crate::hotkey::reconfiguration::JumpPreparation;
+    use crate::settings::MainRouteEdit;
     let jump = match route {
-        crate::settings::MainRouteEdit::Shortcut(..) => None,
-        crate::settings::MainRouteEdit::Jump(before, _) => Some(before.values),
+        MainRouteEdit::Shortcut(..) => None,
+        MainRouteEdit::Jump(before, _) => Some(JumpPreparation { baseline: before.values, shortcut: None }),
+        MainRouteEdit::ShortcutAndJump { shortcut: (shortcut, _), jump: (before, _) } => {
+            Some(JumpPreparation { baseline: before.values, shortcut: Some(shortcut) })
+        }
     };
     run_invocation_transaction(prepared.settings.clone(), token, reconciliation, sender, notify, paste_admission,
         |settings| prepare(settings, jump),
@@ -3971,13 +3976,24 @@ mod tests {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Outcome { Rejected, Applied, Restored, Conflict, Uncertain, WrongGeneration }
         use Outcome::*;
-        for outcome in [Rejected, Applied, Restored, Conflict, Uncertain, WrongGeneration] {
+        for (outcome, mixed) in [Rejected, Applied, Restored, Conflict, Uncertain, WrongGeneration]
+            .into_iter().flat_map(|outcome| [(outcome, false), (outcome, true)])
+        {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("settings.json");
             let initial = br#"{"hotkey":"F2","query_autocomplete":false,"other":123456789012345678901,"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#;
             std::fs::write(&path, initial).unwrap();
             let before = ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap());
-            let route = MainRouteEdit::Shortcut(before, Some("Ctrl+F8".into()));
+            let jump = Settings::jump_preferences_snapshot(&path).unwrap();
+            let desired = crate::settings::JumpPreferences::parse(true, "Ctrl+Shift+F9", "QWER").unwrap();
+            let route = if mixed {
+                MainRouteEdit::ShortcutAndJump {
+                    shortcut: (before.clone(), Some("Ctrl+F8".into())),
+                    jump: (jump.clone(), desired.clone()),
+                }
+            } else {
+                MainRouteEdit::Shortcut(before.clone(), Some("Ctrl+F8".into()))
+            };
             let change = ScopedSettingChange {
                 field: ScopedSetting::QueryAutocomplete, baseline: Bool(false), desired: Bool(true),
             };
@@ -3996,7 +4012,10 @@ mod tests {
                 (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
             });
             let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
-            assert!(request.jump_baseline().is_none());
+            assert_eq!(request.jump_baseline(), mixed.then_some(&jump.values));
+            assert_eq!(request.accompanying_shortcut(), mixed.then_some(&before));
+            assert_eq!(crate::settings::JumpPreferences::from_settings(request.settings()),
+                if mixed { desired.clone() } else { jump.values.clone() });
             assert!(request.settings().query_autocomplete);
             assert_eq!(request.settings().hotkey.as_deref(), Some("Ctrl+F8"));
             assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial);
@@ -4032,16 +4051,25 @@ mod tests {
             assert_eq!(reconciliation, matches!(outcome, Conflict | Uncertain | WrongGeneration));
             let final_settings = Settings::read_current(&path).unwrap();
             assert_eq!(final_settings.query_autocomplete, !matches!(outcome, Rejected | Restored));
+            assert_eq!(crate::settings::JumpPreferences::from_settings(&final_settings),
+                if mixed && !matches!(outcome, Rejected | Restored) { desired } else { jump.values });
             assert_eq!(final_settings.hotkey.as_deref(), Some(match outcome {
                 Rejected | Restored => "F2", Conflict => "Ctrl+F9", _ => "Ctrl+F8",
             }));
             if outcome == Applied {
                 let receipt = result.unwrap().snapshot;
                 assert_eq!(receipt.preferences.scoped.values, vec![(ScopedSetting::QueryAutocomplete, Bool(true))]);
-                let MainRouteSnapshot::Shortcut(snapshot) = receipt.route else { panic!("expected shortcut") };
-                assert_eq!(snapshot, ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap()));
+                let installed = ShortcutEditSnapshot::Launcher(Settings::launcher_hotkey_snapshot(&path).unwrap());
+                let expected = if mixed {
+                    MainRouteSnapshot::ShortcutAndJump(installed, Settings::jump_preferences_snapshot(&path).unwrap())
+                } else {
+                    MainRouteSnapshot::Shortcut(installed)
+                };
+                assert_eq!(receipt.route, expected);
             }
-            if outcome == Rejected { assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial); }
+            if matches!(outcome, Rejected | Restored) {
+                assert_eq!(std::fs::read(&path).unwrap().as_slice(), initial);
+            }
             assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
         }
     }
@@ -4074,6 +4102,7 @@ mod tests {
         });
         let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
         assert_eq!(request.jump_baseline(), Some(&before.values));
+        assert!(request.accompanying_shortcut().is_none());
         assert_eq!(JumpPreferences::from_settings(request.settings()), desired);
         assert!(request.settings().query_autocomplete);
         assert_eq!(Settings::jump_preferences_snapshot(&path).unwrap(), before);
@@ -4138,7 +4167,9 @@ mod tests {
                 let (events, _receiver) = mpsc::channel();
                 let result = run_jump_save(&worker_path, &worker_baseline, worker_desired, &token,
                     &reconciliation, &events, &|| {}, &PasteAdmissionBridge::default(),
-                    |settings| client.prepare_scoped(settings, None, Some(worker_baseline.values.clone())));
+                    |settings| client.prepare_scoped(settings, None, Some(crate::hotkey::reconfiguration::JumpPreparation {
+                        baseline: worker_baseline.values.clone(), shortcut: None,
+                    })));
                 (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
             });
             let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };

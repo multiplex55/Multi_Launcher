@@ -20,6 +20,7 @@ mod folders;
 pub(super) mod playback;
 mod invocation_parameters;
 mod packages;
+mod inbox;
 pub(super) mod named;
 #[cfg(windows)]
 mod launcher_command;
@@ -1234,6 +1235,7 @@ impl Manager {
     fn load(
         &mut self,
         directory: PathBuf,
+        inbox: Option<inbox::Request>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1287,8 +1289,15 @@ impl Manager {
                     if !view.live(&mount, window) {
                         return;
                     }
-                    view.select(view.selected, window, cx);
                     view.observe_store(cx);
+                    if let Some(request) = inbox.as_ref() {
+                        if !view.finish_inbox_open(request, window, cx) {
+                            view.select(None, window, cx);
+                            return;
+                        }
+                    } else {
+                        view.select(view.selected, window, cx);
+                    }
                     if view
                         .root
                         .upgrade()
@@ -3304,11 +3313,19 @@ impl RootWindow {
     }
 
     pub(super) fn open_mkmacro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() || self.plugin_membership_uncertain
-            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MkMacro)
-            || self.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("mkmacro")) {
+        if !self.mkmacro_open_allowed() {
             return;
         }
+        self.open_mkmacro_destination(None, window, cx);
+    }
+
+    fn mkmacro_open_allowed(&self) -> bool {
+        !(self.restart_admission.is_fenced() || self.plugin_membership_uncertain
+            || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MkMacro)
+            || self.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("mkmacro")))
+    }
+
+    fn open_mkmacro_destination(&mut self, inbox: Option<inbox::Request>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(view) = self
             .mkmacro
             .as_ref()
@@ -3316,11 +3333,15 @@ impl RootWindow {
             .cloned()
         {
             if view.read(cx).popout {
-                self.reveal_mkmacro_popup(&view, cx);
+                return self.reveal_mkmacro_popup(&view, inbox, cx);
             } else if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
                 self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+                return inbox.is_none_or(|request| {
+                    self.floating_workspace.focused_window() == Some(FLOATING_KEY)
+                        && view.update(cx, |view, cx| view.select_inbox_macro(&request, window, cx))
+                });
             }
-            return;
+            return false;
         }
         let root = cx.weak_entity();
         let admission = self.restart_admission.clone();
@@ -3335,21 +3356,22 @@ impl RootWindow {
         let view = cx.new(|cx| Manager::new(root, playback_lifetime, admission, native, property_presentation, window, cx));
         self.mkmacro = Some(view.clone());
         view.update(cx, |view, cx| {
-            view.selected = prior_selection;
-            view.load(directory, window, cx);
+            view.selected = if inbox.is_some() { None } else { prior_selection };
+            view.load(directory, inbox, window, cx);
         });
         if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
             self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
         }
         cx.notify();
+        view.read(cx).pending.is_some() && self.floating_workspace.focused_window() == Some(FLOATING_KEY)
     }
 
-    fn reveal_mkmacro_popup(&mut self, view: &Entity<Manager>, cx: &mut Context<Self>) {
+    fn reveal_mkmacro_popup(&mut self, view: &Entity<Manager>, inbox: Option<inbox::Request>, cx: &mut Context<Self>) -> bool {
         let (Some(popup), Some(source)) = (&self.mkmacro_popup, self.native_window) else {
-            return;
+            return false;
         };
         let Some(native) = popup.native else {
-            return;
+            return false;
         };
         let host = popup.window;
         let mount = view.read(cx).mount.clone();
@@ -3357,10 +3379,10 @@ impl RootWindow {
             || view.read(cx).rehosting
             || current_foreground_identity() != Some(source.identity)
         {
-            return;
+            return false;
         }
         let Some(permit) = self.restart_admission.admit() else {
-            return;
+            return false;
         };
         let admission = self.restart_admission.clone();
         let visibility = self.root_visibility.clone();
@@ -3394,6 +3416,7 @@ impl RootWindow {
                 let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                     if view.live(&mount, window)
                         && current_foreground_identity() == Some(native.identity)
+                        && inbox.as_ref().is_none_or(|request| view.finish_inbox_open(request, window, cx))
                     {
                         view.focus_host(window, cx);
                     }
@@ -3402,6 +3425,7 @@ impl RootWindow {
             drop(permit);
         })
         .detach();
+        true
     }
 
     pub(super) fn block_mkmacro_close(&mut self, cx: &mut Context<Self>) {
@@ -3415,7 +3439,7 @@ impl RootWindow {
                 let _ = view.allow_close(cx);
             });
             if view.read(cx).popout {
-                self.reveal_mkmacro_popup(&view, cx);
+                self.reveal_mkmacro_popup(&view, None, cx);
             } else if self.sync_mkmacro_workspace_mount(cx).is_some() {
                 self.floating_workspace.raise(FLOATING_KEY);
             }

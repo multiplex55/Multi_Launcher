@@ -5,12 +5,25 @@ use multi_launcher::plugins::bookmarks::{self, CheckedBookmarkMutation, Bookmark
 pub(super) const WAIT: &str = "Wait for the Bookmark operation to finish.";
 
 #[derive(Default)]
-pub(super) struct State { serial: u64, pending: bool, reviewing: bool, feedback: Option<String>, lease: Option<Arc<AtomicBool>> }
+pub(super) struct State { serial: u64, pending: bool, reviewing: bool, feedback: Option<String>, url_required: bool, lease: Option<Arc<AtomicBool>> }
 impl State {
     pub(super) fn busy(&self) -> bool { self.pending }
     pub(super) fn is_reviewing(&self, serial: u64) -> bool { self.pending && self.serial == serial && self.reviewing }
-    pub(super) fn feedback(&self) -> Option<String> { self.feedback.clone() }
-    pub(super) fn set_feedback(&mut self, message: impl Into<String>) { self.feedback = Some(message.into()); }
+    pub(super) fn feedback(&self) -> Option<String> {
+        if self.url_required { Some("URL required.".into()) } else { self.feedback.clone() }
+    }
+    pub(super) fn set_feedback(&mut self, message: impl Into<String>) {
+        self.url_required = false;
+        self.feedback = Some(message.into());
+    }
+    pub(super) fn require_url(&mut self) { self.url_required = true; }
+    pub(super) fn url_edited(&mut self, serial: u64, value: &str) -> bool {
+        if !self.is_reviewing(serial) || !self.url_required || value.trim().is_empty() {
+            return false;
+        }
+        self.url_required = false;
+        true
+    }
     pub(super) fn revoke(&mut self) { if let Some(lease) = &self.lease { lease.store(false, Ordering::Release); } }
     fn begin(&mut self) -> Option<u64> {
         if self.pending { return None; }
@@ -18,7 +31,7 @@ impl State {
     }
     fn finish(&mut self, serial: u64) -> bool {
         if !self.pending || self.serial != serial { return false; }
-        self.revoke(); self.pending = false; self.reviewing = false; self.feedback = None; self.lease = None; true
+        self.revoke(); self.pending = false; self.reviewing = false; self.feedback = None; self.url_required = false; self.lease = None; true
     }
     fn begin_review(&mut self, serial: u64) -> bool {
         if !self.pending || self.serial != serial || self.reviewing { return false; }
@@ -30,7 +43,7 @@ impl State {
     }
     fn claim_review(&mut self, serial: u64) -> bool {
         if !self.pending || self.serial != serial || !self.reviewing { return false; }
-        self.reviewing = false; self.feedback = None; true
+        self.reviewing = false; self.feedback = None; self.url_required = false; true
     }
 }
 
@@ -472,6 +485,27 @@ impl RootWindow {
 mod tests {
     use super::{State, refresh_bookmark_query, normalized_add_bypass, retained_alias};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[test]
+    fn bookmark_url_edit_clears_only_current_required_feedback() {
+        let mut state = State::default();
+        let serial = state.begin().unwrap();
+        assert!(state.begin_review(serial));
+        state.require_url();
+        assert!(!state.url_edited(serial + 1, "example.invalid"));
+        assert!(!state.url_edited(serial, "   "));
+        assert_eq!(state.feedback().as_deref(), Some("URL required."));
+        assert!(state.url_edited(serial, "example.invalid"));
+        assert_eq!(state.feedback(), None);
+        state.set_feedback("Write failed");
+        assert!(!state.url_edited(serial, "changed.invalid"));
+        state.require_url();
+        assert!(state.url_edited(serial, "changed.invalid"));
+        assert_eq!(state.feedback().as_deref(), Some("Write failed"));
+        state.require_url();
+        assert!(state.finish_review(serial));
+        assert_eq!(state.feedback(), None);
+    }
+
     #[test]
     fn retry_alias_draft_is_separate_from_canonical_record() {
         let expected = multi_launcher::plugins::bookmarks::BookmarkEntry { url: "http://example".into(), alias: Some("old".into()) };

@@ -181,6 +181,60 @@ pub struct InboxAction {
     minutes: Option<u8>,
 }
 
+/// Navigation is a read-only capability, separate from worker write commands.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InboxRelated {
+    id: InboxFactId,
+    record: Record,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InboxRelatedRoute {
+    Timer { alarm: bool },
+    Macro { id: u64 },
+    Activity { id: u64, generation: u64 },
+    HotFolder { rule: String },
+    Transfer { job: u64 },
+    Calendar(InboxFactId),
+}
+
+impl InboxFactId {
+    pub fn calendar_occurrence(&self, profile: &AppDataRoot, events: &[crate::plugins::calendar::CalendarEvent])
+        -> Option<crate::plugins::calendar::EventInstance> {
+        crate::plugins::calendar::related_inbox_calendar_occurrence_from_events(profile, &self.fact, events)
+    }
+}
+
+impl InboxRelated {
+    pub fn matches_selection(&self, selected: Option<&InboxFactId>) -> bool {
+        selected == Some(&self.id)
+    }
+
+    fn current(&self, persistence: InboxPersistence, row: Option<InboxRecord<'_>>) -> bool {
+        persistence != InboxPersistence::Loading && row.is_some_and(|row|
+            row.session == self.id.session && row.record == &self.record
+                && row.record.status != Status::SourceRemoved && row.record.related.is_some())
+    }
+
+    fn resolve(&self, timer_kind: impl FnOnce(&FactId) -> Option<bool>) -> Option<InboxRelatedRoute> {
+        use InboxRelatedRoute as Route;
+        let Content::Internal(fact) = &self.record.content else { return None; };
+        let related = self.record.related.as_ref()?;
+        if !crate::notifications::internal_event_valid(&self.record.id, *fact, Some(related)) { return None; }
+        Some(match &self.record.id {
+            FactId::Timer { session, .. } if *session == self.id.session =>
+                Route::Timer { alarm: timer_kind(&self.record.id)? },
+            FactId::Macro { id, .. } => Route::Macro { id: *id },
+            FactId::Activity { session, id, generation } if *session == self.id.session =>
+                Route::Activity { id: *id, generation: *generation },
+            FactId::Transfer { session, job } if *session == self.id.session => Route::Transfer { job: *job },
+            FactId::HotFolder { rule, .. } => Route::HotFolder { rule: rule.clone() },
+            FactId::Calendar { .. } => Route::Calendar(self.id.clone()),
+            _ => return None,
+        })
+    }
+}
+
 impl InboxAction {
     pub fn matches_selection(&self, selected: Option<&InboxFactId>) -> bool {
         selected.is_some_and(|id| id.session == self.session && id.fact == self.record.id)
@@ -200,6 +254,11 @@ impl InboxAction {
 }
 
 impl InboxRecord<'_> {
+    pub fn open_related(&self) -> Option<InboxRelated> {
+        (self.record.related.is_some() && self.record.status != Status::SourceRemoved)
+            .then(|| InboxRelated { id: self.id(), record: self.record.clone() })
+    }
+
     pub fn create_todo(&self) -> InboxAction {
         InboxAction { session: self.session, record: self.record.clone(), minutes: None }
     }
@@ -524,6 +583,7 @@ pub struct TimerSession {
     alarm_path: String,
     owned: timer::SessionTimerIds,
     inbox: Mutex<Option<InboxService>>,
+    publisher: crate::notifications::InboxPublisher,
     restore_started: AtomicBool,
 }
 
@@ -556,9 +616,55 @@ impl TimerSession {
             session,
             alarm_path,
             owned,
+            publisher: inbox.publisher(),
             inbox: Mutex::new(Some(inbox)),
             restore_started: AtomicBool::new(false),
         })
+    }
+
+    /// Opt in only at launcher startup. The existing Inbox worker owns deadlines
+    /// and deduplication, including any local snoozes.
+    pub fn enable_calendar(&self) -> bool {
+        self.publisher.enable_calendar()
+    }
+
+    pub fn calendar_changed(&self) -> bool {
+        self.publisher.calendar_changed()
+    }
+
+    fn live_publisher(&self) -> Option<crate::notifications::InboxPublisher> {
+        let owned = self.owned.try_lock().ok()?;
+        owned.as_ref()?;
+        Some(self.inbox.try_lock().ok()?.as_ref()?.publisher())
+    }
+
+    pub fn attach_activity_inbox(&self, center: &crate::activity::ActivityCenter) -> bool {
+        let Some(publisher) = self.live_publisher() else { return false; };
+        crate::notifications::attach_activity_inbox(center, publisher, self.session);
+        true
+    }
+
+    pub fn macro_inbox_registration(&self)
+        -> Option<impl Fn(&crate::mkmacro::runtime::PlaybackRecorderPair) + Send + Sync + 'static + use<>> {
+        let publisher = self.live_publisher()?;
+        let session = self.session;
+        Some(move |pair: &crate::mkmacro::runtime::PlaybackRecorderPair| {
+            pair.playback().attach_inbox_macro(publisher.clone(), session);
+        })
+    }
+
+    pub fn hotfolder_runtime(&self, root: AppDataRoot,
+        adapter: Arc<dyn crate::hotfolder::HotFolderExternalActionAdapter>,
+        activity: crate::activity::ActivityCenter) -> crate::gui::hotfolder_runtime::HotFolderRuntimeDriver {
+        crate::gui::hotfolder_runtime::HotFolderRuntimeDriver::new_with_activity_and_inbox(
+            root, adapter, activity, self.live_publisher())
+    }
+
+    pub fn resolve_inbox_related(&self, receipt: &InboxRelated, selected: Option<&InboxFactId>) -> Option<InboxRelatedRoute> {
+        if !receipt.matches_selection(selected) || self.session != receipt.id.session { return None; }
+        let snapshot = self.try_inbox_snapshot()?;
+        if !receipt.current(snapshot.persistence(), snapshot.record(&receipt.id)) { return None; }
+        receipt.resolve(timer::try_related_inbox_timer)
     }
 
     /// During publication keep the previous view and retry on the worker wake.
@@ -867,6 +973,76 @@ mod tests {
     }
 
     #[test]
+    fn inbox_calendar_startup_and_persisted_changes_share_one_worker() {
+        let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(dir.path());
+        std::fs::create_dir(dir.path().join("calendar")).unwrap();
+        let path = dir.path().join(crate::plugins::calendar::CALENDAR_EVENTS_FILE);
+        let started = chrono::Local::now().naive_local() - chrono::TimeDelta::minutes(1);
+        let event = |id: &str| serde_json::json!({
+            "id": id, "title": "fixture", "start": started.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            "reminders": [{"minutes_before": 0}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&[event("fixture-one")]).unwrap()).unwrap();
+        let session = TimerSession::start(root, Arc::new(|| {})).unwrap();
+        assert!(!session.calendar_changed());
+        assert!(session.enable_calendar());
+        let first = wait_for_inbox(&session, |s| s.records().len() == 1);
+        let original = first.records().next().unwrap().id();
+        let events = [event("fixture-one"), event("fixture-two")];
+        std::fs::write(path, serde_json::to_vec(&events).unwrap()).unwrap();
+        {
+            let _busy = session.inbox.lock().unwrap();
+            assert!(session.calendar_changed());
+        }
+        let next = wait_for_inbox(&session, |s| s.records().len() == 2);
+        assert!(next.record(&original).is_some());
+        assert!(next.records().all(|row| row.source().label() == "Calendar" && !row.read()));
+        session.shutdown().unwrap();
+        assert!(!session.calendar_changed());
+        assert!(!session.enable_calendar());
+    }
+
+    #[test]
+    fn inbox_related_checks_exact_record_selection_and_owned_timer_kind() {
+        use super::{InboxRecord, InboxRelatedRoute as Route};
+        use crate::notifications::{Category, Content, FactId, Record, RelatedItem, Severity, Status};
+        let session = [1; 16];
+        let record = Record {
+            id: FactId::Timer { session, id: 7, occurrence: 4 },
+            occurred_at: 2, updated_at: 2, category: Category::Information,
+            severity: Severity::Info, status: Status::Current, read: false, pinned: false,
+            content: Content::Internal(crate::notifications::InternalFact::TimerFinished),
+            related: Some(RelatedItem::Timer { session, id: 7 }),
+        };
+        let row = InboxRecord { session, record: &record };
+        let receipt = row.open_related().unwrap();
+        let other = InboxRecord { session: [2; 16], ..row };
+        assert!(receipt.matches_selection(Some(&row.id())));
+        assert!(!receipt.matches_selection(Some(&other.id())));
+        assert!(!receipt.matches_selection(None));
+        assert!(receipt.current(InboxPersistence::Durable, Some(row)));
+        assert!(!receipt.current(InboxPersistence::Loading, Some(row)));
+        assert!(!receipt.current(InboxPersistence::MemoryOnly, None));
+        assert!(!receipt.current(InboxPersistence::Durable, Some(other)));
+        assert!(other.open_related().unwrap().resolve(|_| Some(true)).is_none());
+        for alarm in [false, true] {
+            assert_eq!(receipt.resolve(|id| (id == &record.id).then_some(alarm)), Some(Route::Timer { alarm }));
+        }
+        assert!(receipt.resolve(|_| None).is_none());
+        let mut changed = record.clone();
+        changed.pinned = true;
+        assert!(!receipt.current(InboxPersistence::Durable, Some(InboxRecord { record: &changed, ..row })));
+        changed.status = Status::SourceRemoved;
+        assert!(InboxRecord { record: &changed, ..row }.open_related().is_none());
+        changed.status = Status::Current;
+        changed.related = None;
+        assert!(InboxRecord { record: &changed, ..row }.open_related().is_none());
+        assert!(!row.read());
+    }
+
+    #[test]
     fn inbox_worker_actions_check_record_session_and_own_snoozed_timer() {
         use super::{InboxWriteOutcome as Outcome, InboxRecord, RelatedItem, Status};
         let _owner = timer::TEST_TIMER_INBOX_LOCK.lock().unwrap();
@@ -876,6 +1052,14 @@ mod tests {
         let snapshot = completed_timer_inbox(&session);
         let row = snapshot.records().next().unwrap();
         let old = row.create_todo();
+        let related = row.open_related().unwrap();
+        assert_eq!(session.resolve_inbox_related(&related, Some(&row.id())),
+            Some(super::InboxRelatedRoute::Timer { alarm: false }));
+        assert!(session.resolve_inbox_related(&related, None).is_none());
+        {
+            let _busy = session.inbox.lock().unwrap();
+            assert!(session.resolve_inbox_related(&related, Some(&row.id())).is_none());
+        }
         assert!(old.matches_selection(Some(&row.id())));
         assert!(!old.matches_selection(None));
         for minutes in [5, 10, 15] { assert!(row.snooze(minutes).is_some()); }
@@ -890,6 +1074,7 @@ mod tests {
 
         let mark = session.set_inbox_read(&row.id(), true).unwrap();
         let changed = wait_for_inbox(&session, |s| s.read_outcome(&mark).is_some());
+        assert!(session.resolve_inbox_related(&related, Some(&row.id())).is_none());
         assert!(session.submit_inbox_action(&old).is_err());
         assert!(session.submit_inbox_action(&row.snooze(5).unwrap()).is_err());
         let current = changed.record(&row.id()).unwrap();

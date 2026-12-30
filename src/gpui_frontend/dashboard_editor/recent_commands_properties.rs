@@ -1,4 +1,5 @@
 use super::*;
+use multi_launcher::dashboard::checked_editor::reference_properties::{ReferenceProperty, ReferenceWidget};
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use multi_launcher::dashboard::checked_editor::{
     ClipboardRecentProperty, CommandHistoryProperty, FrequentCommandsProperty,
@@ -16,6 +17,7 @@ pub(super) enum CountWidget {
     FrequentCommands,
     ClipboardRecent,
     NotesTags,
+    Reference(ReferenceWidget),
 }
 
 impl CountWidget {
@@ -26,6 +28,7 @@ impl CountWidget {
             Self::FrequentCommands => "frequent_commands",
             Self::ClipboardRecent => "clipboard_recent",
             Self::NotesTags => "notes_tags",
+            Self::Reference(widget) => widget.id(),
         }
     }
     fn label(self) -> &'static str {
@@ -35,6 +38,7 @@ impl CountWidget {
             Self::FrequentCommands => "Frequent Commands",
             Self::ClipboardRecent => "Recent Clipboard Items",
             Self::NotesTags => "Notes Tags",
+            Self::Reference(widget) => reference_properties::label(widget),
         }
     }
 
@@ -45,6 +49,7 @@ impl CountWidget {
             Self::FrequentCommands => "Frequent Commands count",
             Self::ClipboardRecent => "Clipboard item count",
             Self::NotesTags => "Tag count",
+            Self::Reference(widget) => reference_properties::count_label(widget),
         }
     }
 }
@@ -94,7 +99,7 @@ fn count_blur_revision(
     before: u64,
     after: u64,
 ) -> Option<(u64, u64)> {
-    (matches!(kind, CountWidget::CommandHistory | CountWidget::ClipboardRecent | CountWidget::NotesTags)
+    (matches!(kind, CountWidget::CommandHistory | CountWidget::ClipboardRecent | CountWidget::NotesTags | CountWidget::Reference(_))
         && matches!(event, InputEvent::Blur)
         && before != after)
     .then_some((before, after))
@@ -227,6 +232,9 @@ impl Editor {
                     .map(|config| config.count)
                     .map_err(|error| error.to_string()),
             ));
+        }
+        if let Some((widget, config)) = self.reference_config(token) {
+            return Some((CountWidget::Reference(widget), config.map(|(count, _)| count).map_err(|e| e.to_string())));
         }
         if let Some(config) = self.notes_tags_config(token) {
             return Some((CountWidget::NotesTags, config.map(|config| config.count).map_err(|e| e.to_string())));
@@ -464,6 +472,7 @@ impl Editor {
                     CountWidget::RecentCommands => draft.set_recent_commands_property(token, RecentCommandsProperty::Count(count)),
                     CountWidget::FrequentCommands => draft.set_frequent_commands_property(token, FrequentCommandsProperty::Count(count)),
                     CountWidget::NotesTags => draft.set_notes_tags_property(token, NotesTagsProperty::Count(count)),
+                    CountWidget::Reference(widget) => draft.set_reference_property(token, widget, ReferenceProperty::Count(count)),
                     CountWidget::ClipboardRecent => unreachable!(),
                 }.map_err(|error| error.to_string())
             });
@@ -610,7 +619,7 @@ impl Editor {
                     && fields.mount.matches(mount)
                     && &fields.input == input =>
             {
-                if matches!(kind, CountWidget::ClipboardRecent | CountWidget::NotesTags) {
+                if matches!(kind, CountWidget::ClipboardRecent | CountWidget::NotesTags | CountWidget::Reference(_)) {
                     count_revision_current(revision, self.revision, fields.count_blur)
                 } else {
                     self.revision == revision
@@ -688,6 +697,7 @@ impl Editor {
                 }
                 CountWidget::ClipboardRecent => "dashboard-clipboard-recent-properties",
                 CountWidget::NotesTags => "dashboard-notes-tags-properties",
+                CountWidget::Reference(_) => "dashboard-reference-properties",
             })
             .flex()
             .flex_col()
@@ -709,6 +719,7 @@ impl Editor {
                             }
                             CountWidget::ClipboardRecent => "dashboard-clipboard-recent-reset",
                             CountWidget::NotesTags => "dashboard-notes-tags-reset",
+                            CountWidget::Reference(_) => "dashboard-reference-reset",
                         })
                             .small()
                             .label("Reset to defaults")
@@ -734,7 +745,7 @@ impl Editor {
                     CountWidget::CommandHistory => {
                         "Command History settings are invalid. Reset to defaults to edit this widget."
                     }
-                    CountWidget::RecentCommands | CountWidget::FrequentCommands => {
+                    CountWidget::RecentCommands | CountWidget::FrequentCommands | CountWidget::Reference(_) => {
                         "Settings are invalid. Reset to defaults to edit this widget."
                     }
                     CountWidget::NotesTags => "Notes Tags settings are invalid. Reset to defaults to edit this widget.",
@@ -760,13 +771,13 @@ impl Editor {
             cx,
         );
         let count_row = match kind {
-            CountWidget::ClipboardRecent => div()
+            CountWidget::ClipboardRecent | CountWidget::Reference(ReferenceWidget::SnippetsFavorites) => div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .child(Label::new("Show").text_sm())
                 .child(count)
-                .child(Label::new("clipboard items").text_sm()),
+                .child(Label::new(if kind == CountWidget::ClipboardRecent { "clipboard items" } else { "favorite snippets" }).text_sm()),
             _ => div()
                 .flex()
                 .items_center()
@@ -775,15 +786,20 @@ impl Editor {
                 .child(count),
         };
         let panel = panel.child(count_row);
-        if kind == CountWidget::NotesTags {
-            let Some(Ok(config)) = self.notes_tags_config(token) else { return Some(panel.into_any_element()); };
+        if matches!(kind, CountWidget::NotesTags | CountWidget::Reference(ReferenceWidget::GestureCheatSheet)) {
+            let (id, label, checked) = if kind == CountWidget::NotesTags {
+                let Some(Ok(config)) = self.notes_tags_config(token) else { return Some(panel.into_any_element()); };
+                ("dashboard-notes-tags-show-counts", "Show counts", config.show_counts)
+            } else {
+                let Some((_, Ok((_, Some(show))))) = self.reference_config(token) else { return Some(panel.into_any_element()); };
+                ("dashboard-gesture-cheat-sheet-show-disabled", "Show disabled", show)
+            };
             let weak = cx.weak_entity();
             let mount = self.mount.clone();
             let input = fields.input.clone();
             let palette = appearance::current(cx).palette;
-            let checked = config.show_counts;
-            let checkbox = Checkbox::new("dashboard-notes-tags-show-counts")
-                .accessibility_label("Show counts").checked(checked).disabled(disabled)
+            let checkbox = Checkbox::new(id)
+                .accessibility_label(label).checked(checked).disabled(disabled)
                 .child(div().flex().items_center().gap(px(4.))
                     .child(CheckboxIndicator::new().checked(checked).size(px(16.)).rounded(px(3.))
                         .border_1().border_color(appearance::to_hsla(palette.control_border))
@@ -791,23 +807,28 @@ impl Editor {
                             .text_color(appearance::to_hsla(palette.primary_text)))
                         .flex().items_center().justify_center().text_xs()
                         .child(if checked { "✓" } else { "" }))
-                    .child(Label::new("Show counts").text_sm()))
+                    .child(Label::new(label).text_sm()))
                 .on_change(move |value, _, window, app| {
                     let _ = weak.update(app, |view, cx| {
                         if view.busy || view.unverified || view.rehosting || window.has_active_dialog(cx)
                             || !view.current(window, cx) || view.selected != Some(token)
                             || !view.mount_is_current(&mount)
                             || !view.current_count_fields().is_some_and(|fields|
-                                fields.token == token && fields.kind == CountWidget::NotesTags
+                                fields.token == token && fields.kind == kind
                                     && fields.mount.matches(&mount) && fields.input == input
                                     && count_revision_current(revision, view.revision, fields.count_blur))
                             || !view.settle_recent_commands_count(window, cx)
                         { return; }
                         let Some(draft) = view.draft.clone() else { return; };
                         let result = draft.lock().map_err(|_| "Dashboard draft unavailable".to_owned())
-                            .and_then(|mut draft| draft.set_notes_tags_property(
-                                token, NotesTagsProperty::ShowCounts(value == CheckboxState::Checked)
-                            ).map_err(|e| e.to_string()));
+                            .and_then(|mut draft| {
+                                let checked = value == CheckboxState::Checked;
+                                if kind == CountWidget::NotesTags {
+                                    draft.set_notes_tags_property(token, NotesTagsProperty::ShowCounts(checked))
+                                } else {
+                                    draft.set_reference_property(token, ReferenceWidget::GestureCheatSheet, ReferenceProperty::ShowDisabled(checked))
+                                }.map_err(|e| e.to_string())
+                            });
                         match result {
                             Ok(true) => {
                                 view.preview_pointer = None;
@@ -823,7 +844,12 @@ impl Editor {
                         cx.notify();
                     });
                 });
-            return Some(panel.child(self.jump_notes_show_counts(token, disabled, checkbox, cx)).into_any_element());
+            let toggle = if kind == CountWidget::NotesTags {
+                self.jump_notes_show_counts(token, disabled, checkbox, cx)
+            } else {
+                self.jump_gesture_show_disabled(token, disabled, checkbox, cx)
+            };
+            return Some(panel.child(toggle).into_any_element());
         }
         if kind == CountWidget::CommandHistory {
             let Some(Ok(config)) = self.command_history_config(token) else {
@@ -941,6 +967,7 @@ impl Editor {
                 CountWidget::RecentCommands => draft.set_recent_commands_property(token, RecentCommandsProperty::Reset),
                 CountWidget::FrequentCommands => draft.set_frequent_commands_property(token, FrequentCommandsProperty::Reset),
                 CountWidget::NotesTags => draft.set_notes_tags_property(token, NotesTagsProperty::Reset),
+                CountWidget::Reference(widget) => draft.set_reference_property(token, widget, ReferenceProperty::Reset),
                 CountWidget::ClipboardRecent => unreachable!(),
             }.map_err(|error| error.to_string())
         });

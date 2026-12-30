@@ -223,16 +223,24 @@ fn snooze_owned_timer(
     Ok(result)
 }
 
-/// Snooze only an exact, still-owned completed occurrence; failures preserve the retry.
 pub(crate) fn related_inbox_timer(id: &crate::notifications::FactId) -> Option<bool> {
+    if !matches!(id, crate::notifications::FactId::Timer { .. }) { return None; }
+    completed_inbox_alarm(TIMER_INBOX.lock().ok()?.as_ref()?, id)
+}
+
+/// GPUI must not wait for alarm persistence while resolving a notification.
+pub(crate) fn try_related_inbox_timer(id: &crate::notifications::FactId) -> Option<bool> {
+    completed_inbox_alarm(TIMER_INBOX.try_lock().ok()?.as_ref()?, id)
+}
+
+fn completed_inbox_alarm(owner: &TimerInboxOwner, id: &crate::notifications::FactId) -> Option<bool> {
     use crate::notifications::FactId;
     let FactId::Timer { session, id, occurrence } = id else { return None };
-    let guard = TIMER_INBOX.lock().ok()?;
-    let owner = guard.as_ref()?;
     if &owner.session != session { return None; }
     owner.completed.iter().find(|timer| timer.id == *id && timer.generation == *occurrence).map(|timer| timer.persist)
 }
 
+/// Snooze only an exact, still-owned completed occurrence; failures preserve the retry.
 pub(crate) fn snooze_inbox_timer(
     ticket: &crate::notifications::ActionTicket,
     duration: Duration,
@@ -1818,6 +1826,14 @@ fn parse_alarm_search_input(input: &str) -> Option<(AlarmSpec, &str, Option<&str
 mod tests {
     use super::*;
     use chrono::{FixedOffset, LocalResult, NaiveDate, TimeZone, Utc};
+
+    #[test]
+    fn inbox_timer_navigation_refuses_contended_alarm_owner() {
+        let _serial = TEST_TIMER_INBOX_LOCK.lock().unwrap();
+        let _busy = TIMER_INBOX.lock().unwrap();
+        let fact = crate::notifications::FactId::Timer { session: [1; 16], id: 1, occurrence: 1 };
+        assert_eq!(try_related_inbox_timer(&fact), None);
+    }
 
     fn utc_datetime(
         year: i32,

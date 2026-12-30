@@ -200,6 +200,18 @@ fn centered_pointer(position: gpui::Point<Pixels>, rect: gpui::Bounds<Pixels>) -
     [p[0] - rect.size.width.as_f32() / 2., p[1] - rect.size.height.as_f32() / 2.]
 }
 
+fn wheel_zoom(camera: &mut Camera, delta: &ScrollDelta, pointer: gpui::Point<Pixels>, rect: gpui::Bounds<Pixels>) -> bool {
+    let vertical = match delta {
+        ScrollDelta::Pixels(p) => p.y.as_f32(),
+        ScrollDelta::Lines(p) => p.y,
+    };
+    if !rect.contains(&pointer) || !vertical.is_finite() || vertical.abs() <= f32::EPSILON {
+        return false;
+    }
+    camera.zoom_at(if vertical > 0. { 1.1 } else { 0.9 }, centered_pointer(pointer, rect));
+    true
+}
+
 fn node_drag(camera: Camera, id: String, position: [f32; 2], pointer: [f32; 2]) -> GraphDrag {
     let world = camera.world_at(pointer);
     GraphDrag::Node { id, offset: [position[0] - world[0], position[1] - world[1]], start: pointer, moved: false }
@@ -904,6 +916,18 @@ impl Render for View {
             .min_h(px(240.))
             .h(px(360.))
             .child(canvas)
+            .on_scroll(cx.listener(move |view, event: &gpui::ScrollEvent, window, cx| {
+                if !view.floating_mount_is_current(render_mount) || !view.settings_edit_current(window, cx)
+                    || view.drag.is_some() || view.version != canvas_version
+                { return; }
+                if let Some(rect) = view.bounds.get()
+                    && wheel_zoom(&mut view.camera, &event.delta, event.position, rect)
+                {
+                    view.last_click = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, event: &MouseDownEvent, window, cx| {
@@ -985,6 +1009,9 @@ impl Render for View {
                     }
                 })));
         }
+        let toolbar_mount = self.mount.clone();
+        let toolbar_target = self.selected.clone().filter(|id| self.engine.model.node_lookup.contains_key(id))
+            .zip(self.version);
         let mut panel =
             div()
                 .id("note-graph")
@@ -1026,6 +1053,7 @@ impl Render for View {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .child(Label::new("Note Graph"))
@@ -1070,6 +1098,15 @@ impl Render for View {
                                 cx.notify();
                             }),
                         ))
+                        .child(Button::new("graph-open-selected").label("Open selected")
+                            .disabled(toolbar_target.is_none())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.drag.is_none() && view.floating_mount_is_current(render_mount)
+                                    && let Some((slug, version)) = &toolbar_target
+                                {
+                                    view.request_open(&toolbar_mount, slug, *version, window, cx);
+                                }
+                            })))
                         .child(
                             Button::new("graph-close")
                                 .label("Close")
@@ -1793,6 +1830,23 @@ mod tests {
         assert_eq!(args.depth, Some(3));
         assert!(args.local);
     }
+    #[::core::prelude::v1::test]
+    fn graph_wheel_uses_current_vertical_delta_and_canvas_relative_anchor() {
+        let rect = gpui::Bounds::new(point(px(40.), px(60.)), size(px(300.), px(200.)));
+        let pointer = point(px(210.), px(130.));
+        let mut camera = Camera { pan: [14., -9.], zoom: 2. };
+        let world = camera.world_at([20., -30.]);
+        assert!(!wheel_zoom(&mut camera, &ScrollDelta::Lines(point(1., 0.)), pointer, rect));
+        assert!(!wheel_zoom(&mut camera, &ScrollDelta::Lines(point(0., 1.)), point(px(20.), px(30.)), rect));
+        assert_eq!(camera.zoom, 2.);
+        assert!(wheel_zoom(&mut camera, &ScrollDelta::Pixels(point(px(0.), px(40.))), pointer, rect));
+        assert_eq!(camera.zoom, 2.2);
+        assert!(wheel_zoom(&mut camera, &ScrollDelta::Lines(point(0., -1.)), pointer, rect));
+        assert!((camera.zoom - 1.98).abs() < 0.001);
+        let screen = camera.screen_at(world);
+        assert!((screen[0] - 20.).abs() < 0.001 && (screen[1] + 30.).abs() < 0.001);
+    }
+
     #[::core::prelude::v1::test]
     fn camera_zoom_preserves_anchor_and_clamps() {
         let mut camera = Camera {

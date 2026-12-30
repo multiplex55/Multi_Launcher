@@ -19,6 +19,13 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod monitor_properties;
+mod notes_display_properties;
+pub mod reference_properties;
+
+pub use monitor_properties::{MonitorProperty, MonitorSettings};
+pub use notes_display_properties::{NotesGraphProperty, NotesRecentProperty};
+
 type RawObject = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Clone, Debug)]

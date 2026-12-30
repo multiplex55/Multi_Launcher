@@ -6,6 +6,7 @@ mod properties;
 pub(super) use properties::{
     NotesControl, PinnedControl, PinnedResultsBindings, PinnedResultsControl,
     QueryListBindings, QueryListControl, QuickBindings, QuickControl,
+    MonitorBindings, MonitorControl, PluginHomeControl, NotesDisplayControl, MediaControl, TodoFocusControl,
     ScratchpadControl, TempfilesControl, TodoBindings, TodoControl,
 };
 mod slots;
@@ -196,6 +197,7 @@ impl Scope {
                 || editor.recent_notes_composing(cx)
                 || editor.weather_composing(cx)
                 || editor.tempfiles_composing(cx)
+                || editor.plugin_home_composing(cx)
                 || editor.scratchpad_composing(cx)
                 || editor.pinned_results_composing(cx)
                 || editor.query_list_composing(cx)
@@ -371,6 +373,7 @@ impl Editor {
         {
             self.jump.retire();
         }
+        self.prepare_plugin_home_fields(window, cx);
         let scope = Scope::new(self, window, cx);
         let properties_changed = !self.property_frame_current(cx);
         if self.jump.scope != Some(scope) || !self.jump.slots.matches(self) || properties_changed {

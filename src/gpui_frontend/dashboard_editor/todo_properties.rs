@@ -18,7 +18,7 @@ pub(super) use focus::FocusProperties;
 pub(super) const QUERY: usize = 0;
 pub(super) const COUNT: usize = 1;
 pub(super) const PRIORITY: usize = 2;
-const TAGS: usize = 3;
+pub(super) const TAGS: usize = 3;
 
 pub(super) struct Fields {
     pub(super) token: SlotToken,

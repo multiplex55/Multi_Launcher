@@ -45,14 +45,15 @@ impl Studio {
         let studio = cx.weak_entity();
         let mount = self.mount.clone();
         let epoch = self.document_epoch;
-        Button::new("studio-export")
+        let button = Button::new("studio-export")
             .label(if self.export.is_some() {
                 "Exporting…"
             } else {
                 "Export"
             })
-            .disabled(locked || self.export.is_some())
-            .dropdown_menu(move |mut menu, _, _| {
+            .disabled(locked || self.export.is_some());
+        self.jump.button_with(button, "studio-export", "Export", !locked && self.export.is_none(), cx, |button|
+            button.dropdown_menu(move |mut menu, _, _| {
                 for (label, action) in [
                     (
                         "Markdown (.md)",
@@ -85,8 +86,7 @@ impl Studio {
                     }));
                 }
                 menu
-            })
-            .into_any_element()
+            }))
     }
 
     fn export_file(

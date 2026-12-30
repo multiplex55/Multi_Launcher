@@ -1,5 +1,7 @@
 //! Attached Notification Inbox. The existing profile worker owns all facts and writes.
 mod commands;
+mod host;
+pub(super) mod related;
 use commands::SettingsEditor;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
@@ -229,6 +231,8 @@ pub(super) struct InboxView {
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
     pub(super) resize_focus: FocusHandle,
+    admission: Arc<RestartAdmission>,
+    presentation: host::Presentation,
     lifetime: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
     focus: FocusHandle,
@@ -264,6 +268,7 @@ impl InboxView {
         session: Arc<TimerSession>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        admission: Arc<RestartAdmission>,
     ) -> Self {
         let lifetime = utility_mount::MountOwner::default();
         let receipt = lifetime.attach();
@@ -271,26 +276,12 @@ impl InboxView {
             generation: receipt.generation(),
             session_epoch: receipt.owner_identity(),
         };
-        let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search notifications")
-                .validate(|value, _| value.chars().count() <= 256)
-        });
-        let app_filter = cx.new(|cx| InputState::new(window, cx)
-            .placeholder("Filter Windows app")
-            .validate(|value, _| value.chars().count() <= 256));
-        let subscriptions = [&search, &app_filter].map(|field| cx.subscribe_in(
-            field,
-            window,
-            move |view, _, event: &InputEvent, _, cx| {
-                if view.is_current(mount) && matches!(event, InputEvent::Change) {
-                    view.page = 0;
-                    cx.notify();
-                }
-            },
-        ));
+        let [search, app_filter] = host::filters(window, cx);
+        let subscriptions = host::subscribe(&search, &app_filter, mount, window, cx);
         Self {
             open: true,
+            admission,
+            presentation: host::Presentation::new(window),
             mount,
             resize_focus: cx.focus_handle(),
             lifetime,
@@ -321,13 +312,13 @@ impl InboxView {
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_current(self.mount) && !self.owns_focus(window, cx) {
+        if self.is_current(self.mount) && self.presentation.host == window.window_handle() && !self.owns_focus(window, cx) {
             self.focus.focus(window, cx);
         }
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.is_current(self.mount)
+        self.is_current(self.mount) && self.presentation.host == window.window_handle()
             && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
     }
 
@@ -385,7 +376,7 @@ impl InboxView {
         let Some(root) = self.root.upgrade() else { return false; };
         let root = root.read(cx);
         !root.restart_admission.is_fenced()
-            && root.floating_workspace.focused_window() == Some(KEY)
+            && (self.presentation.popout || root.floating_workspace.focused_window() == Some(KEY))
             && !plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending)
                 .is_some_and(|enabled| !enabled.contains("notification_inbox"))
             && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "notification_inbox")
@@ -426,7 +417,8 @@ impl InboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_current(mount)
+        if !self.is_current(mount) || self.presentation.rehosting || self.presentation.host != window.window_handle()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || !window.is_window_active()
             || window.has_active_prompt()
             || window.has_active_dialog(cx)
@@ -440,9 +432,7 @@ impl InboxView {
             return false;
         };
         let root = owner.read(cx);
-        root.root_window
-            .is_some_and(|host| host.window_id() == window.window_handle().window_id())
-            && root.floating_workspace.is_mounted(KEY, mount)
+        self.host_current(root) && !root.restart_admission.is_fenced()
             && root
                 .notification_inbox_view
                 .as_ref()
@@ -451,8 +441,12 @@ impl InboxView {
                 .timer_session
                 .as_ref()
                 .is_some_and(|session| Arc::ptr_eq(session, &self.session))
-            && root.floating_workspace_host_is_current()
-            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && if self.presentation.popout {
+                self.popup_active(window)
+            } else {
+                root.floating_workspace_host_is_current()
+                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            }
     }
 
     fn toggle(
@@ -474,7 +468,7 @@ impl InboxView {
             return;
         };
         let root = owner.read(cx);
-        if root.floating_workspace.focused_window() != Some(KEY)
+        if (!self.presentation.popout && root.floating_workspace.focused_window() != Some(KEY))
             || plugin_editor::effective_membership(
                 root.enabled_plugins.as_ref(),
                 root.plugin_membership_pending,
@@ -548,6 +542,7 @@ impl RootWindow {
             return Err("Notification Inbox requires the current launcher window.".into());
         }
         let session = self.timer_session.clone().ok_or("Inbox is unavailable.")?;
+        if self.reopen_inbox_popup(receipt, window, cx)? { return Ok(()); }
         let existing = self
             .notification_inbox_view
             .as_ref()
@@ -565,7 +560,7 @@ impl RootWindow {
                 return Err("A previous Inbox change is still pending. Try again shortly.".into());
             }
             let root = cx.weak_entity();
-            let view = cx.new(|cx| InboxView::new(root, session, window, cx));
+            let view = cx.new(|cx| InboxView::new(root, session, window, cx, self.restart_admission.clone()));
             let mount = view.read(cx).mount;
             self.notification_inbox_view = Some(view);
             mount
@@ -579,6 +574,7 @@ impl RootWindow {
             return Err("The Notification Inbox could not be focused in the launcher.".into());
         }
         self.refresh_notification_inbox(cx);
+        self.restore_inbox_presentation(window, cx);
         cx.notify();
         Ok(())
     }
@@ -589,7 +585,7 @@ impl RootWindow {
         };
         let state = view.read(cx);
         if state.is_current(state.mount)
-            && self.floating_workspace.is_mounted(KEY, state.mount)
+            && !state.presentation.rehosting && state.host_current(self)
             && self
                 .timer_session
                 .as_ref()
@@ -604,8 +600,8 @@ impl RootWindow {
 }
 
 impl Render for InboxView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_current(self.mount) {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.is_current(self.mount) || self.presentation.host != window.window_handle() {
             return Empty.into_any_element();
         }
         let mount = self.mount;
@@ -625,17 +621,29 @@ impl Render for InboxView {
             .p(px(8.))
             .overflow_y_scroll()
             .overflow_x_scroll()
-            .child(div().flex().flex_shrink_0().child(
+            .when(self.presentation.popout, |pane| pane.capture_action(cx.listener(
+                move |view, _: &gpui_kit::base::input::Escape, window, cx| view.escape_popup(mount,window,cx)
+            )))
+            .child(div().flex().flex_shrink_0().gap_2()
+                .child(Button::new("inbox-presentation").small()
+                    .label(if self.presentation.popout { "Dock" } else { "Pop Out" })
+                    .disabled(self.presentation.rehosting || self.composing(cx))
+                    .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(mount, window, cx))))
+                .child(
                 Button::new("inbox-close").small().label("Close").on_click(
                     move |_, window, app| {
                         if let Some(view) = owner.upgrade() {
                             let _ = root.update(app, |root, cx| {
-                                close_attached(root, &view, mount, window, cx)
+                                close_inbox(root, &view, mount, window, cx)
                             });
                         }
                     },
                 ),
             ));
+        if self.presentation.rehosting { return pane.into_any_element(); }
+        if let Some(error) = &self.presentation.error {
+            pane = pane.child(Label::new(error.clone()).id("inbox-presentation-error"));
+        }
         if self.pending.is_some() || self.write_pending.is_some() {
             pane = pane.child(Label::new("Applying Inbox change…").id("inbox-pending"));
         }
@@ -966,7 +974,7 @@ pub(super) fn render_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view_state = view.read(cx);
-    if !view_state.is_current(view_state.mount) {
+    if !view_state.is_attached(view_state.mount) {
         return None;
     }
     let mount = view_state.mount;
@@ -1071,7 +1079,7 @@ fn build_frame(
                 .on_click({
                     let view = view.clone();
                     cx.listener(move |root, _, window, cx| {
-                        close_attached(root, &view, mount, window, cx)
+                        close_inbox(root, &view, mount, window, cx)
                     })
                 }),
         );
@@ -1142,21 +1150,31 @@ fn build_frame(
     )
 }
 
-fn close_attached(
+fn close_inbox(
     root: &mut RootWindow,
     view: &Entity<InboxView>,
     mount: MountIdentity,
     window: &mut Window,
     cx: &mut Context<RootWindow>,
 ) {
-    if !root.floating_workspace_mount_is_current(KEY, mount, cx)
-        || !view.read(cx).is_current(mount)
+    if window.has_active_dialog(cx) { return; }
+    let state = view.read(cx);
+    if !state.is_current(mount) || state.presentation.rehosting || state.presentation.host != window.window_handle()
+        || !state.host_current(root) || !window.is_window_active()
+        || state.composing(cx) || context_stack_has_primary(&window.context_stack(), "PopupMenu")
         || root.notification_inbox_view.as_ref() != Some(view)
         || window.has_active_prompt()
-        || window.has_active_dialog(cx)
     {
         return;
     }
+    if state.presentation.popout {
+        if state.popup_active(window) {
+            root.drain_host_geometry::<InboxView>(cx, false);
+            window.remove_window();
+        }
+        return;
+    }
+    if !root.floating_workspace_mount_is_current(KEY,mount,cx) { return; }
     let writes = view.update(cx, |view, cx| {
         let writes = view.take_writes();
         view.retire();
@@ -1177,6 +1195,7 @@ pub(super) fn handle_escape(
     cx: &mut Context<RootWindow>,
     held: bool,
 ) -> bool {
+    if window.has_active_dialog(cx) { return false; }
     let view_state = view.read(cx);
     if window.has_active_prompt()
         || !view_state.owns_focus(window, cx)
@@ -1188,13 +1207,14 @@ pub(super) fn handle_escape(
         return false;
     }
     let mount = view_state.mount;
-    if window.has_active_dialog(cx) || !root.floating_workspace_mount_is_current(KEY, mount, cx) {
+    if view_state.presentation.rehosting
+        || !(if view_state.presentation.popout { view_state.popup_active(window) } else { root.floating_workspace_mount_is_current(KEY, mount, cx) }) {
         return false;
     }
     window.prevent_default();
     if !held && !root.pane_escape_latched {
         root.pane_escape_latched = true;
-        close_attached(root, view, mount, window, cx);
+        close_inbox(root, view, mount, window, cx);
     }
     true
 }

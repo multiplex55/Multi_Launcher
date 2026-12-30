@@ -23,8 +23,8 @@ pub const SNIPPETS_FILE: &str = "snippets.json";
 pub(crate) fn normalized_snippet_path(path: &Path) -> PathBuf {
     super::live_snapshot::normalized_path(path)
 }
-pub(crate) const MAX_SNIPPET_TAGS: usize = 16;
-pub(crate) const MAX_SNIPPET_TAG_CHARS: usize = 64;
+pub const MAX_SNIPPET_TAGS: usize = 16;
+pub const MAX_SNIPPET_TAG_CHARS: usize = 64;
 
 const SNIPPET_RUN_PREFIX: &str = "snippet:run:";
 

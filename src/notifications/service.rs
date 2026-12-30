@@ -150,6 +150,22 @@ pub(crate) struct InboxPublisher {
     shared: Arc<Shared>,
 }
 impl InboxPublisher {
+    pub(crate) fn enable_calendar(&self) -> bool {
+        self.shared.calendar_enabled.store(true, Ordering::Release);
+        self.calendar_changed()
+    }
+
+    pub(crate) fn calendar_changed(&self) -> bool {
+        if !self.shared.calendar_enabled.load(Ordering::Acquire)
+            || self.shared.stopped.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        self.shared.calendar_dirty.store(true, Ordering::Release);
+        // A full queue already wakes the worker, which checks dirty before waiting.
+        matches!(self.shared.enqueue(Message::Wake), Ok(()) | Err(SubmitError::Full))
+    }
+
     /// Never blocks a producer and never accepts arbitrary internal text.
     pub(crate) fn try_publish(&self, event: InternalEvent) -> Result<(), SubmitError> {
         if !bounded_id(&event.id)
@@ -232,15 +248,11 @@ impl InboxService {
     }
 
     pub(crate) fn enable_calendar(&self) {
-        self.shared.calendar_enabled.store(true, Ordering::Release);
-        self.calendar_changed();
+        self.publisher().enable_calendar();
     }
 
     pub(crate) fn calendar_changed(&self) {
-        if self.shared.calendar_enabled.load(Ordering::Acquire) {
-            self.shared.calendar_dirty.store(true, Ordering::Release);
-            let _ = self.shared.enqueue(Message::Wake);
-        }
+        self.publisher().calendar_changed();
     }
 
     pub(crate) fn shutdown_checked(&mut self) -> Result<(), String> {

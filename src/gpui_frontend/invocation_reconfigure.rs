@@ -36,6 +36,37 @@ fn jump_only_candidate(current: &Settings, candidate: &Settings) -> bool {
     same_other_routes(current, candidate) && current.hotkey == candidate.hotkey
 }
 
+fn mixed_route_candidate(
+    current: &Settings,
+    candidate: &Settings,
+    baseline: &multi_launcher::settings::ShortcutEditSnapshot,
+) -> bool {
+    use multi_launcher::settings::ShortcutEditSnapshot;
+    if JumpPreferences::from_settings(current) == JumpPreferences::from_settings(candidate) {
+        return false;
+    }
+    // Remove only the authorized change. The normal Jump boundary must still
+    // reject every other shortcut, playback, radial or Screen Draw mutation.
+    let mut normalized = candidate.clone();
+    match baseline {
+        ShortcutEditSnapshot::Launcher(before) => {
+            if current.hotkey != before.value || candidate.hotkey == before.value {
+                return false;
+            }
+            normalized.hotkey.clone_from(&before.value);
+        }
+        ShortcutEditSnapshot::Stock(before) => {
+            if before.shortcut.value(current) != &before.value
+                || before.shortcut.value(candidate) == &before.value
+            {
+                return false;
+            }
+            before.shortcut.apply(&mut normalized, before.value.clone());
+        }
+    }
+    jump_only_candidate(current, &normalized)
+}
+
 fn shortcut_only_candidate(current: &Settings, candidate: &Settings) -> bool {
     if launcher_only_candidate(current, candidate) { return true; }
     use multi_launcher::settings::StockShortcut;
@@ -1168,9 +1199,13 @@ impl Runtime {
                     if self.active_jump != JumpPreferences::from_settings(&current) {
                         return Err(Error::StaleGeneration);
                     }
-                    let in_scope = match request.jump_baseline() {
-                        Some(baseline) => baseline == &self.active_jump && jump_only_candidate(&current, &proposed),
-                        None => shortcut_only_candidate(&current, &proposed),
+                    let in_scope = match (request.jump_baseline(), request.accompanying_shortcut()) {
+                        (Some(jump), Some(shortcut)) => jump == &self.active_jump
+                            && self.owner.matches_shortcut_at(active.0, shortcut)
+                            && mixed_route_candidate(&current, &proposed, shortcut),
+                        (Some(baseline), None) => baseline == &self.active_jump && jump_only_candidate(&current, &proposed),
+                        (None, None) => shortcut_only_candidate(&current, &proposed),
+                        (None, Some(_)) => false,
                     };
                     if !in_scope {
                         return Err(Error::Validation("Shortcut settings changed outside the requested scope.".into()));
@@ -1203,7 +1238,8 @@ impl Runtime {
                         && proposed.help_hotkey != current.help_hotkey {
                         return Err(Error::Validation("Quick Help shortcut is invalid or conflicts with another route.".into()));
                     }
-                    if proposed.help_hotkey == current.help_hotkey && launcher_changes_active_help(request.jump_baseline().is_some(), active.2, proposed_help) {
+                    let jump_only = request.jump_baseline().is_some() && request.accompanying_shortcut().is_none();
+                    if proposed.help_hotkey == current.help_hotkey && launcher_changes_active_help(jump_only, active.2, proposed_help) {
                         return Err(Error::Validation(
                             "launcher shortcut conflicts with the current Quick Help route".into(),
                         ));
@@ -1707,6 +1743,35 @@ mod tests {
         candidate.recording_stop_hotkey = Some("F9".into());
         assert!(!super::shortcut_only_candidate(&current, &candidate));
     }
+    #[test]
+    fn settings_footer_route_mixed_scope_requires_the_named_shortcut_and_jump_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"hotkey":"F2","help_hotkey":"F7","paste_sequence":{"next_hotkey":null,"cancel_hotkey":null}}"#).unwrap();
+        let current = Settings::read_current(&path).unwrap();
+        let rows = Settings::shortcut_edit_snapshots(&path).unwrap();
+        let mut proposed = current.clone();
+        proposed.jump_mode_hint_alphabet = multi_launcher::settings::HintAlphabet::parse("QWER").unwrap();
+        assert!(!super::mixed_route_candidate(&current, &proposed, &rows[2]));
+        proposed.help_hotkey = Some("Ctrl+F8".into());
+        assert!(super::mixed_route_candidate(&current, &proposed, &rows[2]));
+        assert!(!super::mixed_route_candidate(&current, &proposed, &rows[0]));
+        assert!(!super::jump_only_candidate(&current, &proposed));
+        assert!(!super::shortcut_only_candidate(&current, &proposed));
+        proposed.hotkey = Some("Ctrl+F9".into());
+        assert!(!super::mixed_route_candidate(&current, &proposed, &rows[2]));
+        proposed.help_hotkey = current.help_hotkey.clone();
+        assert!(super::mixed_route_candidate(&current, &proposed, &rows[0]));
+        let mut stale = current.clone();
+        stale.hotkey = Some("Ctrl+F6".into());
+        assert!(!super::mixed_route_candidate(&stale, &proposed, &rows[0]));
+        proposed.paste_sequence.next_hotkey = Some("Ctrl+F11".into());
+        assert!(!super::mixed_route_candidate(&current, &proposed, &rows[0]));
+        proposed.paste_sequence.next_hotkey = None;
+        proposed.radial.enabled = !current.radial.enabled;
+        assert!(!super::mixed_route_candidate(&current, &proposed, &rows[0]));
+    }
+
     #[test]
     fn launcher_help_change_preserves_active_route() {
         let active = super::parse_hotkey("F8").unwrap();
