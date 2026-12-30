@@ -158,11 +158,12 @@ pub(in crate::gpui_frontend) enum StaticEngine {
     Timestamp,
     Emoji,
     AsciiArt,
+    DateArithmetic,
 }
 
 impl StaticEngine {
-    pub(in crate::gpui_frontend) const ALL: [Self; 6] = [Self::TextCase, Self::UnitConvert,
-        Self::BaseConvert, Self::Timestamp, Self::Emoji, Self::AsciiArt];
+    pub(in crate::gpui_frontend) const ALL: [Self; 7] = [Self::TextCase, Self::UnitConvert,
+        Self::BaseConvert, Self::Timestamp, Self::Emoji, Self::AsciiArt, Self::DateArithmetic];
 
     pub(in crate::gpui_frontend) fn name(self) -> &'static str {
         match self {
@@ -172,6 +173,7 @@ impl StaticEngine {
             Self::Timestamp => "timestamp",
             Self::Emoji => "emoji",
             Self::AsciiArt => "asciiart",
+            Self::DateArithmetic => "date_arithmetic",
         }
     }
 
@@ -196,6 +198,7 @@ impl StaticEngine {
             Self::Emoji => multi_launcher::plugin::Plugin::search(
                 &multi_launcher::plugins::emoji::EmojiPlugin::default(), query,
             ),
+            Self::DateArithmetic => multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin.search(query),
             Self::AsciiArt => multi_launcher::plugin::Plugin::search(
                 &multi_launcher::plugins::asciiart::AsciiArtPlugin::default(), query,
             ),
@@ -276,6 +279,7 @@ fn query_static_engines(primary: &str, mut available: impl FnMut(StaticEngine) -
             "timestamp" => engine == StaticEngine::Timestamp,
             "emoji" => engine == StaticEngine::Emoji,
             "asciiart" => engine == StaticEngine::AsciiArt,
+            "date_arithmetic" => engine == StaticEngine::DateArithmetic,
             _ => false,
         };
         (relevant && available(engine)).then_some(engine)
@@ -295,7 +299,10 @@ impl Provider {
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
         );
-        let query_static = (matches!(cfg, Spec::QueryList(_)) && matches!(id, "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart"))
+        // Date cards retain their issued reference time, so all three surfaces
+        // need the settings revision through asynchronous copy delivery.
+        let query_static = (id == "date_arithmetic" || (matches!(cfg, Spec::QueryList(_))
+            && matches!(id, "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart")))
             .then(|| query_static_engines(id, |engine| {
                 let name = engine.name();
                 !root.plugin_membership_uncertain
@@ -321,7 +328,7 @@ impl Provider {
             && multi_launcher::settings::provider_search_capability_enabled(
                 root.enabled_capabilities.as_ref(), id), |engines| !engines.is_empty() || query_panel);
         let engine = match id {
-            "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart" if query_static.is_some() => Engine::QueryStatic {
+            "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart" | "date_arithmetic" if query_static.is_some() => Engine::QueryStatic {
                 primary: StaticEngine::from_name(id).map(StaticEngine::name).unwrap_or_default(),
                 engines: query_static.unwrap_or_default(),
                 panel: query_panel,
@@ -739,6 +746,8 @@ fn static_engine_copy(engine: StaticEngine, action: &Action) -> Option<String> {
             text_emoji_search::classify(engine.name(), action).is_some(),
         StaticEngine::UnitConvert => matches!(action.desc.as_str(), "Unit convert" | "Approximate unit conversion"),
         StaticEngine::BaseConvert => action.desc == "Base Convert",
+        StaticEngine::DateArithmetic => matches!(date_search::classify(engine.name(), action),
+            Some(date_search::DateRoute::Copy(_))),
         StaticEngine::Timestamp => matches!(action.desc.as_str(), "Timestamp" | "Midnight TS")
             && action.action.strip_prefix("clipboard:") == Some(action.label.as_str()),
     };
@@ -1102,7 +1111,7 @@ impl HomePage {
             "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks", "todo" => "todo",
             "text_case" => "text_case", "unit_convert" => "unit_convert",
             "base_convert" => "base_convert", "timestamp" => "timestamp", "emoji" => "emoji",
-            "asciiart" => "asciiart", _ => return None,
+            "asciiart" => "asciiart", "date_arithmetic" => "date_arithmetic", _ => return None,
         };
         let spec = Arc::new(Spec::Home { plugin: config.plugin.clone(), provider,
             query: config.query_seed.clone()?, limit: config.limit });
@@ -1116,6 +1125,12 @@ impl HomePage {
                 generation, epoch, revision },
             publication, authority: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    pub(super) fn date_rows(&self) -> Option<Vec<Action>> {
+        if self.scope.config.engine() != Some("date_arithmetic") { return None; }
+        self.publication.rows.as_ref().ok()?;
+        Some(self.publication.visible().iter().map(|row| row.action.clone()).collect())
     }
 
     pub(super) fn origin(&self, index: usize, action: &Action) -> Option<Origin> {
@@ -1174,6 +1189,11 @@ impl Origin {
     // Compare the exact published row against a fresh projection before copying.
     fn static_projection_current(&self) -> bool {
         if !matches!(self.publication.provider.engine, Engine::Static(_) | Engine::QueryStatic { .. }) { return true; }
+        // Relative dates belong to the displayed publication. Evaluating "now"
+        // again would change the result between render and activation.
+        if self.scope.config.engine() == Some("date_arithmetic") {
+            return self.published_row() && self.publication.provider.stamp() == self.publication.stamp;
+        }
         static_row_matches(&self.publication.provider, &self.scope.config, self.index, &self.row)
     }
 
@@ -1253,6 +1273,7 @@ impl Origin {
                 || self.history_receipt().is_some()
                 || self.static_copy_text().is_some()
                 || self.query_convert_panel()
+                || self.date_studio()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -1279,6 +1300,14 @@ impl Origin {
             && static_copy_allowed(&self.scope.config)
             && static_engine_copy(engine, self.action()).as_ref() == Some(text))
             .then_some(text.as_str())
+    }
+
+    fn date_studio(&self) -> bool {
+        self.published_row() && self.scope.config.engine() == Some("date_arithmetic")
+            && matches!(self.publication.provider.engine, Engine::Static(StaticEngine::DateArithmetic)
+                | Engine::QueryStatic { primary: "date_arithmetic", .. })
+            && self.action().action == "date:studio" && self.action().args.is_none()
+            && date_search::current_studio("date_arithmetic", self.scope.config.query(), self.action(), None, None)
     }
 
     fn query_convert_panel(&self) -> bool {
@@ -1882,7 +1911,14 @@ impl RootWindow {
         }
         match origin.scope.config.click() {
             ClickBehavior::RunAction => {
-                if origin.query_convert_panel() {
+                if origin.date_studio() {
+                    if !self.floating_workspace_host_is_current() || !window.is_window_active()
+                        || window.has_active_prompt() || window.has_active_dialog(cx)
+                        || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
+                    let Some(_permit) = self.restart_admission.admit() else { return; };
+                    self.claim_search_command_epoch();
+                    self.open_date_studio(window, cx);
+                } else if origin.query_convert_panel() {
                     if !self.floating_workspace_host_is_current() || !window.is_window_active()
                         || window.has_active_prompt() || window.has_active_dialog(cx)
                         || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
@@ -1975,6 +2011,7 @@ mod tests {
             (super::StaticEngine::UnitConvert, "conv 1 m to cm"),
             (super::StaticEngine::BaseConvert, "conv 1010 bin to hex"),
             (super::StaticEngine::Timestamp, "ts 1700000000"),
+            (super::StaticEngine::DateArithmetic, "date 2026-10-05 + 30 days"),
             (super::StaticEngine::Emoji, "emoji thumbs"),
             (super::StaticEngine::AsciiArt, "ascii Parity"),
         ] {
@@ -2010,6 +2047,44 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn date_publications_retire_on_settings_change_across_all_cards() {
+        let query = "date now".to_owned();
+        for config in [
+            Spec::Pinned(Config { engine: "date_arithmetic".into(), query: query.clone(), ..Default::default() }),
+            Spec::QueryList(super::QueryListConfig { query: query.clone(), ..Default::default() }),
+            Spec::Home { plugin: Some("date_arithmetic".into()), provider: "date_arithmetic", query: query.clone(), limit: 1 },
+        ] {
+            let settings = Arc::new(AtomicU64::new(12));
+            let mut owner = provider();
+            owner.engine = Engine::QueryStatic { primary: "date_arithmetic",
+                engines: vec![super::StaticEngine::DateArithmetic], panel: false, settings: settings.clone(), revision: 12 };
+            let issued = owner.stamp();
+            let row = owner.query(&config).unwrap().remove(0);
+            let Some(super::RowSource::QueryStaticCopy(super::StaticEngine::DateArithmetic, text)) = &row.source
+                else { panic!("expected an issued date result") };
+            assert_eq!(row.action.action, format!("clipboard:{text}"));
+            settings.fetch_add(1, Ordering::AcqRel);
+            assert_ne!(owner.stamp(), issued);
+            assert_eq!(owner.stamp(), Stamp::Unavailable);
+            assert!(owner.query(&config).is_err());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn date_diagnostics_and_studio_never_become_clipboard_actions() {
+        let engine = super::StaticEngine::DateArithmetic;
+        for query in ["date studio", "date 2026-02-30"] {
+            let row = engine.search(query).remove(0);
+            assert_eq!(super::static_engine_copy(engine, &row), None);
+        }
+        let mut row = engine.search("date now").remove(0);
+        assert_eq!(super::static_engine_copy(engine, &row).as_deref(), row.action.strip_prefix("clipboard:"));
+        row.args = Some("unexpected".into());
+        assert_eq!(super::static_engine_copy(engine, &row), None);
+        assert_eq!(super::query_static_stamp(&super::StaticEngine::ALL), 127);
+    }
+
+    #[::core::prelude::v1::test]
     fn timestamp_reprojection_rejects_a_changed_result() {
         use multi_launcher::dashboard::widgets::PinnedQueryResultsConfig;
         let mut owner = provider();
@@ -2036,9 +2111,9 @@ mod tests {
         let timestamp = TimestampPlugin;
         let emoji = EmojiPlugin::default();
         let ascii = AsciiArtPlugin::default();
-        let stock: [&dyn Plugin; 7] = [&unit, &base, &case, &timestamp, &ascii, &emoji, &panel_plugin];
+        let stock: [&dyn Plugin; 8] = [&multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin, &unit, &base, &case, &timestamp, &ascii, &emoji, &panel_plugin];
         let cases = ["conv 1010 bin to hex", "conv 1 m to cm", "case hello world", "conv 1010 bin to hex kind:base_convert",
-            "ts 1700000000", "tsm 12345", "emoji thumbs", "ascii Parity", "emoji thumbs kind:emoji"];
+            "ts 1700000000", "tsm 12345", "date 2026-10-05 + 30 days", "date studio", "emoji thumbs", "ascii Parity", "emoji thumbs kind:emoji"];
         for query in cases {
             for enabled in [None, Some(HashSet::from(["base_convert".to_owned()])), Some(HashSet::from(["unit_convert".to_owned()])), Some(HashSet::from(["convert_panel".to_owned()]))] {
                 let caps = HashMap::from([("unit_convert".to_owned(), vec![])]);

@@ -1,5 +1,9 @@
 //! Only payload-free dialog pins may enter these typed owners.
 use super::*;
+use multi_launcher::commands::{
+    JsonUtilityCommand, JsonUtilityIntent, TableUtilityCommand, XmlToolkitCommand,
+};
+use multi_launcher::table_utility::TableUtilityProfile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
@@ -9,6 +13,10 @@ pub(super) enum Route {
     Markdown,
     Diagram,
     Regex,
+    Table(TableUtilityProfile),
+    Json(JsonUtilityIntent),
+    Xml,
+    Convert,
     FolderSize,
     DuplicateFinder,
     BatchRename,
@@ -31,6 +39,13 @@ impl Route {
                 | "markdown:studio"
                 | "diagram:studio"
                 | "regex:open"
+                | "table:open"
+                | "csv:open"
+                | "json_utility:open"
+                | "json_utility:format"
+                | "json_utility:minify"
+                | "xml:open"
+                | "convert:panel"
                 | "foldersize:open"
                 | "dff:open"
                 | "rename:open"
@@ -52,6 +67,12 @@ impl Route {
             Command::Dialog(DialogCommand::MarkdownStudio) => Some(Self::Markdown),
             Command::Dialog(DialogCommand::DiagramStudio) => Some(Self::Diagram),
             Command::Dialog(DialogCommand::RegexTester) => Some(Self::Regex),
+            Command::TableUtility(TableUtilityCommand::Open { profile }) => {
+                Some(Self::Table(profile))
+            }
+            Command::JsonUtility(JsonUtilityCommand::Open { intent }) => Some(Self::Json(intent)),
+            Command::XmlToolkit(XmlToolkitCommand::Open) => Some(Self::Xml),
+            Command::Dialog(DialogCommand::Convert) => Some(Self::Convert),
             Command::Dialog(DialogCommand::FolderSize) => Some(Self::FolderSize),
             Command::Dialog(DialogCommand::DuplicateFinder) => Some(Self::DuplicateFinder),
             Command::BatchRename(multi_launcher::commands::BatchRenameCommand::Open) => {
@@ -107,6 +128,11 @@ impl Route {
             Self::Markdown => "markdown_studio",
             Self::Diagram => "diagram_studio",
             Self::Regex => "regex_tester",
+            Self::Table(TableUtilityProfile::Table) => "table_utility",
+            Self::Table(TableUtilityProfile::Csv) => "csv",
+            Self::Json(_) => "json_utility",
+            Self::Xml => "xml_toolkit",
+            Self::Convert => "convert_panel",
             Self::FolderSize => "folder_size",
             Self::DuplicateFinder => "duplicate_finder",
             Self::BatchRename => "batch_rename",
@@ -151,10 +177,17 @@ impl Route {
             Self::Settings
             | Self::Help
             | Self::Activity
+            | Self::Table(_)
+            | Self::Convert
             | Self::FolderSize
             | Self::DuplicateFinder
             | Self::SearchReplace => Some(&action.label),
-            Self::Markdown | Self::Diagram | Self::Regex | Self::BatchRename => None,
+            Self::Markdown
+            | Self::Diagram
+            | Self::Regex
+            | Self::BatchRename
+            | Self::Json(_)
+            | Self::Xml => None,
             #[cfg(windows)]
             Self::FileOperations | Self::FileLock => Some(&action.label),
             #[cfg(windows)]
@@ -192,6 +225,15 @@ impl Route {
             Self::Markdown => root.open_markdown_studio(window, cx),
             Self::Diagram => root.open_diagram_studio(window, cx),
             Self::Regex => root.open_regex_tester(window, cx),
+            Self::Table(profile) => {
+                if let Err(error) = root.open_table_utility(profile, window, cx) {
+                    root.launcher_search_error = Some(error);
+                    cx.notify();
+                }
+            }
+            Self::Json(intent) => root.open_json_utility(intent, window.focused(cx), window, cx),
+            Self::Xml => root.open_xml_toolkit(window, cx),
+            Self::Convert => root.open_convert_panel(window, cx),
             Self::FolderSize => root.open_folder_size(window, cx),
             Self::DuplicateFinder => root.open_duplicate_finder(window, cx),
             Self::BatchRename => root.open_batch_rename_view(window, cx),
@@ -268,6 +310,66 @@ mod tests {
             "regex:run",
             "launcher:hide",
             "query:help",
+        ] {
+            assert_eq!(Route::classify(&pin(wire)), None);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn utility_dialog_pins_preserve_stock_profile_intent_and_favorite_label() {
+        let providers =
+            search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (route, seed, publish_label) in [
+            (Route::Table(TableUtilityProfile::Table), "table", true),
+            (Route::Table(TableUtilityProfile::Csv), "csv", true),
+            (Route::Json(JsonUtilityIntent::General), "json", false),
+            (Route::Json(JsonUtilityIntent::Format), "json format", false),
+            (Route::Json(JsonUtilityIntent::Minify), "json minify", false),
+            (Route::Xml, "xml", false),
+            (Route::Convert, "conv", true),
+        ] {
+            let plugin = providers
+                .plugins()
+                .find(|p| p.name() == route.provider())
+                .unwrap();
+            let action = providers
+                .retained_projection(plugin, seed)
+                .unwrap()
+                .remove(0);
+            assert_eq!(Route::classify(&action), Some(route));
+            let lookup = ActionIdLookup::default();
+            let mut favorites = vec![FavEntry {
+                label: "Saved utility".into(),
+                action: action.action,
+                args: None,
+            }];
+            let config = PinnedCommandsConfig {
+                action_ids: vec!["fav:Saved utility".into()],
+                layout: PinnedLayout::List,
+            };
+            let row = project(&config, &lookup, &favorites).remove(0);
+            assert_eq!(Route::resolve(&row, &lookup, &favorites, &[]), Some(route));
+            assert_eq!(
+                route.search_label(&row.action),
+                publish_label.then_some("Saved utility")
+            );
+            let denied = HashMap::from([(route.provider().to_owned(), Vec::new())]);
+            assert!(!route.permitted(None, Some(&denied)));
+            assert!(!route.permitted(Some(&HashSet::new()), None));
+            for payload in ["", "sample.csv"] {
+                favorites[0].args = Some(payload.into());
+                assert_eq!(Route::resolve(&row, &lookup, &favorites, &[]), None);
+                let changed = project(&config, &lookup, &favorites).remove(0);
+                assert!(Route::owns(&changed.action));
+                assert_eq!(Route::classify(&changed.action), None);
+            }
+        }
+        for wire in [
+            "csv:open:sample.csv",
+            "table:save",
+            "json_utility:format:{}",
+            "xml:open:input",
+            "convert:panel ",
         ] {
             assert_eq!(Route::classify(&pin(wire)), None);
         }

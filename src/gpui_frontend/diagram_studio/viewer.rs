@@ -81,7 +81,7 @@ impl Camera {
             .iter()
             .all(|v| v.is_finite() && *v > 0.)
         {
-            (w / width).min(h / height).clamp(0.025, 8.)
+            ((w - 48.) / width).min((h - 48.) / height).clamp(0.025, 8.)
         } else {
             1.
         }
@@ -90,14 +90,32 @@ impl Camera {
     fn step(current: f32, factor: f32) -> Self {
         Self::Manual((current * factor).clamp(0.025, 8.))
     }
+
+    fn wheel(current: f32, delta: f32) -> Option<Self> {
+        if !current.is_finite() || current <= 0. || !delta.is_finite() || delta.abs() <= 0.01 {
+            return None;
+        }
+        Some(Self::Manual((current * (delta * 0.001).exp()).clamp(0.025, 8.)))
+    }
 }
 
 struct VisualPan {
     start: gpui::Point<Pixels>,
     center: multi_launcher::diagram::ScenePoint,
     zoom: f64,
+    button: MouseButton,
+    visual: bool,
+    moved: bool,
+    click_eligible: bool,
+    reset_on_click: bool,
     capture: Rc<Cell<bool>>,
     _activation: Option<Subscription>,
+}
+
+fn near_pan_start(start: gpui::Point<Pixels>, position: gpui::Point<Pixels>) -> bool {
+    let dx = (position.x - start.x).as_f32();
+    let dy = (position.y - start.y).as_f32();
+    dx.is_finite() && dy.is_finite() && dx * dx + dy * dy <= 16.
 }
 
 struct ViewerMinimap {
@@ -146,6 +164,7 @@ pub(in crate::gpui_frontend) struct Viewer {
     visual_center: Option<multi_launcher::diagram::ScenePoint>,
     raster_center: Option<multi_launcher::diagram::ScenePoint>,
     pan: Option<VisualPan>,
+    middle_click: Option<Receipt>,
     minimap: Option<ViewerMinimap>,
     status: String,
     locked: bool,
@@ -688,17 +707,25 @@ impl Viewer {
         Camera::step(zoom, factor)
     }
 
-    fn move_visual_pan(&mut self, position: gpui::Point<Pixels>, pressed: Option<MouseButton>, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) {
+    fn move_pan(&mut self, position: gpui::Point<Pixels>, pressed: Option<MouseButton>, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) {
         if !receipt.matches(&self.receipt) { return; }
         let Some(pan) = self.pan.as_ref() else { return; };
-        if pressed != Some(MouseButton::Left) || self.visual.is_none() || !self.input_current(receipt, window, cx) {
+        if pressed != Some(pan.button) || self.visual.is_some() != pan.visual
+            || (!pan.visual && self.frame.is_none()) || !self.input_current(receipt, window, cx) {
             self.pan = None;
             cx.notify();
             return;
         }
-        let (start, center, zoom) = (pan.start, pan.center, pan.zoom);
-        self.visual_center = visual_pan_center(center, (f64::from((position.x - start.x).as_f32()), f64::from((position.y - start.y).as_f32())), zoom);
-        if self.visual_center.is_some() { self.camera = Camera::Manual(zoom as f32); }
+        let (start, center, zoom, visual, moved) = (pan.start, pan.center, pan.zoom, pan.visual, pan.moved);
+        if position == start && !moved { return; }
+        if let Some(pan) = self.pan.as_mut() {
+            pan.moved = true;
+            if !near_pan_start(start, position) { pan.click_eligible = false; }
+        }
+        if let Some(center) = visual_pan_center(center, (f64::from((position.x - start.x).as_f32()), f64::from((position.y - start.y).as_f32())), zoom) {
+            if visual { self.visual_center = Some(center); } else { self.raster_center = Some(center); }
+            self.camera = Camera::Manual(zoom as f32);
+        }
         cx.notify();
     }
 
@@ -787,6 +814,7 @@ impl Viewer {
             visual_center: None,
             raster_center: None,
             pan: None,
+            middle_click: None,
             minimap: None,
             status: String::new(),
             jump: jump::Jump::default(),
@@ -1064,7 +1092,7 @@ impl utility_host::HostedUtility for Viewer {
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { Viewer::focus(self, window, cx); }
     fn shutdown(&mut self, cx: &mut Context<Self>) { self.retire(cx); }
-    fn activation_lost(&mut self, cx: &mut Context<Self>) { self.pan = None; self.minimap = None; cx.notify(); }
+    fn activation_lost(&mut self, cx: &mut Context<Self>) { self.pan = None; self.middle_click = None; self.minimap = None; cx.notify(); }
     fn close_blocked(&self, _: &App) -> bool { self.rehosting }
     fn allow_native_close_in_window(&mut self, id: WindowId, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.rehosting || !self.mounted(id, true) || self.native != native || window.has_active_dialog(cx) || window.has_active_prompt() { return false; }
@@ -1221,6 +1249,15 @@ impl Render for Viewer {
                         visual_canvas::paint_minimap(&layout, window);
                         paint_minimap.set(Some(layout.frame));
                     }
+                } else if let Some((image, width, height)) = &raster {
+                    window.paint_quad(gpui::fill(visible, gpui::rgb(0xf8f9fb)));
+                    let origin = gpui::point(
+                        bounds.origin.x + bounds.size.width * 0.5 - px((raster_center.x * f64::from(zoom)) as f32),
+                        bounds.origin.y + bounds.size.height * 0.5 - px((raster_center.y * f64::from(zoom)) as f32),
+                    );
+                    let image_bounds = gpui::Bounds { origin, size: gpui::size(px(*width as f32 * zoom), px(*height as f32 * zoom)) };
+                    let _ = window.paint_image(visible, image_bounds, gpui::Corners::default(), image.clone(), 0, false);
+                }
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
@@ -1238,7 +1275,7 @@ impl Render for Viewer {
                                     return;
                                 }
                                 if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) {
-                                    view.move_visual_pan(event.position, event.pressed_button, &receipt, window, cx);
+                                    view.move_pan(event.position, event.pressed_button, &receipt, window, cx);
                                 }
                             });
                         }
@@ -1247,9 +1284,9 @@ impl Render for Viewer {
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
                     window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
-                        if phase == gpui::DispatchPhase::Capture && event.button == MouseButton::Left {
+                        if phase == gpui::DispatchPhase::Capture {
                             let _ = owner.update(cx, |view, cx| {
-                                if host == view.host.window_id() && captured_viewer_minimap_current(view.minimap.as_ref(), &capture, &receipt, &view.receipt, bounds, visible) {
+                                if event.button == MouseButton::Left && host == view.host.window_id() && captured_viewer_minimap_current(view.minimap.as_ref(), &capture, &receipt, &view.receipt, bounds, visible) {
                                     if view.input_current(&receipt, window, cx) {
                                         if let Some(center) = view.minimap.as_ref().and_then(|d| d.drag.center_at(visual_canvas::point(event.position))) {
                                             let zoom = view.minimap.as_ref().unwrap().zoom;
@@ -1258,7 +1295,18 @@ impl Render for Viewer {
                                     }
                                     view.minimap = None; cx.notify(); return;
                                 }
-                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
+                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) && view.pan.as_ref().is_some_and(|pan| pan.button == event.button) {
+                                    let click = view.pan.as_ref().is_some_and(|pan| pan.click_eligible && near_pan_start(pan.start, event.position))
+                                        && visible.contains(&event.position) && view.input_current(&receipt, window, cx);
+                                    let reset = click && view.pan.as_ref().is_some_and(|pan| pan.reset_on_click);
+                                    if reset {
+                                        view.camera = Camera::Fit; view.visual_center = None;
+                                        view.pan = None; view.middle_click = None; cx.notify(); return;
+                                    }
+                                    if event.button == MouseButton::Middle { view.middle_click = click.then(|| receipt.clone()); }
+                                    view.move_pan(event.position, Some(event.button), &receipt, window, cx);
+                                    view.pan = None; cx.notify();
+                                }
                             });
                         }
                     });
@@ -1275,21 +1323,17 @@ impl Render for Viewer {
                             });
                         }
                     });
-                } else if let Some((image, width, height)) = &raster {
-                    window.paint_quad(gpui::fill(visible, gpui::rgb(0xf8f9fb)));
-                    let origin = gpui::point(
-                        bounds.origin.x + bounds.size.width * 0.5 - px((raster_center.x * f64::from(zoom)) as f32),
-                        bounds.origin.y + bounds.size.height * 0.5 - px((raster_center.y * f64::from(zoom)) as f32),
-                    );
-                    let image_bounds = gpui::Bounds { origin, size: gpui::size(px(*width as f32 * zoom), px(*height as f32 * zoom)) };
-                    let _ = window.paint_image(visible, image_bounds, gpui::Corners::default(), image.clone(), 0, false);
-                }
             },
         )
         .absolute()
         .size_full();
         let key_bounds = painted_bounds.clone();
         let key_image = self.frame.as_ref().map(|frame| frame.image.clone());
+        let middle_capture = capture.clone();
+        let middle_bounds = painted_bounds.clone();
+        let middle_image = key_image.clone();
+        let middle_minimap = painted_minimap.clone();
+        let painted_visual = self.visual.is_some();
         let pane = div()
             .relative()
             .flex_1()
@@ -1304,6 +1348,7 @@ impl Render for Viewer {
             .on_mouse_down(MouseButton::Left, cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &MouseDownEvent, window, cx| {
+                    view.middle_click = None;
                     if view.input_current(&receipt, window, cx) && painted_bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position)) {
                         view.canvas_focus.focus(window, cx);
                     }
@@ -1340,28 +1385,53 @@ impl Render for Viewer {
                                 cx.notify();
                             }
                         });
-                        view.pan = Some(VisualPan { start: event.position, center: view.visual_center(), zoom: view.visual_zoom(),
+                        view.pan = Some(VisualPan { start: event.position, center: view.visual_center(), zoom: view.visual_zoom(), button: MouseButton::Left, visual: true, moved: false, click_eligible: false, reset_on_click: false,
                             capture: capture.clone(), _activation: Some(activation) });
                     }
                 }
             }))
             .on_mouse_down(MouseButton::Middle, cx.listener({
                 let receipt = self.receipt();
-                let bounds = key_bounds.clone();
                 move |view, event: &MouseDownEvent, window, cx| {
-                    if view.input_current(&receipt, window, cx) && bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position)) {
-                        view.canvas_focus.focus(window, cx);
-                    }
+                    let Some((_, visible)) = middle_bounds.get() else { return; };
+                    if !visible.contains(&event.position) || !view.input_current(&receipt, window, cx) { return; }
+                    view.canvas_focus.focus(window, cx);
+                    if middle_capture.get() || view.pan.is_some() || view.minimap.is_some() || view.visual.is_some() != painted_visual { return; }
+                    let (center, current_zoom) = if painted_visual {
+                        if middle_minimap.get().is_some_and(|rect| rect.contains_point(visual_canvas::point(event.position))) { return; }
+                        (view.visual_center(), view.visual_zoom())
+                    } else {
+                        if !view.frame.as_ref().zip(middle_image.as_ref()).is_some_and(|(frame, image)| Arc::ptr_eq(&frame.image, image)) { return; }
+                        (view.image_center(), f64::from(view.camera.zoom(view.viewport, view.frame.as_ref())))
+                    };
+                    let painted_center = if painted_visual { visual_center } else { raster_center };
+                    if center != painted_center || current_zoom as f32 != zoom { return; }
+                    let prior_click = view.middle_click.take().is_some_and(|prior| prior.matches(&receipt));
+                    middle_capture.set(true);
+                    let watch = middle_capture.clone();
+                    let mount = receipt.clone();
+                    let host = view.host.window_id();
+                    let activation = cx.observe_window_activation(window, move |view, window, cx| {
+                        if !window.is_window_active() && captured_pan_current(view.pan.as_ref(), &watch, &mount, &view.receipt, host, view.host.window_id()) {
+                            view.pan = None; cx.notify();
+                        }
+                    });
+                    view.pan = Some(VisualPan { start: event.position, center, zoom: current_zoom, button: MouseButton::Middle, visual: painted_visual,
+                        moved: false, click_eligible: painted_visual, reset_on_click: painted_visual && prior_click && event.click_count >= 2,
+                        capture: middle_capture.clone(), _activation: Some(activation) });
+                    cx.notify();
                 }
             }))
             .on_scroll(cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &gpui::ScrollEvent, window, cx| {
-                    if view.minimap.is_none() && view.visual.is_some() && view.input_current(&receipt, window, cx) {
+                    if view.minimap.is_none() && (view.visual.is_some() || view.frame.is_some()) && view.input_current(&receipt, window, cx) {
                         let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
-                        let zoom = (view.visual_zoom() * f64::from((delta * 0.001).exp())).clamp(0.025, 8.);
-                        view.camera = Camera::Manual(zoom as f32);
+                        let current = if view.visual.is_some() { view.visual_zoom() as f32 } else { view.camera.zoom(view.viewport, view.frame.as_ref()) };
+                        let Some(camera) = Camera::wheel(current, delta) else { return; };
+                        view.camera = camera;
                         view.pan = None;
+                        view.middle_click = None;
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -1495,7 +1565,8 @@ mod tests {
         let host = WindowId::from(4);
         assert!(!capture.replace(true));
         let mut pan = Some(super::VisualPan { start: super::gpui::point(px(0.), px(0.)),
-            center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., capture: capture.clone(), _activation: None });
+            center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., button: super::MouseButton::Middle, visual: false,
+            moved: false, click_eligible: false, reset_on_click: false, capture: capture.clone(), _activation: None });
         assert!(super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, host));
         assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, WindowId::from(5)));
         // All three cancellation paths retire the live capture, even before repaint.
@@ -1504,7 +1575,8 @@ mod tests {
             assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, host));
             let replacement = Rc::new(Cell::new(true));
             pan = Some(super::VisualPan { start: super::gpui::point(px(0.), px(0.)),
-                center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., capture: replacement, _activation: None });
+                center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., button: super::MouseButton::Left, visual: true,
+                moved: false, click_eligible: false, reset_on_click: false, capture: replacement, _activation: None });
             assert!(!super::captured_pan_current(pan.as_ref(), &capture, &receipt, &receipt, host, host));
         }
         let mut newer = receipt.clone();
@@ -1574,14 +1646,33 @@ mod tests {
 
     #[test]
     fn viewer_camera_follows_fit_until_manual_zoom() {
-        let fit = Camera::fit((480., 480.), (960., 720.));
+        let fit = Camera::fit((528., 408.), (960., 720.));
         assert_eq!(fit, 0.5);
         let manual = Camera::step(fit, 1.2);
         assert_eq!(manual.zoom((960., 720.), None), 0.6);
-        assert_eq!(Camera::fit((960., 720.), (960., 720.)), 1.);
+        assert_eq!(Camera::fit((1008., 768.), (960., 720.)), 1.);
+        assert_eq!(Camera::fit((528., 408.), (960., 360.)), 0.5);
         assert_eq!(Camera::step(8., 1.2), Camera::Manual(8.));
         assert_eq!(Camera::step(0.025, 1. / 1.2), Camera::Manual(0.025));
         assert_eq!(Camera::fit((1., 1.), (1000., 1000.)), 0.025);
+    }
+
+    #[test]
+    fn wheel_ignores_horizontal_or_invalid_input_and_clamps_zoom() {
+        assert_eq!(Camera::wheel(1., 0.), None);
+        assert_eq!(Camera::wheel(1., f32::NAN), None);
+        assert_eq!(Camera::wheel(f32::INFINITY, 1.), None);
+        assert_eq!(Camera::wheel(1., 1000.), Some(Camera::Manual(1f32.exp())));
+        assert_eq!(Camera::wheel(8., 1000.), Some(Camera::Manual(8.)));
+        assert_eq!(Camera::wheel(0.025, -1000.), Some(Camera::Manual(0.025)));
+    }
+
+    #[test]
+    fn middle_click_reset_rejects_drag_distance() {
+        use super::gpui::{point, px};
+        let start = point(px(10.), px(10.));
+        assert!(super::near_pan_start(start, point(px(12.), px(12.))));
+        assert!(!super::near_pan_start(start, point(px(15.), px(10.))));
     }
 
     #[test]

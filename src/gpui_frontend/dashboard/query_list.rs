@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case, conv/convert, ts/tsm, emoji and ascii.";
+const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case, conv/convert, ts/tsm, date, emoji and ascii.";
 const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
 const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
@@ -71,6 +71,7 @@ fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     }
     let static_id = match provider.to_ascii_lowercase().as_str() {
         "ts" | "tsm" => Some("timestamp"),
+        "date" => Some("date_arithmetic"),
         "emoji" => Some("emoji"),
         "ascii" => Some("asciiart"),
         _ => None,
@@ -255,6 +256,7 @@ mod tests {
         for (input, engine, wire) in [
             (" Ts 1700000000 kind:timestamp ", "timestamp", "Ts 1700000000"),
             ("tSm 12345", "timestamp", "tSm 12345"),
+            (" DaTe 2026-10-05 + 30 days ", "date_arithmetic", "DaTe 2026-10-05 + 30 days"),
             (" EMOJI list \"Café Alpha\" !id:other ", "emoji", "EMOJI list \"Café Alpha\""),
             (" ASCII Hello World ", "asciiart", "ASCII Hello World"),
         ] {
@@ -265,7 +267,7 @@ mod tests {
             }).unwrap();
             assert_eq!(config.query, input);
         }
-        for input in ["tsx 12", "tsmfoo 12", "emojiX smile", "asciiart Hello", "unknown ts 12"] {
+        for input in ["tsx 12", "tsmfoo 12", "dates today", "emojiX smile", "asciiart Hello", "unknown ts 12"] {
             assert!(super::route(input).is_none(), "{input}");
         }
     }

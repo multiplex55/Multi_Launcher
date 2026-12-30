@@ -10,7 +10,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 fn retained_search_supported(name: &str) -> bool {
     matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
         | "asciiart" | "base_convert" | "unit_convert" | "convert_panel"
-        | "notes" | "folders" | "bookmarks" | "todo") || dialog_provider(name).is_some()
+        | "notes" | "folders" | "bookmarks" | "todo" | "calculator" | "date_arithmetic"
+        | "qr" | "random") || dialog_provider(name).is_some()
+}
+
+// Random search can generate values. Only the stock, argument-free password
+// opener is delegated to this provider.
+fn password_opener() -> &'static dyn Plugin {
+    static OPENER: std::sync::LazyLock<super::super::password_generator::PasswordOpener> =
+        std::sync::LazyLock::new(Default::default);
+    &*OPENER
 }
 
 // Only immutable stock searches are eligible. Origin also checks the exact
@@ -46,7 +55,22 @@ fn dialog_provider(name: &str) -> Option<&'static dyn Plugin> {
 fn search_rows(
     providers: &search_providers::InstalledLauncherProviders, plugin: &dyn Plugin, seed: &str, limit: usize,
 ) -> Result<Vec<Action>, String> {
-    project_search(plugin.name(), seed, limit, |query| providers.retained_projection(plugin, query))
+    // QR treats everything following its command as literal input. Do not
+    // interpret that input as filters or prepare an auto-filled generator.
+    if plugin.name() == "qr" && !seed.trim().eq_ignore_ascii_case("qr") {
+        return Ok(Vec::new());
+    }
+    project_search(plugin.name(), seed, limit, |query| match plugin.name() {
+        "calculator" if !query.eq_ignore_ascii_case("calc pad") => Ok(Vec::new()),
+        "random" if query.eq_ignore_ascii_case("password") => Ok(password_opener().search(query)),
+        "random" => Ok(Vec::new()),
+        // Relative dates are supplied by the HomePage publication. The only
+        // date row that may be reprojected here is the constant Studio opener.
+        "date_arithmetic" if query.eq_ignore_ascii_case("date studio") =>
+            Ok(multi_launcher::plugins::date_arithmetic::DateArithmeticPlugin.search(query)),
+        "date_arithmetic" => Err("Date results require their published Home page.".into()),
+        _ => providers.retained_projection(plugin, query),
+    })
 }
 
 fn dashboard_search_rows(
@@ -169,6 +193,10 @@ enum TileAction {
     ZipExtractor,
     Activity,
     ConvertPanel,
+    CalculationPad,
+    DateStudio,
+    Qr,
+    Password,
 }
 
 impl TileAction {
@@ -176,7 +204,7 @@ impl TileAction {
         match self {
             Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) | Self::Inbox
             | Self::Table(_) | Self::SearchReplace | Self::DuplicateFinder | Self::FolderSize
-            | Self::Activity | Self::ConvertPanel =>
+            | Self::Activity | Self::ConvertPanel | Self::Password =>
                 Some(action.label.as_str()),
             #[cfg(windows)]
             Self::FileOperations | Self::FileLock => Some(action.label.as_str()),
@@ -184,6 +212,30 @@ impl TileAction {
                 Some(action.label.as_str()),
             _ => None,
         }
+    }
+}
+
+fn utility_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> Option<TileAction> {
+    let (query, filters) = multi_launcher::common::query::split_action_filters(seed);
+    let query = query.trim();
+    if action.args.is_some() || !multi_launcher::common::query::action_matches_filters(
+        &multi_launcher::common::query::ActionFilterMetadata::from_action(action), &filters)
+    { return None; }
+    match name {
+        "calculator" if query.eq_ignore_ascii_case("calc pad")
+            && super::super::calculation_pad::current_provider(seed, action, enabled, caps) => Some(TileAction::CalculationPad),
+        "date_arithmetic" if query.eq_ignore_ascii_case("date studio")
+            && super::super::date_search::current_studio(name, seed, action, enabled, caps) => Some(TileAction::DateStudio),
+        "qr" if seed.trim().eq_ignore_ascii_case("qr")
+            && super::super::qr_generator::current_provider_payload(query, action) == Some(None)
+            && search_providers::search_routed([&multi_launcher::plugins::qr::QrPlugin as &dyn Plugin], seed, enabled, caps)
+                .iter().any(|(provider, row)| provider == name && row == action) => Some(TileAction::Qr),
+        "random" if query.eq_ignore_ascii_case("password")
+            && matches!(parse_action(action), Ok(Command::Dialog(DialogCommand::PasswordGenerator)))
+            && search_providers::search_routed([password_opener()], seed, enabled, caps)
+                .iter().any(|(provider, row)| provider == name && row == action) => Some(TileAction::Password),
+        _ => None,
     }
 }
 
@@ -240,6 +292,9 @@ fn tile_action(
     mode: PluginHomeMode, name: &str, seed: Option<&str>, action: &Action,
     enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<TileAction> {
+    if mode == PluginHomeMode::Search && matches!(name, "calculator" | "date_arithmetic" | "qr" | "random") {
+        return utility_dialog(name, seed?, action, enabled, caps);
+    }
     if mode == PluginHomeMode::Search && dialog_provider(name).is_some() {
         return search_dialog(name, seed?, action, enabled, caps);
     }
@@ -345,16 +400,28 @@ impl RootWindow {
                 if !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), plugin.name()) {
                     return tile.child(Label::new("Plugin search is disabled.")).into_any_element();
                 }
-                match dashboard_search_rows(self, plugin, seed, config.limit) {
-                    Ok(rows) => (plugin.name().to_owned(), rows),
-                    Err(error) => return tile.child(Label::new(error)).into_any_element(),
+                if plugin.name() == "date_arithmetic" {
+                    (plugin.name().to_owned(), Vec::new())
+                } else {
+                    match dashboard_search_rows(self, plugin, seed, config.limit) {
+                        Ok(rows) => (plugin.name().to_owned(), rows),
+                        Err(error) => return tile.child(Label::new(error)).into_any_element(),
+                    }
                 }
             }
         };
-        if rows.is_empty() { return tile.child(Label::new("No actions available for this plugin.")).into_any_element(); }
         let home_page = (config.mode == PluginHomeMode::Search).then(||
             super::pinned_query_results::HomePage::new(self, &slot.identity, config, &name, generation, epoch, revision)
         ).flatten();
+        // Relative date results belong to this publication. Never fall back
+        // to a separate evaluation if the publication failed.
+        let rows = if name == "date_arithmetic" && config.mode == PluginHomeMode::Search {
+            let Some(rows) = home_page.as_ref().and_then(|page| page.date_rows()) else {
+                return tile.child(Label::new("Date results are unavailable.")).into_any_element();
+            };
+            rows
+        } else { rows };
+        if rows.is_empty() { return tile.child(Label::new("No actions available for this plugin.")).into_any_element(); }
         for (index, action) in rows.iter().enumerate() {
             let checked = home_page.as_ref().and_then(|page| page.origin(index, action))
                 .filter(|origin| origin.folder_command().is_some() || origin.bookmark_command().is_some()
@@ -372,9 +439,11 @@ impl RootWindow {
             tile = tile.child(Button::new(SharedString::from(format!("plugin-home-command-{index}")))
                 .small().label(action.label.clone()).tab_stop(true).disabled(!supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
+                    let published_date_copy = origin.provider == "date_arithmetic"
+                        && checked.as_ref().is_some_and(|source| source.static_copy_text().is_some());
                     if window.has_active_dialog(cx) || window.has_active_prompt()
                         || root.root_menu_or_dialog_open(&window.context_stack())
-                        || !origin.current(root, window, cx) { return; }
+                        || (!published_date_copy && !origin.current(root, window, cx)) { return; }
                     if let Some(checked) = checked.as_ref() {
                         if !checked.current(root, window, cx) || !origin.claim() { return; }
                         if let Some(text) = checked.static_copy_text().map(str::to_owned) {
@@ -489,6 +558,10 @@ impl RootWindow {
                         }
                         TileAction::Activity => root.open_activity(window.focused(cx), window, cx),
                         TileAction::ConvertPanel => root.open_convert_panel(window, cx),
+                        TileAction::CalculationPad => root.open_calculation_pad(window, cx),
+                        TileAction::DateStudio => root.open_date_studio(window, cx),
+                        TileAction::Qr => root.open_qr_generator(None, window, cx),
+                        TileAction::Password => root.open_password_generator(window, cx),
                         TileAction::Query(outcome) => {
                             if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
                                 root.launcher_search_error = Some(error);
@@ -631,6 +704,50 @@ mod tests {
         }).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "todo:edit:review");
+    }
+
+    #[::core::prelude::v1::test]
+    fn utility_home_openers_require_exact_static_rows_and_live_permissions() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (name, seed) in [("calculator", "calc pad"), ("date_arithmetic", "date studio"),
+            ("qr", "qr"), ("random", "password")] {
+            let plugin = providers.plugins().find(|plugin| plugin.name() == name).unwrap();
+            let rows = search_rows(&providers, plugin, seed, 1).unwrap();
+            let row = rows.first().unwrap();
+            let route = |mode, provider, query, action: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>|
+                tile_action(mode, provider, Some(query), action, enabled, caps);
+            let selected = route(PluginHomeMode::Search, name, seed, row, None, None);
+            assert!(matches!((name, selected), ("calculator", Some(TileAction::CalculationPad))
+                | ("date_arithmetic", Some(TileAction::DateStudio)) | ("qr", Some(TileAction::Qr))
+                | ("random", Some(TileAction::Password))), "{name}");
+            assert_eq!(utility_dialog(name, seed, row, None, None).unwrap().dialog_label(row),
+                (name == "random").then_some(row.label.as_str()));
+            assert!(route(PluginHomeMode::Commands, name, seed, row, None, None).is_none());
+            assert!(route(PluginHomeMode::Search, "other", seed, row, None, None).is_none());
+            assert!(route(PluginHomeMode::Search, name, "other", row, None, None).is_none());
+            assert!(route(PluginHomeMode::Search, name, seed, row, Some(&HashSet::new()), None).is_none());
+            let caps = HashMap::from([(name.to_owned(), Vec::new())]);
+            assert!(route(PluginHomeMode::Search, name, seed, row, None, Some(&caps)).is_none());
+            let filtered = format!("{seed} !id:{}", row.action);
+            assert!(route(PluginHomeMode::Search, name, &filtered, row, None, None).is_none());
+            let mut forged = row.clone();
+            forged.label.push('!');
+            assert!(route(PluginHomeMode::Search, name, seed, &forged, None, None).is_none());
+            forged = row.clone();
+            forged.args = Some("input".into());
+            assert!(route(PluginHomeMode::Search, name, seed, &forged, None, None).is_none());
+        }
+        for (name, query) in [("calculator", "= 1 + 2"), ("qr", "qr supplied text"),
+            ("qr", "qr !id:qr:open"), ("random", "rand dice")] {
+            let plugin = providers.plugins().find(|plugin| plugin.name() == name).unwrap();
+            assert!(search_rows(&providers, plugin, query, 1).unwrap().is_empty(), "{query}");
+        }
+        let date = providers.plugins().find(|plugin| plugin.name() == "date_arithmetic").unwrap();
+        assert!(search_rows(&providers, date, "date now + 1 day", 1).is_err());
+        let studio = search_rows(&providers, date, "date studio", 1).unwrap().remove(0);
+        assert!(utility_dialog("date_arithmetic", "date now + 1 day", &studio, None, None).is_none());
+        let password_copy = multi_launcher::plugins::random::password_copy_action(12).unwrap();
+        assert!(utility_dialog("random", "password", &password_copy, None, None).is_none());
     }
 
     fn entry(name: &str, labels: &[&str]) -> CommandHelpProvider {

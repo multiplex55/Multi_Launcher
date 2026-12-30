@@ -975,11 +975,11 @@ mod tests {
     #[test]
     fn pinned_results_static_choices_require_enabled_and_installed_owners() {
         let all = super::static_choices(|_| true, |_| true);
-        assert_eq!(all, ["text_case", "unit_convert"]);
+        assert_eq!(all, ["text_case", "unit_convert", "base_convert", "timestamp", "emoji", "asciiart", "date_arithmetic"]);
         let choices = super::static_choices(|id| id != "unit_convert", |_| true);
-        assert_eq!(choices, ["text_case"]);
+        assert_eq!(choices, ["text_case", "base_convert", "timestamp", "emoji", "asciiart", "date_arithmetic"]);
         let choices = super::static_choices(|_| true, |id| id != "text_case");
-        assert_eq!(choices, ["unit_convert"]);
+        assert_eq!(choices, ["unit_convert", "base_convert", "timestamp", "emoji", "asciiart", "date_arithmetic"]);
         assert!(super::static_choices(|_| false, |_| true).is_empty());
         assert!(super::static_choices(|_| true, |_| false).is_empty());
         for name in all {
