@@ -133,7 +133,8 @@ impl RootWindow {
             .flex_col()
             .items_start()
             .gap(px(metrics.item_spacing_y))
-            .min_w_0();
+            .min_w_0()
+            .child(Label::new("Recent commands"));
         let Some(history) = history else {
             return card.into_any_element();
         };

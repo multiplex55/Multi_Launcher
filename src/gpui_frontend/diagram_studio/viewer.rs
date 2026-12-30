@@ -49,6 +49,10 @@ fn staged_viewer_focus_current(accepts: bool, parent_current: bool, mounted: boo
     accepts && parent_current && mounted && root_host_current && !blocked
 }
 
+fn attached_raster_drag_supported(visual: bool, has_frame: bool, popout: bool, attached_to_parent: bool, rehosting: bool, locked: bool) -> bool {
+    !visual && has_frame && !popout && !attached_to_parent && !rehosting && !locked
+}
+
 fn visual_pan_center(center: multi_launcher::diagram::ScenePoint, delta: (f64, f64), zoom: f64) -> Option<multi_launcher::diagram::ScenePoint> {
     if !zoom.is_finite() || zoom <= 0. || !delta.0.is_finite() || !delta.1.is_finite() { return None; }
     Some(multi_launcher::diagram::ScenePoint { x: center.x - delta.0 / zoom, y: center.y - delta.1 / zoom })
@@ -661,6 +665,42 @@ impl RootWindow {
 }
 
 impl Viewer {
+    fn attached_canvas_drag_payload(&self, cx: &App) -> Option<FloatingWorkspacePointerPayload> {
+        if !attached_raster_drag_supported(self.visual.is_some(), self.frame.is_some(), self.popout,
+            self.attached_to_parent, self.rehosting, self.locked) { return None; }
+        let mount = self.mount()?;
+        let root = self.root.upgrade()?;
+        let root = root.read(cx);
+        if !root.root_window.is_some_and(|host| host.window_id() == self.host.window_id())
+            || !root.floating_workspace.is_mounted(VIEWER_KEY, mount) { return None; }
+        let capture = root.floating_workspace.reserved_capture(VIEWER_KEY, mount, floating_workspace::PointerKind::Move)?;
+        let available = root.root_body_viewport.unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let geometry = root.floating_workspace.fitted_rect(VIEWER_KEY, VIEWER_SIZE, available)?;
+        Some(FloatingWorkspacePointerPayload { capture, resize: None, geometry })
+    }
+
+    fn attached_canvas_drag_current(&self, receipt: &Receipt, capture: floating_workspace::PointerCapturePayload,
+        image: &Arc<gpui_kit::RenderImage>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !attached_raster_drag_supported(self.visual.is_some(), self.frame.is_some(), self.popout,
+            self.attached_to_parent, self.rehosting, self.locked)
+            || capture.window != VIEWER_KEY || capture.kind != floating_workspace::PointerKind::Move
+            || self.mount() != Some(capture.mount) || !receipt.matches(&self.receipt)
+            || !self.frame.as_ref().is_some_and(|frame| Arc::ptr_eq(&frame.image, image))
+            || window.window_handle().window_id() != self.host.window_id() || !window.is_window_active()
+            || self.native.is_none() || checked_native_window(window).ok().flatten() != self.native
+            || window.has_active_prompt() || window.has_active_dialog(cx) { return false; }
+        let contexts = window.context_stack();
+        if context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog") { return false; }
+        self.parent.upgrade().is_some_and(|parent| self.accepts(receipt, parent.read(cx), cx))
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.root_window.is_some_and(|host| host.window_id() == self.host.window_id())
+                    && root.native_window == self.native
+                    && root.floating_workspace_host_is_current()
+                    && root.floating_workspace.reserved_capture(VIEWER_KEY, capture.mount, floating_workspace::PointerKind::Move) == Some(capture)
+            })
+    }
+
     fn image_center(&self) -> multi_launcher::diagram::ScenePoint {
         self.raster_center.or_else(|| self.frame.as_ref().map(|frame| multi_launcher::diagram::ScenePoint {
             x: f64::from(frame.width) * 0.5, y: f64::from(frame.height) * 0.5,
@@ -1334,7 +1374,11 @@ impl Render for Viewer {
         let middle_image = key_image.clone();
         let middle_minimap = painted_minimap.clone();
         let painted_visual = self.visual.is_some();
+        let canvas_drag = self.attached_canvas_drag_payload(cx);
+        let canvas_mouse = canvas_drag.clone();
+        let canvas_image = key_image.clone();
         let pane = div()
+            .id("diagram-viewer-canvas")
             .relative()
             .flex_1()
             .min_h_0()
@@ -1345,9 +1389,29 @@ impl Render for Viewer {
             .justify_center()
             .track_focus(&self.canvas_focus)
             .child(measure)
+            .when_some(canvas_drag, |pane, payload| pane.on_drag(payload, |_, _, _, cx| cx.new(|_| gpui::Empty)))
             .on_mouse_down(MouseButton::Left, cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &MouseDownEvent, window, cx| {
+                    if let (Some(payload), Some(image)) = (canvas_mouse.as_ref(), canvas_image.as_ref())
+                        && painted_bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position))
+                        && view.attached_canvas_drag_current(&receipt, payload.capture, image, window, cx) {
+                        let viewer = cx.weak_entity();
+                        let root = view.root.clone();
+                        let payload = payload.clone();
+                        let receipt = receipt.clone();
+                        let image = image.clone();
+                        let position = event.position;
+                        // The workspace focuses the viewer while beginning capture. Deliver after this view update.
+                        window.defer(cx, move |window, app| {
+                            let admitted = viewer.update(app, |view, cx|
+                                view.attached_canvas_drag_current(&receipt, payload.capture, &image, window, cx)
+                            ).unwrap_or(false);
+                            if admitted {
+                                let _ = root.update(app, |root, cx| root.begin_floating_workspace_pointer_capture(&payload, position, window, cx));
+                            }
+                        });
+                    }
                     view.middle_click = None;
                     if view.input_current(&receipt, window, cx) && painted_bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position)) {
                         view.canvas_focus.focus(window, cx);
@@ -1642,6 +1706,22 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn attached_canvas_drag_requires_a_current_raster_in_the_root_workspace() {
+        let allowed = super::attached_raster_drag_supported;
+        assert!(allowed(false, true, false, false, false, false));
+        for (visual, frame, popout, parent, rehosting, locked) in [
+            (true, true, false, false, false, false),
+            (false, false, false, false, false, false),
+            (false, true, true, false, false, false),
+            (false, true, false, true, false, false),
+            (false, true, false, false, true, false),
+            (false, true, false, false, false, true),
+        ] {
+            assert!(!allowed(visual, frame, popout, parent, rehosting, locked));
+        }
     }
 
     #[test]

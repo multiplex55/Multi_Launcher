@@ -1,5 +1,6 @@
 //! Stock Frequent Commands projection and checked activation of ranked rows.
 use super::*;
+use super::pinned_commands::dialogs::{Request, Route as DialogRoute};
 use multi_launcher::actions::load_actions;
 use multi_launcher::dashboard::widgets::FrequentCommandsConfig;
 use multi_launcher::usage::{USAGE_FILE, load_usage};
@@ -96,6 +97,18 @@ fn query_for(action: &Action) -> Option<CommandOutcome> {
     Some(outcome)
 }
 
+// Stock also displays usage-only keys. Only an exact, argument-free dialog
+// can open from such a key. Saved document and external action checks stay separate.
+fn dialog_for(row: &FrequentRow) -> Option<DialogRoute> {
+    if row.wire != row.action.action { return None; }
+    DialogRoute::classify(&row.action)
+}
+
+enum CheckedCommand {
+    Query(CommandOutcome),
+    Dialog(DialogRoute),
+}
+
 fn row_current(row: &FrequentRow, count: usize, usage: &HashMap<String, u32>, actions: &[Action]) -> bool {
     project(count, usage, actions).get(row.index) == Some(row)
 }
@@ -146,9 +159,13 @@ impl Origin {
         Ok(())
     }
 
-    fn durable_query(&self, expected: &[Action]) -> anyhow::Result<CommandOutcome> {
+    fn durable_command(&self, expected: &[Action]) -> anyhow::Result<CheckedCommand> {
         self.check_durable_row(expected)?;
-        query_for(&self.row.action).ok_or_else(|| anyhow::anyhow!("Frequent command is no longer available."))
+        if let Some(route) = dialog_for(&self.row) {
+            return Ok(CheckedCommand::Dialog(route));
+        }
+        query_for(&self.row.action).map(CheckedCommand::Query)
+            .ok_or_else(|| anyhow::anyhow!("Frequent command is no longer available."))
     }
 
     pub(super) fn durable_document(
@@ -285,10 +302,11 @@ impl RootWindow {
         let metrics = appearance::current(cx).metrics;
         let rows = project(config.count, &self.search_catalog.usage, &self.search_catalog.canonical_saved);
         let mut card = div().id("dashboard-frequent-commands").flex().flex_col().items_start()
-            .gap(px(metrics.item_spacing_y)).min_w_0();
+            .gap(px(metrics.item_spacing_y)).min_w_0().child(Label::new("Frequent commands"));
         for row in rows {
             let label = row.action.label.clone();
             let supported = query_for(&row.action).is_some() || saved_document_for_row(&row).is_some()
+                || dialog_for(&row).is_some_and(|route| route.enabled(self))
                 || available_command(&row, &self.search_catalog.verified_folders).is_some();
             let origin = Origin {
                 source: self.dashboard_source.clone(),
@@ -329,9 +347,11 @@ impl RootWindow {
             self.start_dashboard_frequent_saved(command, origin, window, cx);
             return;
         }
-        if query_for(&origin.row.action).is_none() {
+        let dialog = dialog_for(&origin.row);
+        if !dialog.is_some_and(|route| route.enabled(self)) && query_for(&origin.row.action).is_none() {
             return;
         }
+        let request = Request::begin(self, cx);
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let focus_lease = Arc::new(AtomicBool::new(true));
@@ -342,7 +362,7 @@ impl RootWindow {
         let host = window.window_handle();
         let expected = self.search_catalog.canonical_saved.clone();
         let reviewed = origin.clone();
-        let work = cx.background_executor().spawn(async move { reviewed.durable_query(&expected) });
+        let work = cx.background_executor().spawn(async move { reviewed.durable_command(&expected) });
         cx.spawn(async move |root, cx| {
             let _focus_guard = focus_guard;
             let outcome = work.await;
@@ -353,8 +373,21 @@ impl RootWindow {
                 {
                     return;
                 }
+                let Some(issued_query) = request.current_query(root, window, cx) else { return; };
                 match outcome {
-                    Ok(outcome) => {
+                    Ok(CheckedCommand::Dialog(route)) => {
+                        if dialog != Some(route) || !route.enabled(root) { return; }
+                        if let Some(label) = route.search_label(origin.action()) {
+                            if !root.publish_dashboard_dialog_label(issued_query, label, origin.revision, window, cx)
+                                || !Arc::ptr_eq(&origin.source, &root.dashboard_source)
+                                || !origin.layout_current() || !route.enabled(root)
+                                || origin.catalog_revision != root.search_catalog.canonical_revision
+                                || !row_current(&origin.row, origin.count, &root.search_catalog.usage, &root.search_catalog.canonical_saved)
+                            { return; }
+                        }
+                        route.dispatch(root, window, cx);
+                    }
+                    Ok(CheckedCommand::Query(outcome)) => {
                         let _ = root.apply_query_set_outcome(outcome, permit, window, cx);
                     }
                     Err(error) => {
@@ -634,6 +667,24 @@ mod tests {
             let usage = HashMap::from([(wire.into(), 1)]);
             let rows = project(1, &usage, &[action(wire, args), action(wire, None)]);
             assert!(saved_document_for_row(&rows[0]).is_none(), "{wire}");
+        }
+    }
+
+    #[test]
+    fn frequent_dialog_keys_never_promote_arguments_or_external_operations() {
+        for wire in ["settings:dialog", "diagram:studio", "foldersize:open", "json_utility:format"] {
+            let usage = HashMap::from([(wire.to_owned(), 7)]);
+            let fallback = project(1, &usage, &[]).remove(0);
+            assert!(super::dialog_for(&fallback).is_some());
+            let saved = project(1, &usage, &[action(wire, None)]).remove(0);
+            assert_eq!(super::dialog_for(&saved), super::dialog_for(&fallback));
+            assert!(!row_current(&fallback, 1, &usage, &[action(wire, None)]));
+            let with_args = project(1, &usage, &[action(wire, Some("payload")), action(wire, None)]).remove(0);
+            assert!(super::dialog_for(&with_args).is_none());
+        }
+        for wire in ["settings:dialog ", "query:settings", "clipboard:example", "launcher:hide", "rename:run"] {
+            let usage = HashMap::from([(wire.to_owned(), 7)]);
+            assert!(super::dialog_for(&project(1, &usage, &[])[0]).is_none());
         }
     }
 

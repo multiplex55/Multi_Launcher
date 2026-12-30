@@ -431,6 +431,7 @@ enum OpenRoute {
     Gesture(Arc<super::gesture_query::GestureOmniReceipt>),
     GestureDirect(Arc<super::gesture_query::GestureCalendarOpenReceipt>),
     Dashboard(dashboard::CalendarOpenOrigin),
+    PluginHome(dashboard::plugin_home::CalendarHomeOrigin),
     Pinned(dashboard::PinnedResultOrigin),
 }
 impl OpenRoute {
@@ -447,6 +448,7 @@ impl OpenRoute {
             Self::GestureDirect(receipt) => receipt.root_current(root, cx),
             Self::Inbox(request) => request.current(root, cx),
             Self::Dashboard(origin) => origin.current(root, cx),
+            Self::PluginHome(origin) => origin.current_without_host(root, cx),
             Self::Pinned(origin) => origin.calendar_detached_current(root),
             Self::Search { action, origin, generation } => root.launcher_results.query == query
                 && (*generation == root.launcher_results.generation || matches!(origin, LauncherResultOrigin::Omni(_)))
@@ -1106,6 +1108,11 @@ impl CalendarView {
         {
             return;
         }
+        if let OpenRoute::PluginHome(origin) = &receipt.route
+            && !origin.current_without_host(root, cx)
+        {
+            return;
+        }
         if let OpenRoute::Pinned(origin) = &receipt.route
             && (!origin.calendar_source_current() || if self.popout {
                 !origin.calendar_detached_current(root)
@@ -1199,6 +1206,11 @@ impl CalendarView {
         {
             return;
         }
+        if let OpenRoute::PluginHome(origin) = &receipt.route
+            && !origin.source_current(&snapshot)
+        {
+            return;
+        }
         if let OpenRoute::Pinned(origin) = &receipt.route
             && (!snapshot.actionable || !origin.calendar_source_current())
         {
@@ -1228,6 +1240,7 @@ impl CalendarView {
         let requested_view = match &receipt.route {
             OpenRoute::Search { action, origin: LauncherResultOrigin::Provider(name), .. }
                 if name == "calendar" => requested_view_toast(action),
+            OpenRoute::PluginHome(origin) => requested_view_toast(origin.action()),
             _ => None,
         };
         self.opening_worker = Some(lease.clone());
@@ -1241,6 +1254,7 @@ impl CalendarView {
                 lease.load(Ordering::Acquire)
                     && match &receipt.route {
                         OpenRoute::Dashboard(origin) => origin.source_current(&snapshot),
+                        OpenRoute::PluginHome(origin) => origin.source_current(&snapshot),
                         OpenRoute::Pinned(origin) => origin.calendar_source_current(),
                         OpenRoute::Gesture(source) => source.identity_current(),
                         OpenRoute::GestureDirect(source) => source.worker_current(&visibility),
@@ -2331,6 +2345,18 @@ impl RootWindow {
         }
     }
 
+    pub(super) fn open_plugin_home_calendar(
+        &mut self,
+        origin: dashboard::plugin_home::CalendarHomeOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if origin.current(self, window, cx) {
+            let query = self.query.read(cx).value().to_string();
+            self.mount_calendar_view(query, OpenRoute::PluginHome(origin), None, window, cx);
+        }
+    }
+
     pub(super) fn open_pinned_calendar(
         &mut self,
         origin: dashboard::PinnedResultOrigin,
@@ -2359,6 +2385,7 @@ impl RootWindow {
         {
             return;
         }
+        if let OpenRoute::PluginHome(origin) = &route && !origin.current(self, window, cx) { return; }
         if let Some(child) = self.calendar_child_host.view.clone()
             && child.read(cx).is_attached_root(self) {
             if let OpenRoute::Pinned(origin) = &route && !origin.current(self, window, cx) { return; }

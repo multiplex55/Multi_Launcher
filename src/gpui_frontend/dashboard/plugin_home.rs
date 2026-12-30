@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 fn retained_search_supported(name: &str) -> bool {
     matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
         | "asciiart" | "base_convert" | "unit_convert" | "convert_panel"
-        | "notes" | "folders" | "bookmarks" | "todo" | "calculator" | "date_arithmetic"
+        | "notes" | "folders" | "bookmarks" | "todo" | "calendar" | "calculator" | "date_arithmetic"
         | "qr" | "random") || dialog_provider(name).is_some()
 }
 
@@ -64,6 +64,8 @@ fn search_rows(
         "calculator" if !query.eq_ignore_ascii_case("calc pad") => Ok(Vec::new()),
         "random" if query.eq_ignore_ascii_case("password") => Ok(password_opener().search(query)),
         "random" => Ok(Vec::new()),
+        "calendar" if calendar_open_view(query).is_some() => Ok(search_providers::CalendarBare.search(query)),
+        "calendar" => Ok(Vec::new()),
         // Relative dates are supplied by the HomePage publication. The only
         // date row that may be reprojected here is the constant Studio opener.
         "date_arithmetic" if query.eq_ignore_ascii_case("date studio") =>
@@ -197,6 +199,7 @@ enum TileAction {
     DateStudio,
     Qr,
     Password,
+    Calendar,
 }
 
 impl TileAction {
@@ -237,6 +240,30 @@ fn utility_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&Hash
                 .iter().any(|(provider, row)| provider == name && row == action) => Some(TileAction::Password),
         _ => None,
     }
+}
+
+fn calendar_open_view(query: &str) -> Option<&'static str> {
+    let mut words = query.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("cal") { return None; }
+    let view = match words.next() {
+        None => "default",
+        Some(word) if word.eq_ignore_ascii_case("day") => "day",
+        Some(word) if word.eq_ignore_ascii_case("week") => "week",
+        Some(word) if word.eq_ignore_ascii_case("month") => "month",
+        _ => return None,
+    };
+    words.next().is_none().then_some(view)
+}
+
+// Other Calendar rows may search, mutate data, or depend on the current date.
+fn calendar_home_row(name: &str, seed: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    use multi_launcher::commands::CalendarCommand;
+    let (query, _) = multi_launcher::common::query::split_action_filters(seed);
+    let Some(expected) = calendar_open_view(&query) else { return false; };
+    name == "calendar" && action.args.is_none()
+        && matches!(parse_action(action), Ok(Command::Calendar(CalendarCommand::Open { view })) if view == expected)
+        && super::super::calendar_view::current_provider(seed, action, enabled, caps)
 }
 
 // Command Help deliberately omits the Dashboard and Theme dialogs. Plugin
@@ -292,6 +319,9 @@ fn tile_action(
     mode: PluginHomeMode, name: &str, seed: Option<&str>, action: &Action,
     enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<TileAction> {
+    if mode == PluginHomeMode::Search && name == "calendar" {
+        return calendar_home_row(name, seed?, action, enabled, caps).then_some(TileAction::Calendar);
+    }
     if mode == PluginHomeMode::Search && matches!(name, "calculator" | "date_arithmetic" | "qr" | "random") {
         return utility_dialog(name, seed?, action, enabled, caps);
     }
@@ -368,6 +398,63 @@ impl Origin {
                 }
             })
         })
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct CalendarHomeOrigin {
+    origin: Origin,
+    source: Arc<super::Source>,
+    membership: Arc<std::sync::atomic::AtomicU64>,
+    membership_revision: u64,
+    settings: Arc<std::sync::atomic::AtomicU64>,
+    settings_revision: u64,
+}
+
+impl CalendarHomeOrigin {
+    fn new(root: &RootWindow, origin: Origin) -> Self {
+        Self {
+            origin,
+            source: root.dashboard_source.clone(),
+            membership: root.calendar_membership_epoch.clone(),
+            membership_revision: root.calendar_membership_epoch.load(Ordering::Acquire),
+            settings: root.favorite_effect_settings_epoch.clone(),
+            settings_revision: root.favorite_effect_settings_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    fn policy_current(&self) -> bool {
+        self.membership.load(Ordering::Acquire) == self.membership_revision
+            && self.settings.load(Ordering::Acquire) == self.settings_revision
+    }
+
+    pub(in crate::gpui_frontend) fn action(&self) -> &Action { &self.origin.action }
+
+    // Safe on the Calendar worker. The layout and both policy epochs must
+    // still describe the opener admitted on the Dashboard.
+    pub(in crate::gpui_frontend) fn source_current(&self, snapshot: &Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>) -> bool {
+        snapshot.actionable && self.origin.claimed.load(Ordering::Acquire) && self.policy_current()
+            && self.origin.mode == PluginHomeMode::Search && self.origin.index == 0
+            && self.origin.seed.as_deref().is_some_and(|seed|
+                calendar_home_row(&self.origin.provider, seed, &self.origin.action, None, None))
+            && self.source.claim(|layout| layout.generation == self.origin.generation
+                && layout.slots.iter().any(|slot| {
+                    let Widget::PluginHome { config, valid: true } = &slot.widget else { return false; };
+                    slot.identity == self.origin.slot && config.mode == PluginHomeMode::Search
+                        && config.query_seed == self.origin.seed
+                        && config.plugin.as_deref().is_none_or(|name| name == "calendar")
+                }))
+    }
+
+    pub(in crate::gpui_frontend) fn current_without_host(&self, root: &RootWindow, cx: &App) -> bool {
+        self.policy_current() && Arc::ptr_eq(&self.source, &root.dashboard_source)
+            && root.dashboard_body_owned(cx) && root.dashboard_epoch == self.origin.epoch
+            && root.calendar_membership_enabled()
+            && self.origin.row_current(root)
+    }
+
+    pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        self.current_without_host(root, cx) && self.origin.current(root, window, cx)
     }
 }
 
@@ -562,6 +649,7 @@ impl RootWindow {
                         TileAction::DateStudio => root.open_date_studio(window, cx),
                         TileAction::Qr => root.open_qr_generator(None, window, cx),
                         TileAction::Password => root.open_password_generator(window, cx),
+                        TileAction::Calendar => root.open_plugin_home_calendar(CalendarHomeOrigin::new(root, origin.clone()), window, cx),
                         TileAction::Query(outcome) => {
                             if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
                                 root.launcher_search_error = Some(error);
@@ -748,6 +836,35 @@ mod tests {
         assert!(utility_dialog("date_arithmetic", "date now + 1 day", &studio, None, None).is_none());
         let password_copy = multi_launcher::plugins::random::password_copy_action(12).unwrap();
         assert!(utility_dialog("random", "password", &password_copy, None, None).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn calendar_home_accepts_only_exact_installed_view_openers() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let plugin = providers.plugins().find(|plugin| plugin.name() == "calendar").unwrap();
+        let enabled = HashSet::from(["calendar".to_owned()]);
+        let disabled = HashMap::from([("calendar".to_owned(), Vec::new())]);
+        for (seed, view) in [("cal", "default"), ("CaL day", "day"), ("cal week", "week"), ("cal month", "month")] {
+            assert_eq!(calendar_open_view(seed), Some(view));
+            let rows = search_rows(&providers, plugin, seed, 1).unwrap();
+            let row = &rows[0];
+            assert!(matches!(tile_action(PluginHomeMode::Search, "calendar", Some(seed), row, Some(&enabled), None), Some(TileAction::Calendar)));
+            assert!(!calendar_home_row("todo", seed, row, None, None));
+            assert!(!calendar_home_row("calendar", seed, row, Some(&HashSet::new()), None));
+            assert!(!calendar_home_row("calendar", seed, row, Some(&enabled), Some(&disabled)));
+            assert!(!calendar_home_row("calendar", &format!("{seed} !id:{}", row.action), row, None, None));
+            let mut forged = row.clone();
+            forged.label.push('!');
+            assert!(!calendar_home_row("calendar", seed, &forged, None, None));
+            forged = row.clone();
+            forged.args = Some("payload".into());
+            assert!(!calendar_home_row("calendar", seed, &forged, None, None));
+            assert!(!matches!(tile_action(PluginHomeMode::Commands, "calendar", Some(seed), row, None, None), Some(TileAction::Calendar)));
+        }
+        for seed in ["cal upcoming", "cal find fixture", "cal add tomorrow meeting", "cal snooze 5m", "cal today", "cal week extra"] {
+            assert!(calendar_open_view(seed).is_none());
+            assert!(search_rows(&providers, plugin, seed, 1).unwrap().is_empty());
+        }
     }
 
     fn entry(name: &str, labels: &[&str]) -> CommandHelpProvider {

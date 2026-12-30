@@ -876,6 +876,19 @@ impl FloatingWorkspace {
         })
     }
 
+    /// Share the frame's reservation with another hit region of the same mount.
+    pub fn reserved_capture(
+        &self,
+        key: FloatingWindowKey,
+        mount: MountIdentity,
+        kind: PointerKind,
+    ) -> Option<PointerCapturePayload> {
+        if !self.is_mounted(key, mount) { return None; }
+        self.reserved_captures.iter().copied().find(|reservation| {
+            reservation.window == key && reservation.mount == mount && reservation.kind == kind
+        })
+    }
+
     pub fn reserve_capture(
         &mut self,
         key: FloatingWindowKey,
@@ -2060,6 +2073,20 @@ mod tests {
         assert_eq!(workspace.mounted_order(), vec![alert]);
         assert!(workspace.raise(alert));
         assert_eq!(workspace.focused_window(), None);
+    }
+
+    #[test]
+    fn shared_reservation_is_scoped_to_the_current_mount_and_kind() {
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount(HASH_GENERATOR_WINDOW, mount(1));
+        let movement = workspace.reserve_capture(HASH_GENERATOR_WINDOW, mount(1), PointerKind::Move).unwrap();
+        let resize = workspace.reserve_capture(HASH_GENERATOR_WINDOW, mount(1), PointerKind::Resize).unwrap();
+        assert_eq!(workspace.reserved_capture(HASH_GENERATOR_WINDOW, mount(1), PointerKind::Move), Some(movement));
+        assert_eq!(workspace.reserved_capture(HASH_GENERATOR_WINDOW, mount(1), PointerKind::Resize), Some(resize));
+        assert_eq!(workspace.reserved_capture(HASH_GENERATOR_WINDOW, mount(2), PointerKind::Move), None);
+        workspace.mount(HASH_GENERATOR_WINDOW, mount(2));
+        assert_eq!(workspace.reserved_capture(HASH_GENERATOR_WINDOW, mount(1), PointerKind::Move), None);
+        assert_eq!(workspace.reserved_capture(HASH_GENERATOR_WINDOW, mount(2), PointerKind::Move), None);
     }
 
     #[test]

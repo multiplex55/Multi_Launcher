@@ -1,12 +1,42 @@
-//! Only payload-free dialog pins may enter these typed owners.
+//! Shared payload-free dialog openers for checked pinned and frequent commands.
 use super::*;
 use multi_launcher::commands::{
     JsonUtilityCommand, JsonUtilityIntent, TableUtilityCommand, XmlToolkitCommand,
 };
 use multi_launcher::table_utility::TableUtilityProfile;
 
+/// A durable lookup must not apply over a later command or provider change.
+pub(in crate::gpui_frontend::dashboard) struct Request {
+    query: String,
+    command: u64,
+    settings: u64,
+}
+
+impl Request {
+    pub(in crate::gpui_frontend::dashboard) fn begin(root: &mut RootWindow, cx: &App) -> Self {
+        root.claim_search_command_epoch();
+        Self {
+            query: root.query.read(cx).value().to_string(),
+            command: root.search_command_epoch,
+            settings: root.favorite_effect_settings_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    fn accepts(&self, command: u64, settings: u64, query: &str) -> bool {
+        self.command == command && self.settings == settings && self.query == query
+    }
+
+    pub(in crate::gpui_frontend::dashboard) fn current_query<'a>(
+        &'a self, root: &RootWindow, window: &Window, cx: &App,
+    ) -> Option<&'a str> {
+        (self.accepts(root.search_command_epoch, root.favorite_effect_settings_epoch.load(Ordering::Acquire),
+            root.query.read(cx).value().as_str()) && !window.has_active_prompt()
+            && !root.root_menu_or_dialog_open(&window.context_stack())).then_some(&self.query)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Route {
+pub(in crate::gpui_frontend::dashboard) enum Route {
     Settings,
     Help,
     Activity,
@@ -17,6 +47,10 @@ pub(super) enum Route {
     Json(JsonUtilityIntent),
     Xml,
     Convert,
+    DateStudio,
+    CalculationPad,
+    Qr,
+    Password,
     FolderSize,
     DuplicateFinder,
     BatchRename,
@@ -46,6 +80,10 @@ impl Route {
                 | "json_utility:minify"
                 | "xml:open"
                 | "convert:panel"
+                | "date:studio"
+                | "calc:pad"
+                | "qr:open"
+                | "password:generator"
                 | "foldersize:open"
                 | "dff:open"
                 | "rename:open"
@@ -56,7 +94,7 @@ impl Route {
         )
     }
 
-    fn classify(action: &Action) -> Option<Self> {
+    pub(in crate::gpui_frontend::dashboard) fn classify(action: &Action) -> Option<Self> {
         if action.args.is_some() || !Self::owns(action) {
             return None;
         }
@@ -73,6 +111,10 @@ impl Route {
             Command::JsonUtility(JsonUtilityCommand::Open { intent }) => Some(Self::Json(intent)),
             Command::XmlToolkit(XmlToolkitCommand::Open) => Some(Self::Xml),
             Command::Dialog(DialogCommand::Convert) => Some(Self::Convert),
+            Command::Dialog(DialogCommand::DateTimeStudio) => Some(Self::DateStudio),
+            Command::Dialog(DialogCommand::CalculationPad) => Some(Self::CalculationPad),
+            Command::Dialog(DialogCommand::Qr { initial_text: None }) => Some(Self::Qr),
+            Command::Dialog(DialogCommand::PasswordGenerator) => Some(Self::Password),
             Command::Dialog(DialogCommand::FolderSize) => Some(Self::FolderSize),
             Command::Dialog(DialogCommand::DuplicateFinder) => Some(Self::DuplicateFinder),
             Command::BatchRename(multi_launcher::commands::BatchRenameCommand::Open) => {
@@ -133,6 +175,10 @@ impl Route {
             Self::Json(_) => "json_utility",
             Self::Xml => "xml_toolkit",
             Self::Convert => "convert_panel",
+            Self::DateStudio => "date_arithmetic",
+            Self::CalculationPad => "calculator",
+            Self::Qr => "qr",
+            Self::Password => "random",
             Self::FolderSize => "folder_size",
             Self::DuplicateFinder => "duplicate_finder",
             Self::BatchRename => "batch_rename",
@@ -155,7 +201,7 @@ impl Route {
             && multi_launcher::settings::provider_search_capability_enabled(caps, self.provider())
     }
 
-    pub(super) fn enabled(self, root: &RootWindow) -> bool {
+    pub(in crate::gpui_frontend::dashboard) fn enabled(self, root: &RootWindow) -> bool {
         let membership = plugin_editor::effective_membership(
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
@@ -172,19 +218,23 @@ impl Route {
                 == 1
     }
 
-    fn search_label(self, action: &Action) -> Option<&str> {
+    pub(in crate::gpui_frontend::dashboard) fn search_label(self, action: &Action) -> Option<&str> {
         match self {
             Self::Settings
             | Self::Help
             | Self::Activity
             | Self::Table(_)
             | Self::Convert
+            | Self::Password
             | Self::FolderSize
             | Self::DuplicateFinder
             | Self::SearchReplace => Some(&action.label),
             Self::Markdown
             | Self::Diagram
             | Self::Regex
+            | Self::CalculationPad
+            | Self::DateStudio
+            | Self::Qr
             | Self::BatchRename
             | Self::Json(_)
             | Self::Xml => None,
@@ -217,7 +267,17 @@ impl Route {
                 return;
             }
         }
-        let epoch = root.claim_search_command_epoch();
+        self.dispatch(root, window, cx);
+    }
+
+    // The owning card must validate its painted row and any label publication first.
+    pub(in crate::gpui_frontend::dashboard) fn dispatch(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) {
+        let epoch = root.search_command_epoch;
         match self {
             Self::Settings => root.open_settings_from_result(epoch, window, cx),
             Self::Help => root.open_command_help(window, cx, CommandHelpOpenOrigin::Search, None),
@@ -234,6 +294,10 @@ impl Route {
             Self::Json(intent) => root.open_json_utility(intent, window.focused(cx), window, cx),
             Self::Xml => root.open_xml_toolkit(window, cx),
             Self::Convert => root.open_convert_panel(window, cx),
+            Self::DateStudio => root.open_date_studio(window, cx),
+            Self::CalculationPad => root.open_calculation_pad(window, cx),
+            Self::Qr => root.open_qr_generator(None, window, cx),
+            Self::Password => root.open_password_generator(window, cx),
             Self::FolderSize => root.open_folder_size(window, cx),
             Self::DuplicateFinder => root.open_duplicate_finder(window, cx),
             Self::BatchRename => root.open_batch_rename_view(window, cx),
@@ -259,6 +323,18 @@ mod tests {
             action: wire.into(),
             args: None,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn later_requests_reject_older_completions_even_with_identical_query_and_focus() {
+        let request = |command, settings| Request { command, settings, query: String::new() };
+        let first = request(8, 4);
+        let second = request(9, 4);
+        let arrival = [second, first];
+        assert!(arrival[0].accepts(9, 4, ""));
+        assert!(!arrival[1].accepts(9, 4, ""));
+        assert!(!arrival[0].accepts(9, 5, ""));
+        assert!(!arrival[0].accepts(9, 4, "changed"));
     }
 
     #[::core::prelude::v1::test]
@@ -327,15 +403,23 @@ mod tests {
             (Route::Json(JsonUtilityIntent::Minify), "json minify", false),
             (Route::Xml, "xml", false),
             (Route::Convert, "conv", true),
+            (Route::DateStudio, "date studio", false),
+            (Route::CalculationPad, "calc pad", false),
+            (Route::Qr, "qr", false),
+            (Route::Password, "password", true),
         ] {
             let plugin = providers
                 .plugins()
                 .find(|p| p.name() == route.provider())
                 .unwrap();
-            let action = providers
-                .retained_projection(plugin, seed)
-                .unwrap()
-                .remove(0);
+            // The date provider's general projection is time-dependent. Only
+            // its constant Studio opener is used as a fixture here.
+            let action = if route == Route::DateStudio {
+                plugin.search(seed)
+            } else {
+                providers.retained_projection(plugin, seed).unwrap()
+            }
+            .remove(0);
             assert_eq!(Route::classify(&action), Some(route));
             let lookup = ActionIdLookup::default();
             let mut favorites = vec![FavEntry {
@@ -370,6 +454,11 @@ mod tests {
             "json_utility:format:{}",
             "xml:open:input",
             "convert:panel ",
+            "password:copy:16",
+            "password:generator ",
+            "qr:open:sample",
+            "calc:pad:1+2",
+            "date:studio:today",
         ] {
             assert_eq!(Route::classify(&pin(wire)), None);
         }

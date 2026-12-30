@@ -1,6 +1,6 @@
 //! Ordered projection and checked activation for the Pinned Commands card.
 use super::*;
-mod dialogs;
+pub(super) mod dialogs;
 mod saved_pin;
 pub(in crate::gpui_frontend) use saved_pin::SavedPinOrigin;
 use crate::gpui_frontend::scoped_jump::{self, ScopedJump};
@@ -1046,7 +1046,7 @@ impl RootWindow {
             lease.store(false, Ordering::Release);
         });
         let host = window.window_handle();
-        let issued_query = self.query.read(cx).value();
+        let request = dialogs::Request::begin(self, cx);
         let expected_actions = self.search_catalog.canonical_saved.clone();
         let reviewed = origin.clone();
         let work = cx.background_executor().spawn(async move {
@@ -1072,12 +1072,12 @@ impl RootWindow {
                 {
                     return;
                 }
+                let Some(issued_query) = request.current_query(root, window, cx) else { return; };
                 match outcome {
                     Ok(CheckedPin::Dialog(route)) => {
-                        if !window.has_active_prompt()
-                            && matches!(origin.activation(root), Some(PinActivation::Dialog(current)) if current == route)
+                        if matches!(origin.activation(root), Some(PinActivation::Dialog(current)) if current == route)
                         {
-                            route.open(&origin, issued_query.as_str(), root, window, cx);
+                            route.open(&origin, issued_query, root, window, cx);
                         }
                     }
                     Ok(CheckedPin::Query(outcome)) => {
