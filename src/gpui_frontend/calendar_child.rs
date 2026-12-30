@@ -136,12 +136,23 @@ impl CalendarChild {
         self.open && !self.popout && self.mount.is_current() && self.host.window_id() == id
     }
     pub(super) fn close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = self.parent.upgrade() else { return; };
+        if parent.read(cx).child_close_blocked() { return; }
+        let lease = parent.read(cx).child_close_lease().cloned();
+        self.close_request_for(lease, window, cx);
+    }
+
+    fn close_request_for(&mut self, lease: Option<Arc<AtomicBool>>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.upgrade() else { return; };
         if !self.current(root.read(cx), window, cx, self.kind) { return; }
         let parent = self.parent.clone();
         let mount = self.mount.clone();
         window.defer(cx, move |window, app| {
-            if mount.is_current() { let _ = parent.update(app, |parent, cx| parent.close_child(window, cx)); }
+            if mount.is_current() {
+                let _ = parent.update(app, |parent, cx| {
+                    if parent.child_close_lease_current(lease.as_ref()) { parent.close_child(window, cx); }
+                });
+            }
         });
     }
 }
@@ -268,10 +279,14 @@ impl RootWindow {
             || context_stack_has_primary(&window.context_stack(), "PopupMenu") { return false; }
         if !held {
             self.pane_escape_latched = true;
+            if child.close_blocked(cx) { return true; }
             let mount = child.mount.clone();
+            let lease = child.parent.upgrade().and_then(|parent| parent.read(cx).child_close_lease().cloned());
             let view = view.downgrade();
             window.defer(cx, move |window, app| {
-                let _ = view.update(app, |view, cx| { if mount.is_current() && mount.matches(&view.mount) { view.close_request(window, cx); } });
+                let _ = view.update(app, |view, cx| { if mount.is_current() && mount.matches(&view.mount) {
+                    view.close_request_for(lease, window, cx);
+                } });
             });
         }
         true

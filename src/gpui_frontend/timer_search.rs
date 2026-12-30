@@ -85,6 +85,69 @@ pub(super) fn current_occurrence(session: &TimerSession, occurrence: Occurrence)
     occurrence_index(&session.try_rows()?, occurrence)
 }
 
+/// A Show result retained by an action sheet. The session and occurrence both
+/// have to remain current for any secondary action.
+#[derive(Clone)]
+pub(super) struct SheetTarget {
+    pub(super) session: Arc<TimerSession>,
+    pub(super) occurrence: Occurrence,
+    pub(super) entry: SearchRow,
+}
+
+impl SheetTarget {
+    pub(super) fn membership_current(&self, root: &RootWindow) -> bool {
+        !root.plugin_membership_uncertain
+            && !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "timer")
+            && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            && root.timer_session.as_ref().is_some_and(|session| Arc::ptr_eq(session, &self.session))
+    }
+
+    /// Only a changing countdown label may differ from the captured Show row.
+    pub(super) fn matches_result(&self, result: &LauncherSearchResult) -> bool {
+        sheet_result_matches(&self.entry, self.occurrence, result)
+    }
+
+    // A busy session cannot prove that the visible row changed. Keep the
+    // presentation until the next publication, while action admission still
+    // requires the strict current() check and the owner's locked mutation.
+    pub(super) fn presentation_current(&self, root: &RootWindow, query: &str) -> bool {
+        if !self.membership_current(root) { return false; }
+        let Some(rows) = self.session.try_rows() else { return true; };
+        let Some(index) = occurrence_index(&rows, self.occurrence) else { return false; };
+        project(query, std::slice::from_ref(&rows[index])).iter().any(|row| self.entry.matches_live(row))
+    }
+
+    pub(super) fn capture(
+        root: &RootWindow, result: &LauncherSearchResult, query: &str,
+        generation: u64, index: usize, cx: &App,
+    ) -> Option<Self> {
+        let LauncherResultOrigin::TimerMutation(entry) = &result.origin else { return None; };
+        let (occurrence, _) = entry.show_command()?;
+        let session = root.timer_session.clone()?;
+        let target = Self { session, occurrence, entry: entry.clone() };
+        target.current(root, query, generation, index, cx).then_some(target)
+    }
+
+    pub(super) fn current(
+        &self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App,
+    ) -> bool {
+        let Some(result) = root.launcher_results.resolve_result(generation, index, query) else { return false; };
+        let LauncherResultOrigin::TimerMutation(entry) = &result.origin else { return false; };
+        self.membership_current(root)
+            && self.entry.show_command().is_some_and(|(exact, _)| exact == self.occurrence)
+            && self.matches_result(&result)
+            && root.timer_search_selection_current(entry, query, generation, index, cx)
+            && current_occurrence(&self.session, self.occurrence).is_some()
+    }
+}
+
+fn sheet_result_matches(captured: &SearchRow, occurrence: Occurrence, result: &LauncherSearchResult) -> bool {
+    let LauncherResultOrigin::TimerMutation(entry) = &result.origin else { return false; };
+    result.action == entry.action
+        && entry.show_command().is_some_and(|(exact, _)| exact == occurrence)
+        && captured.matches_live(entry)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SearchRow {
     pub action: Action,
@@ -205,6 +268,19 @@ pub(super) fn designer_requires_owner(query: &str) -> bool { search_request(quer
 pub(super) fn bare_query(query: &str) -> bool {
     let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
     !search_providers::TimerBare.search(&filtered).is_empty()
+}
+
+#[cfg(test)]
+pub(super) fn sheet_countdown_fixture() -> LauncherSearchResult {
+    let timer = TimerRow {
+        id: 7, generation: 3, kind: TimerKind::Countdown, paused: false,
+        label: "Parity".into(), remaining: std::time::Duration::from_secs(20), start_ts: 1,
+    };
+    let entry = project("timer list", &[timer]).remove(0);
+    LauncherSearchResult {
+        action: entry.action.clone(), origin: LauncherResultOrigin::TimerMutation(entry),
+        display_label: None, hide_description: false,
+    }
 }
 
 fn project(raw: &str, rows: &[TimerRow]) -> Vec<SearchRow> {
@@ -619,6 +695,48 @@ mod tests {
             remaining: Duration::from_secs(20),
             start_ts: 1,
         }
+    }
+
+    #[test]
+    fn sheet_timer_occurrence_rejects_replacement_state_and_duplicate_ids() {
+        let original = row(7, 3, TimerKind::Countdown, false);
+        let expected = super::Occurrence::from(&original);
+        assert_eq!(super::occurrence_index(std::slice::from_ref(&original), expected), Some(0));
+        for replacement in [
+            row(7, 4, TimerKind::Countdown, false),
+            row(7, 3, TimerKind::Countdown, true),
+            row(7, 3, TimerKind::Alarm, false),
+            row(8, 3, TimerKind::Countdown, false),
+        ] {
+            assert_eq!(super::occurrence_index(&[replacement], expected), None);
+        }
+        assert_eq!(super::occurrence_index(&[original, row(7, 3, TimerKind::Countdown, false)], expected), None);
+    }
+
+    #[test]
+    fn sheet_timer_rebind_accepts_only_the_same_countdown_occurrence() {
+        let original = row(7, 3, TimerKind::Countdown, false);
+        let captured = project("timer list", std::slice::from_ref(&original)).remove(0);
+        let occurrence = super::Occurrence::from(&original);
+        let result = |timer: &TimerRow| {
+            let entry = project("timer list", std::slice::from_ref(timer)).remove(0);
+            LauncherSearchResult { action: entry.action.clone(), origin: LauncherResultOrigin::TimerMutation(entry),
+                display_label: None, hide_description: false }
+        };
+        let tick = TimerRow { remaining: Duration::from_secs(19), ..original.clone() };
+        assert!(super::sheet_result_matches(&captured, occurrence, &result(&tick)));
+        for changed in [
+            row(7, 4, TimerKind::Countdown, false), row(7, 3, TimerKind::Countdown, true),
+            row(7, 3, TimerKind::Alarm, false), row(8, 3, TimerKind::Countdown, false),
+            TimerRow { label: "renamed".into(), ..original.clone() },
+        ] {
+            assert!(!super::sheet_result_matches(&captured, occurrence, &result(&changed)));
+        }
+        let mut forged = result(&tick);
+        forged.action.label.push('!');
+        assert!(!super::sheet_result_matches(&captured, occurrence, &forged));
+        forged.origin = LauncherResultOrigin::Saved;
+        assert!(!super::sheet_result_matches(&captured, occurrence, &forged));
     }
 
     #[test]

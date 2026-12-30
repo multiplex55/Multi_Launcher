@@ -927,7 +927,7 @@ mod tests {
             DiffView::new(mount, owner, receipt, WeakEntity::new_invalid(),
                 std::rc::Rc::new(std::cell::Cell::new(false)), DiffConfigV1::default(), window, cx)
         });
-        handle.update(&mut app, |view, _, cx| {
+        let widths = handle.update(&mut app, |view, _, cx| {
             let id = view.workspace.adopt_prepared_paths(prepared);
             let DomainView::FolderCompare(state) = &view.workspace.current_view.view else {
                 panic!("expected folder comparison");
@@ -936,6 +936,7 @@ mod tests {
                 LoadedFolder::new(state), Some(roots), None, cx.focus_handle(),
             ));
             cx.notify();
+            state.column_widths.validated().as_array()
         }).unwrap();
         let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
         visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -949,6 +950,15 @@ mod tests {
             let row = visual.debug_bounds(row).unwrap();
             assert!(row.top() >= header.bottom() && row.bottom() <= viewport.bottom());
         }
+        // These short root-level names have no indentation or disclosure.
+        // Their click targets must cover the path columns, not just the text.
+        let row = visual.debug_bounds("diff-folder-row-0").unwrap();
+        let left = visual.debug_bounds("diff-folder-left-path-0").unwrap();
+        let right = visual.debug_bounds("diff-folder-right-path-0").unwrap();
+        assert_eq!(left.left(), row.left());
+        assert_eq!(left.size.width, px(widths[0]));
+        assert_eq!(right.left(), row.left() + px(widths[..4].iter().sum::<f32>() + 4.0 * 8.0));
+        assert_eq!(right.size.width, px(widths[4]));
     }
 
     #[test]
@@ -1796,6 +1806,8 @@ pub(super) fn render(
                     let action_owner = owner.downgrade();
                     let directory = row.directory;
                     let right_select = Button::new(("diff-folder-right-entry", index)).label(right_path)
+                        .w_full().min_w(px(0.0))
+                        .debug_selector(|| format!("diff-folder-right-path-{index}"))
                         .small().tab_stop(true).selected(selected).on_click(move |event, window, app| {
                             let modifiers = event.modifiers();
                             let gesture = if modifiers.shift { SelectionGesture::Range }
@@ -1860,6 +1872,7 @@ pub(super) fn render(
                             .items_center()
                             .gap(px(8.0))
                             .child(table::cell(widths[0], div()
+                                    .w_full()
                                     .min_w(px(0.0))
                                     .flex()
                                     .items_center()
@@ -1868,6 +1881,9 @@ pub(super) fn render(
                                     .child(
                                         Button::new(("diff-folder-entry", index))
                                             .label(label)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .debug_selector(|| format!("diff-folder-left-path-{index}"))
                                             .small()
                                             .tab_stop(true)
                                             .selected(selected)

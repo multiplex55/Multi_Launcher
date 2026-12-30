@@ -4,6 +4,183 @@ use multi_launcher::gui::action_sheet::ActionSheetChoices;
 use multi_launcher::history::{self, HistoryPin};
 use multi_launcher::universal_actions::{PinCapability, UniversalAction};
 
+#[derive(Clone)]
+pub(super) enum SheetTimerWatch {
+    Timer(timer_search::SheetTarget),
+    Stopwatch(stopwatch_search::SheetTarget),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum SheetTimerWatchOperation {
+    Timer(multi_launcher::commands::TimerCommand),
+    Stopwatch(multi_launcher::commands::TimerCommand),
+    CopyStopwatch,
+}
+
+impl SheetTimerWatch {
+    fn capture(root: &RootWindow, result: &LauncherSearchResult, query: &str,
+        generation: u64, index: usize, cx: &App) -> Option<Self>
+    {
+        let target = timer_search::SheetTarget::capture(root, result, query, generation, index, cx).map(Self::Timer)
+            .or_else(|| stopwatch_search::SheetTarget::capture(root, result, query, generation, index, cx).map(Self::Stopwatch))?;
+        target.current(root, query, generation, index, cx).then_some(target)
+    }
+
+    pub(super) fn current(&self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App) -> bool {
+        if !unique_sheet_row(&root.launcher_results, |result| self.matches_result(result))
+            .is_some_and(|(row, _)| row == index)
+        {
+            return false;
+        }
+        match self {
+            Self::Timer(target) => target.current(root, query, generation, index, cx),
+            Self::Stopwatch(target) => target.current(root, query, generation, index, cx),
+        }
+    }
+
+    fn matches_result(&self, result: &LauncherSearchResult) -> bool {
+        match self {
+            Self::Timer(target) => target.matches_result(result),
+            Self::Stopwatch(target) => target.matches_result(result),
+        }
+    }
+
+    pub(super) fn membership_current(&self, root: &RootWindow) -> bool {
+        match self {
+            Self::Timer(target) => target.membership_current(root),
+            Self::Stopwatch(target) => target.membership_current(root),
+        }
+    }
+
+    fn presentation_current(&self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App) -> bool {
+        let Some((row, _)) = unique_sheet_row(&root.launcher_results, |result| self.matches_result(result)) else { return false; };
+        if row != index || root.launcher_results.resolve_result(generation, index, query).is_none() { return false; }
+        match self {
+            Self::Timer(target) => target.presentation_current(root, query),
+            Self::Stopwatch(target) => target.current(root, query, generation, index, cx),
+        }
+    }
+
+    fn captured_action(&self) -> &Action {
+        match self {
+            Self::Timer(target) => &target.entry.action,
+            Self::Stopwatch(target) => &target.entry.action,
+        }
+    }
+
+    // A command may reach deferred preflight after a clock publication.
+    pub(super) fn current_published(&self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App) -> bool {
+        if root.launcher_results.query != query { return false; }
+        if root.launcher_results.generation == generation {
+            return self.current(root, query, generation, index, cx);
+        }
+        let Some((row, _)) = unique_sheet_row(&root.launcher_results, |result| self.matches_result(result)) else { return false; };
+        self.current(root, query, root.launcher_results.generation, row, cx)
+    }
+
+    pub(super) fn operation(&self, choice: &UniversalAction) -> Option<SheetTimerWatchOperation> {
+        use multi_launcher::universal_actions::ActionTarget;
+        match self {
+            Self::Timer(target) => sheet_timer_watch_operation(
+                &ActionTarget::Timer { id: target.occurrence.id }, target.occurrence.paused, &target.entry.action, choice),
+            Self::Stopwatch(target) => sheet_timer_watch_operation(
+                &ActionTarget::Stopwatch { id: target.watch.id }, target.watch.paused, &target.entry.action, choice),
+        }
+    }
+
+    pub(super) fn action(&self, operation: &SheetTimerWatchOperation) -> Option<Action> {
+        use multi_launcher::commands::TimerCommand;
+        let (desc, verb, id) = match (self, operation) {
+            (Self::Timer(target), SheetTimerWatchOperation::Timer(command)) => match command {
+                TimerCommand::Pause(id) if *id == target.occurrence.id && !target.occurrence.paused => ("Timer", "pause", *id),
+                TimerCommand::Resume(id) if *id == target.occurrence.id && target.occurrence.paused => ("Timer", "resume", *id),
+                TimerCommand::Cancel(id) if *id == target.occurrence.id => ("Timer", "cancel", *id),
+                _ => return None,
+            },
+            (Self::Stopwatch(target), SheetTimerWatchOperation::Stopwatch(command)) => match command {
+                TimerCommand::StopwatchPause(id) if *id == target.watch.id && !target.watch.paused => ("Stopwatch", "pause", *id),
+                TimerCommand::StopwatchResume(id) if *id == target.watch.id && target.watch.paused => ("Stopwatch", "resume", *id),
+                TimerCommand::StopwatchStop(id) if *id == target.watch.id => ("Stopwatch", "stop", *id),
+                _ => return None,
+            },
+            (Self::Stopwatch(target), SheetTimerWatchOperation::CopyStopwatch) => {
+                let mut action = target.entry.action.clone();
+                action.label = "Copy Time".into();
+                return Some(action);
+            }
+            _ => return None,
+        };
+        Some(Action { label: format!("{} {desc} {id}", match verb {
+            "pause" => "Pause", "resume" => "Resume", "cancel" => "Remove", _ => "Stop",
+        }), desc: desc.into(), action: format!("{}:{verb}:{id}", desc.to_ascii_lowercase()), args: None })
+    }
+}
+
+fn unique_sheet_row(
+    results: &LauncherSearchResults, mut matches: impl FnMut(&LauncherSearchResult) -> bool,
+) -> Option<(usize, &LauncherSearchResult)> {
+    let mut matching = results.actions.iter().enumerate().filter(|(_, result)| matches(result));
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+// Generic actions also carry the captured label. Update only those that
+// explicitly refer to the verified Show action; typed mutations keep their
+// original receipt and are checked by their owner.
+fn rebind_timer_watch_operation(operation: &mut UniversalActionOperation, captured: &Action, current: &Action) {
+    let action = match operation {
+        UniversalActionOperation::InvokePrimary(action)
+        | UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action })
+        | UniversalActionOperation::UiIntent(UniversalUiIntent::PinResult { action, .. })
+        | UniversalActionOperation::UiIntent(UniversalUiIntent::ReplacePin { action, .. })
+        | UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action }) => action,
+        _ => return,
+    };
+    if action == captured { *action = current.clone(); }
+}
+
+fn sheet_timer_watch_operation(
+    target: &multi_launcher::universal_actions::ActionTarget, paused: bool, original: &Action,
+    choice: &UniversalAction,
+) -> Option<SheetTimerWatchOperation> {
+    use multi_launcher::commands::TimerCommand;
+    use multi_launcher::universal_actions::{ActionTarget, action_ids};
+    if !choice.is_available() || &choice.target != target { return None; }
+    match (target, &choice.operation) {
+        (ActionTarget::Timer { id },
+            UniversalActionOperation::Command { command: Command::Timer(command), original_action })
+            if original_action == original => {
+            let expected = if paused {
+                (action_ids::TIMER_RESUME, TimerCommand::Resume(*id))
+            } else {
+                (action_ids::TIMER_PAUSE, TimerCommand::Pause(*id))
+            };
+            if (choice.id == expected.0 && command == &expected.1)
+                || (choice.id == action_ids::TIMER_CANCEL && command == &TimerCommand::Cancel(*id)) {
+                Some(SheetTimerWatchOperation::Timer(command.clone()))
+            } else { None }
+        }
+        (ActionTarget::Stopwatch { id },
+            UniversalActionOperation::Command { command: Command::Timer(command), original_action })
+            if original_action == original => {
+            let expected = if paused {
+                (action_ids::STOPWATCH_RESUME, TimerCommand::StopwatchResume(*id))
+            } else {
+                (action_ids::STOPWATCH_PAUSE, TimerCommand::StopwatchPause(*id))
+            };
+            if (choice.id == expected.0 && command == &expected.1)
+                || (choice.id == action_ids::STOPWATCH_STOP && command == &TimerCommand::StopwatchStop(*id)) {
+                Some(SheetTimerWatchOperation::Stopwatch(command.clone()))
+            } else { None }
+        }
+        (ActionTarget::Stopwatch { id },
+            UniversalActionOperation::UiIntent(UniversalUiIntent::CopyStopwatchTime { id: copy_id }))
+            if id == copy_id && choice.id == action_ids::STOPWATCH_COPY_TIME =>
+                Some(SheetTimerWatchOperation::CopyStopwatch),
+        _ => None,
+    }
+}
+
 impl RootWindow {
     pub(super) fn queue_radial_missing(
         &mut self, binding: multi_launcher::radial::dynamic::FrozenBinding,
@@ -151,6 +328,7 @@ pub(super) struct Sheet {
     shell: Option<FocusHandle>,
     choices: ActionSheetChoices,
     window_target: Option<window_search::SheetWindow>,
+    timer_watch: Option<SheetTimerWatch>,
     close_review: Option<(UniversalAction, ActivationSource)>,
     pin: Option<HistoryPin>,
     _subscription: Subscription,
@@ -467,7 +645,16 @@ fn snapshot_matches(
     current_revision: u64,
 ) -> bool {
     revision == current_revision
-        && results.resolve_result(generation, row, query).as_ref() == Some(result)
+        && results.resolve_result(generation, row, query).is_some_and(|mut live| {
+            // Timer ticks update only the display label in the same publication.
+            // Keep the exact action, occurrence, and all other row fields bound.
+            if let LauncherResultOrigin::TimerMutation(entry) = &result.origin
+                && entry.show_command().is_some()
+            {
+                live.display_label.clone_from(&result.display_label);
+            }
+            &live == result
+        })
 }
 
 fn favorite_launch(result: &LauncherSearchResult) -> bool {
@@ -599,7 +786,7 @@ impl RootWindow {
         )
     }
 
-    fn sheet_receipt_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
+    fn sheet_owner_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
         if self.dashboard_body_owned(cx) || self.pending_search_save.blocks_result(&sheet.result) {
             return false;
         }
@@ -625,6 +812,11 @@ impl RootWindow {
             && !self.help_menu_open
             && self.context_favorite_popup.is_none()
             && self.query.read(cx).value().as_str() == sheet.query
+            && self.root_visibility.request_revision.load(Ordering::Acquire) == sheet.revision
+    }
+
+    fn sheet_receipt_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
+        self.sheet_owner_current(sheet, window, cx)
             && snapshot_matches(
                 &self.launcher_results,
                 sheet.generation,
@@ -636,6 +828,47 @@ impl RootWindow {
                     .request_revision
                     .load(Ordering::Acquire),
             )
+            && sheet.timer_watch.as_ref().is_none_or(|target| {
+                target.current(self, &sheet.query, sheet.generation, sheet.row, cx)
+            })
+    }
+
+    fn sheet_presentation_current(&self, sheet: &Sheet, window: &Window, cx: &Context<Self>) -> bool {
+        self.sheet_owner_current(sheet, window, cx)
+            && snapshot_matches(&self.launcher_results, sheet.generation, sheet.row, &sheet.query, &sheet.result,
+                sheet.revision, self.root_visibility.request_revision.load(Ordering::Acquire))
+            && sheet.timer_watch.as_ref().is_none_or(|target| {
+                target.presentation_current(self, &sheet.query, sheet.generation, sheet.row, cx)
+            })
+    }
+
+    // A clock refresh republishes the result list. Rebind only the exact
+    // retained occurrence; choices, filter, selection and confirmation stay intact.
+    fn timer_watch_sheet_rebind(
+        &self, sheet: &Sheet, window: &Window, cx: &Context<Self>,
+    ) -> Option<(u64, usize, LauncherSearchResult)> {
+        let target = sheet.timer_watch.as_ref()?;
+        if sheet.retirement_pending || sheet.generation == self.launcher_results.generation
+            || !self.sheet_owner_current(sheet, window, cx)
+            || self.launcher_results.query != sheet.query
+        {
+            return None;
+        }
+        let (row, result) = unique_sheet_row(&self.launcher_results, |result| target.matches_result(result))?;
+        if !target.presentation_current(self, &sheet.query, self.launcher_results.generation, row, cx) {
+            return None;
+        }
+        Some((self.launcher_results.generation, row, result.clone()))
+    }
+
+    fn rebind_open_timer_watch_sheet(&mut self, window: &Window, cx: &Context<Self>) {
+        let proof = self.action_sheet.as_ref().and_then(|sheet| self.timer_watch_sheet_rebind(sheet, window, cx));
+        if let Some((generation, row, result)) = proof {
+            let sheet = self.action_sheet.as_mut().unwrap();
+            sheet.generation = generation;
+            sheet.row = row;
+            sheet.result = result;
+        }
     }
 
     fn sheet_missing_scan_current(&self, sheet: &Sheet) -> bool {
@@ -674,10 +907,11 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.rebind_open_timer_watch_sheet(window, cx);
         let Some(sheet) = self.action_sheet.as_ref() else {
             return;
         };
-        if self.sheet_receipt_current(sheet, window, cx) {
+        if self.sheet_presentation_current(sheet, window, cx) {
             return;
         }
         if self.action_sheet_serial == sheet.serial {
@@ -821,6 +1055,12 @@ impl RootWindow {
         let mut target = ActionTargetResolver.resolve(action, &resolver);
         target.custom_action_index = saved_row.as_ref().map(|(_, index, _)| *index);
         let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, &query);
+        let timer_watch = SheetTimerWatch::capture(self, &result, &query, generation, row, cx);
+        match &timer_watch {
+            Some(SheetTimerWatch::Timer(target)) => context.timer_paused = Some(target.occurrence.paused),
+            Some(SheetTimerWatch::Stopwatch(target)) => context.stopwatch_paused = Some(target.watch.paused),
+            None => {}
+        }
         context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
         context.can_add_favorite = !window_provider && target.target.persistent_ref().is_some();
         let missing_saved = matches!(result.origin, LauncherResultOrigin::Missing { index: Some(_), .. })
@@ -847,6 +1087,7 @@ impl RootWindow {
         actions.retain(|choice| match &choice.operation {
             _ if let Some(target) = &window_target => target.admits(choice)
                 || target.matches_pin_choice(choice, &query, pin.is_some()),
+            _ if timer_watch.as_ref().is_some_and(|target| target.operation(choice).is_some()) => true,
             operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
                 missing_choice_allowed(&result, saved_row.as_ref(), &query, pin.is_some(), operation)
                     .is_some_and(|choice| choice.needs_editor() || missing_saved),
@@ -927,6 +1168,7 @@ impl RootWindow {
             shell: None,
             choices,
             window_target,
+            timer_watch,
             close_review: None,
             pin,
             _subscription: subscription,
@@ -953,7 +1195,12 @@ impl RootWindow {
                     .as_ref()
                     .filter(|sheet| sheet.serial == serial)
                 {
-                    if let Some(source) = sheet.close_review.as_ref().map(|(_, source)| *source) {
+                    if let Some((source, label)) = sheet.close_review.as_ref().map(|(choice, source)| {
+                        let label = if sheet.timer_watch.as_ref().is_some_and(|target| target.operation(choice).is_some()) {
+                            choice.presentation.label.clone()
+                        } else { "Close window".to_owned() };
+                        (*source, label)
+                    }) {
                         if !review_started.replace(true) {
                             review_focus.focus(window, cx);
                         }
@@ -980,7 +1227,7 @@ impl RootWindow {
                                         cx.stop_propagation();
                                     }
                                 })
-                                .child(Label::new("Close window"))
+                                .child(Label::new(label))
                                 .child(Label::new(format!("Triggered by {}", source.label()))
                                     .text_color(appearance::to_hsla(palette.primary_text).opacity(0.65)))
                                 .child(Label::new("• This action cannot be undone.")
@@ -1165,6 +1412,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.rebind_open_timer_watch_sheet(window, cx);
         let Some(sheet) = self
             .action_sheet
             .as_ref()
@@ -1210,6 +1458,10 @@ impl RootWindow {
         if !confirming && self.require_confirm_destructive
             && selected.as_ref().is_some_and(|(choice, _)| {
                 sheet.window_target.as_ref().is_some_and(|target| target.admits_secondary_close(choice))
+                    || sheet.timer_watch.as_ref().is_some_and(|target| {
+                        choice.safety == multi_launcher::universal_actions::ActionSafety::Destructive
+                            && target.operation(choice).is_some()
+                    })
             })
         {
             self.action_sheet.as_mut().unwrap().close_review = selected;
@@ -1229,6 +1481,12 @@ impl RootWindow {
         let root = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = root.update(cx, |root, cx| {
+                let mut sheet = sheet;
+                if let Some((generation, row, result)) = root.timer_watch_sheet_rebind(&sheet, window, cx) {
+                    sheet.generation = generation;
+                    sheet.row = row;
+                    sheet.result = result;
+                }
                 if root.action_sheet_serial != serial
                     || root.action_sheet.is_some()
                     || !root.sheet_receipt_current(&sheet, window, cx)
@@ -1243,6 +1501,10 @@ impl RootWindow {
                     return;
                 }
                 root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
+                let mut selected = selected;
+                if let Some(target) = &sheet.timer_watch {
+                    rebind_timer_watch_operation(&mut selected.operation, target.captured_action(), &sheet.result.action);
+                }
                 if let Some(target) = &sheet.window_target {
                     if target.admits(&selected) {
                         root.activate_sheet_window(target, &selected, sheet.row, sheet.query, source, window, cx);
@@ -1263,6 +1525,15 @@ impl RootWindow {
                         root.start_sheet_app_action(sheet, choice, window, cx);
                     }
                     return;
+                }
+                if let Some(target) = &sheet.timer_watch {
+                    if target.operation(&selected).is_some() {
+                        root.start_sheet_timer_watch(
+                            target.clone(), selected, sheet.query.clone(), sheet.generation, sheet.row,
+                            source, window, cx,
+                        );
+                        return;
+                    }
                 }
                 match selected.operation {
                     UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => {
@@ -1610,6 +1881,87 @@ mod tests {
         ResolvedQueryResultsLayout,
     };
     use super::{APP_EDIT_CONFLICT, alias_origin_matches, clear_sheet_edit_error, primary_allowed, saved_repair_matches, saved_row_receipt, sheet_key_owned, snapshot_matches};
+
+    #[test]
+    fn timer_watch_rebind_requires_one_published_target() {
+        let result = |wire: &str| LauncherSearchResult {
+            action: Action { label: "Fixture".into(), desc: "Timer".into(), action: wire.into(), args: None },
+            origin: LauncherResultOrigin::Saved, display_label: None, hide_description: false,
+        };
+        let mut results = LauncherSearchResults::default();
+        results.actions = vec![result("timer:show:8"), result("timer:show:7")];
+        let matches = |row: &LauncherSearchResult| row.action.action == "timer:show:7";
+        assert_eq!(super::unique_sheet_row(&results, matches).map(|(index, _)| index), Some(1));
+        results.actions.push(result("timer:show:7"));
+        assert!(super::unique_sheet_row(&results, matches).is_none());
+        results.actions.clear();
+        assert!(super::unique_sheet_row(&results, matches).is_none());
+    }
+
+    #[test]
+    fn timer_watch_rebind_updates_only_the_captured_generic_action() {
+        use super::{UniversalActionOperation as Op, UniversalUiIntent as Intent, rebind_timer_watch_operation};
+        let captured = Action { label: "Sprint (00:00:05.00)".into(), desc: "Stopwatch".into(),
+            action: "stopwatch:show:7".into(), args: None };
+        let current = Action { label: "Sprint (00:00:06.00)".into(), ..captured.clone() };
+        let other = Action { action: "stopwatch:show:8".into(), ..captured.clone() };
+        let mut primary = Op::InvokePrimary(captured.clone());
+        rebind_timer_watch_operation(&mut primary, &captured, &current);
+        assert_eq!(primary, Op::InvokePrimary(current.clone()));
+        let mut favorite = Op::UiIntent(Intent::AddFavorite { action: captured.clone() });
+        rebind_timer_watch_operation(&mut favorite, &captured, &current);
+        assert_eq!(favorite, Op::UiIntent(Intent::AddFavorite { action: current }));
+        let mut foreign = Op::InvokePrimary(other.clone());
+        rebind_timer_watch_operation(&mut foreign, &captured, &captured);
+        assert_eq!(foreign, Op::InvokePrimary(other));
+    }
+
+    #[test]
+    fn timer_watch_sheet_only_accepts_matching_available_actions_and_state() {
+        use super::{SheetTimerWatchOperation, sheet_timer_watch_operation};
+        use multi_launcher::commands::TimerCommand;
+        use multi_launcher::universal_actions::{
+            ActionResolutionContext, ActionSurface, ActionTarget, ResolvedActionTarget, UniversalActionRegistry, action_ids,
+        };
+        for (target, desc, wire, pause, resume, destructive) in [
+            (ActionTarget::Timer { id: 7 }, "Timer", "timer:show:7",
+                action_ids::TIMER_PAUSE, action_ids::TIMER_RESUME, action_ids::TIMER_CANCEL),
+            (ActionTarget::Stopwatch { id: 7 }, "Stopwatch", "stopwatch:show:7",
+                action_ids::STOPWATCH_PAUSE, action_ids::STOPWATCH_RESUME, action_ids::STOPWATCH_STOP),
+        ] {
+            let original = Action { label: "Fixture".into(), desc: desc.into(), action: wire.into(), args: None };
+            let resolved = ResolvedActionTarget { target: target.clone(), selected_action: original.clone(), custom_action_index: None };
+            for paused in [false, true] {
+                let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, "fixture");
+                context.timer_paused = Some(paused);
+                context.stopwatch_paused = Some(paused);
+                let choices = UniversalActionRegistry.resolve(&resolved, &context);
+                for choice in &choices {
+                    let operation = sheet_timer_watch_operation(&target, paused, &original, choice);
+                    if choice.id == pause {
+                        assert_eq!(operation.is_some(), !paused);
+                    } else if choice.id == resume {
+                        assert_eq!(operation.is_some(), paused);
+                    } else if choice.id == destructive || choice.id == action_ids::STOPWATCH_COPY_TIME {
+                        assert!(operation.is_some());
+                    }
+                    let mut wrong = choice.clone();
+                    wrong.target = ActionTarget::Timer { id: 99 };
+                    assert!(sheet_timer_watch_operation(&target, paused, &original, &wrong).is_none());
+                    let mut changed = original.clone();
+                    changed.action.push('0');
+                    if !matches!(operation, Some(SheetTimerWatchOperation::CopyStopwatch)) {
+                        assert!(sheet_timer_watch_operation(&target, paused, &changed, choice).is_none());
+                    }
+                }
+                let cancel = choices.iter().find(|choice| choice.id == destructive).unwrap();
+                assert_eq!(cancel.safety, multi_launcher::universal_actions::ActionSafety::Destructive);
+                assert!(matches!(sheet_timer_watch_operation(&target, paused, &original, cancel),
+                    Some(SheetTimerWatchOperation::Timer(TimerCommand::Cancel(7)))
+                        | Some(SheetTimerWatchOperation::Stopwatch(TimerCommand::StopwatchStop(7)))));
+            }
+        }
+    }
 
     #[test]
     fn omni_remove_choices_require_exact_kind_and_literal_target() {
@@ -2133,6 +2485,21 @@ mod tests {
         let action = Action { label: "Meeting".into(), desc: "Calendar".into(), action: "calendar:jump:2026-09-06".into(), args: None };
         let result = LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::CalendarJump { serial: 1, index: 0 }, display_label: None, hide_description: false };
         assert!(!primary_allowed(&result, &action, false, &[]));
+    }
+
+    #[test]
+    fn sheet_timer_tick_keeps_the_same_publication_but_rejects_payload_changes() {
+        let result = super::timer_search::sheet_countdown_fixture();
+        let mut results = LauncherSearchResults::default();
+        results.replace_test_actions("timer list".into(), vec![result.action.clone()],
+            ResolvedQueryResultsLayout::new(false, 1), 1);
+        let generation = results.generation;
+        results.actions[0] = result.clone();
+        results.actions[0].display_label = Some("Parity (00:00:19 left)".into());
+        assert!(snapshot_matches(&results, generation, 0, "timer list", &result, 4, 4));
+        assert!(!snapshot_matches(&results, generation, 0, "timer list", &result, 4, 5));
+        results.actions[0].action.action = "timer:show:8".into();
+        assert!(!snapshot_matches(&results, generation, 0, "timer list", &result, 4, 4));
     }
 
     #[test]

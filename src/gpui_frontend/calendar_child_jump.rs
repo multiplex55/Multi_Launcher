@@ -726,6 +726,7 @@ impl CalendarView {
         {
             self.child_jump.reset();
             let mount = self.render_child_mount.clone();
+            let lease = self.child_close_lease().cloned();
             return panel
                 .child(
                     Label::new("This calendar selection is no longer available.")
@@ -734,8 +735,11 @@ impl CalendarView {
                 .child(
                     Button::new("calendar-stale-child-close")
                         .label("Close")
+                        .disabled(self.child_close_blocked())
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if mount
+                            if !view.child_close_blocked()
+                                && view.child_close_lease_current(lease.as_ref())
+                                && mount
                                 .as_ref()
                                 .is_some_and(|m| view.child_mount_current(m, cx))
                             {

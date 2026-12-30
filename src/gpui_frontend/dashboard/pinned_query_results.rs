@@ -149,9 +149,42 @@ impl Apps {
     }
 }
 
+/// Stateless providers whose results can be published independently of Search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpui_frontend) enum StaticEngine {
+    TextCase,
+    UnitConvert,
+}
+
+impl StaticEngine {
+    pub(in crate::gpui_frontend) const ALL: [Self; 2] = [Self::TextCase, Self::UnitConvert];
+
+    pub(in crate::gpui_frontend) fn name(self) -> &'static str {
+        match self {
+            Self::TextCase => "text_case",
+            Self::UnitConvert => "unit_convert",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|engine| engine.name() == name)
+    }
+
+    fn search(self, query: &str) -> Vec<Action> {
+        match self {
+            Self::TextCase => multi_launcher::plugin::Plugin::search(
+                &multi_launcher::plugins::text_case::TextCasePlugin, query,
+            ),
+            Self::UnitConvert => multi_launcher::plugin::Plugin::search(
+                &multi_launcher::plugins::unit_convert::UnitConvertPlugin, query,
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Engine {
-    Static(&'static str),
+    Static(StaticEngine),
     Calendar(Arc<AtomicU64>, u64),
     History {
         canonical: Arc<[Action]>,
@@ -234,8 +267,6 @@ impl Provider {
                 id,
             );
         let engine = match id {
-            "text_case" if enabled && matches!(cfg, Spec::QueryList(_) | Spec::Pinned(_) | Spec::Home { .. }) => Engine::Static("text_case"),
-            "unit_convert" if enabled && matches!(cfg, Spec::QueryList(_) | Spec::Pinned(_) | Spec::Home { .. }) => Engine::Static("unit_convert"),
             "calendar" if enabled && root.calendar_membership_enabled() => Engine::Calendar(
                 root.calendar_membership_epoch.clone(), root.calendar_membership_epoch.load(Ordering::Acquire)),
             "history" => Engine::History {
@@ -271,7 +302,10 @@ impl Provider {
                 .pinned_folders()
                 .map(Engine::Folders)
                 .unwrap_or(Engine::Unavailable),
-            _ => Engine::Unavailable,
+            _ => StaticEngine::from_name(id)
+                .filter(|_| enabled)
+                .map(Engine::Static)
+                .unwrap_or(Engine::Unavailable),
         };
         Self {
             enabled,
@@ -371,10 +405,7 @@ impl Provider {
         let mut history = Vec::new();
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
-                Engine::Static("text_case") if id == "text_case" => Ok((
-                    multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::text_case::TextCasePlugin, query), None)),
-                Engine::Static("unit_convert") if id == "unit_convert" => Ok((
-                    multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::unit_convert::UnitConvertPlugin, query), None)),
+                Engine::Static(engine) if engine.name() == id => Ok((engine.search(query), None)),
                 Engine::Calendar(epoch, revision) if id == "calendar" && epoch.load(Ordering::Acquire) == *revision => {
                     Ok((multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::calendar::CalendarPlugin, query), None))
                 }
@@ -1754,6 +1785,39 @@ fn fill_query(action: &Action) -> CommandOutcome {
 #[cfg(test)]
 mod tests {
     #[::core::prelude::v1::test]
+    fn pinned_static_engines_publish_only_their_own_enabled_results() {
+        use multi_launcher::dashboard::widgets::PinnedQueryResultsConfig;
+        for (engine, query) in [
+            (super::StaticEngine::TextCase, "case hello world"),
+            (super::StaticEngine::UnitConvert, "conv 1 m to cm"),
+        ] {
+            let config = PinnedQueryResultsConfig {
+                engine: engine.name().into(),
+                query: query.into(),
+                ..Default::default()
+            };
+            let spec = Spec::Pinned(config.clone());
+            let mut owner = provider();
+            owner.engine = Engine::Static(engine);
+            let rows = owner.query(&spec).unwrap();
+            let mut expected = engine.search(query);
+            expected.truncate(config.limit.max(1));
+            assert!(!expected.is_empty());
+            assert_eq!(rows.iter().map(|row| row.action.clone()).collect::<Vec<_>>(), expected);
+            assert!(rows.iter().all(|row| matches!(row.source.as_ref(), Some(super::RowSource::StaticCopy(_)))));
+
+            let other = match engine {
+                super::StaticEngine::TextCase => super::StaticEngine::UnitConvert,
+                super::StaticEngine::UnitConvert => super::StaticEngine::TextCase,
+            };
+            let wrong = Spec::Pinned(PinnedQueryResultsConfig { engine: other.name().into(), ..config });
+            assert!(owner.query(&wrong).is_err());
+            owner.enabled = false;
+            assert!(owner.query(&spec).is_err());
+        }
+    }
+
+    #[test]
     fn pinned_static_copy_respects_click_mode() {
         use multi_launcher::dashboard::widgets::{ClickBehavior, PinnedQueryResultsConfig};
         let mut config = PinnedQueryResultsConfig { engine: "text_case".into(),

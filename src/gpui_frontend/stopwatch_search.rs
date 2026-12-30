@@ -91,6 +91,7 @@ impl SearchRow {
         self.key == other.key
             && self.watch == other.watch
             && self.action.action == other.action.action
+            && self.action.desc == other.action.desc
             && self.action.args == other.action.args
     }
 
@@ -106,6 +107,137 @@ impl SearchRow {
             _ => None,
         }
     }
+}
+
+/// The Show row and exact watch state retained while its action sheet is open.
+#[derive(Clone)]
+pub(super) struct SheetTarget {
+    pub(super) watch: WatchIdentity,
+    pub(super) entry: SearchRow,
+}
+
+impl SheetTarget {
+    pub(super) fn membership_current(&self, root: &RootWindow) -> bool {
+        !root.plugin_membership_uncertain
+            && !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "stopwatch")
+            && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+    }
+
+    /// Only an elapsed-time label may differ from the captured Show row.
+    pub(super) fn matches_result(&self, result: &LauncherSearchResult) -> bool {
+        let LauncherResultOrigin::StopwatchSearch(entry) = &result.origin else { return false; };
+        result.action == entry.action && entry.action.desc == "Stopwatch" && entry.action.args.is_none()
+            && entry.command() == Some(TimerCommand::StopwatchShow(self.watch.id))
+            && self.entry.same_target(entry)
+            && same_show_label(&self.entry.action.label, &entry.action.label, self.watch)
+    }
+
+    pub(super) fn capture(
+        root: &RootWindow, result: &LauncherSearchResult, query: &str,
+        generation: u64, index: usize, cx: &App,
+    ) -> Option<Self> {
+        let LauncherResultOrigin::StopwatchSearch(entry) = &result.origin else { return None; };
+        let watch = entry.watch?;
+        if entry.action != result.action || entry.action.desc != "Stopwatch" || entry.action.args.is_some()
+            || entry.command() != Some(TimerCommand::StopwatchShow(watch.id))
+        {
+            return None;
+        }
+        let target = Self { watch, entry: entry.clone() };
+        target.current(root, query, generation, index, cx).then_some(target)
+    }
+
+    pub(super) fn current(
+        &self, root: &RootWindow, query: &str, generation: u64, index: usize, cx: &App,
+    ) -> bool {
+        let Some(result) = root.launcher_results.resolve_result(generation, index, query) else { return false; };
+        let LauncherResultOrigin::StopwatchSearch(entry) = &result.origin else { return false; };
+        self.membership_current(root)
+            && self.entry.watch == Some(self.watch)
+            && self.entry.command() == Some(TimerCommand::StopwatchShow(self.watch.id))
+            && self.matches_result(&result)
+            && root.query.read(cx).value().as_str() == query
+            && matches!(root.live_stopwatch_search_rows(query), Some(live) if {
+                let mut matches = live.iter().filter(|candidate| candidate.same_target(entry));
+                matches.next().is_some_and(|candidate| {
+                    same_show_label(&entry.action.label, &candidate.action.label, self.watch)
+                }) && matches.next().is_none()
+            })
+            && Self::watch_current(self.watch)
+    }
+
+    pub(super) fn watch_current(watch: WatchIdentity) -> bool {
+        current_watches().is_some_and(|watches| watch_in_snapshot(&watches, watch))
+    }
+
+    /// Bind the displayed elapsed value to the same locked watch occurrence.
+    pub(super) fn copy_time(
+        &self, clipboard: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
+        current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+    ) -> anyhow::Result<String> {
+        let watches = STOPWATCHES.lock().map_err(|_| anyhow::anyhow!("Stopwatch unavailable"))?;
+        copy_time_from(&watches, self.watch, clipboard, current, claim)
+    }
+}
+
+fn clock_text(text: &str) -> bool {
+    let mut parts = text.split(':');
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let (Some(hours), Some(minutes), Some(seconds), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next()) else { return false; };
+    let (seconds, fraction) = seconds.split_once('.').map_or((seconds, None), |(s, f)| (s, Some(f)));
+    hours.len() >= 2 && digits(hours) && minutes.len() == 2 && digits(minutes)
+        && seconds.len() == 2 && digits(seconds) && fraction.is_none_or(digits)
+}
+
+// The stock Show labels contain either the watch name or an explicit ID
+// followed by the elapsed clock. Preserve the non-clock portion verbatim.
+fn show_label_subject(label: &str, watch: WatchIdentity) -> Option<(bool, &str)> {
+    if let Some(inner) = label.strip_suffix(')')
+        && let Some((name, time)) = inner.rsplit_once(" (")
+    {
+        let time = if watch.paused { time.strip_suffix(", paused")? } else { time };
+        return clock_text(time).then_some((false, name));
+    }
+    let (prefix, time) = label.rsplit_once(": ")?;
+    (prefix == format!("Stopwatch {}", watch.id) && clock_text(time)).then_some((true, prefix))
+}
+
+fn same_show_label(left: &str, right: &str, watch: WatchIdentity) -> bool {
+    left == right || show_label_subject(left, watch).is_some_and(|subject| {
+        show_label_subject(right, watch) == Some(subject)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn sheet_test_target() -> SheetTarget {
+    let watch = WatchIdentity { id: 7, generation: 3, paused: false };
+    let action = Action {
+        label: "Fixture".into(), desc: "Stopwatch".into(), action: "stopwatch:show:7".into(), args: None,
+    };
+    let entry = project("sw show", &[action], &[watch]).remove(0);
+    SheetTarget { watch, entry }
+}
+
+fn watch_in_snapshot(watches: &[WatchIdentity], watch: WatchIdentity) -> bool {
+    watches.iter().filter(|item| item.id == watch.id).copied().eq(std::iter::once(watch))
+}
+
+fn copy_time_from(
+    watches: &HashMap<u64, StopwatchEntry>, expected: WatchIdentity,
+    clipboard: &dyn multi_launcher::clipboard_modify::clipboard::ClipboardBackend,
+    current: &dyn Fn() -> bool, claim: &dyn Fn() -> bool,
+) -> anyhow::Result<String> {
+    let watch = watches.get(&expected.id).filter(|watch| WatchIdentity::from(*watch) == expected)
+        .ok_or_else(|| anyhow::anyhow!("Stopwatch changed; choose the current result again."))?;
+    let elapsed = if watch.paused { watch.elapsed } else {
+        watch.elapsed + std::time::Instant::now().saturating_duration_since(watch.start)
+    };
+    let text = multi_launcher::plugins::stopwatch::format_duration(elapsed);
+    let acquired = || current() && claim() && current();
+    let written = clipboard.write_text_acquired_if(&text, &acquired).map_err(anyhow::Error::new)?;
+    anyhow::ensure!(written, "Stopwatch copy was superseded.");
+    Ok(text)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -908,6 +1040,45 @@ mod tests {
         time::Duration,
     };
 
+    #[test]
+    fn sheet_watch_copy_rejects_stale_and_claims_only_at_the_writer() {
+        use super::{copy_time_from, watch_in_snapshot, StopwatchEntry};
+        use multi_launcher::clipboard_modify::clipboard::{ClipboardBackend, ClipboardError};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Clipboard(Mutex<Vec<String>>);
+        impl ClipboardBackend for Clipboard {
+            fn read_text(&self) -> Result<String, ClipboardError> { Ok(String::new()) }
+            fn write_text(&self, _: &str) -> Result<(), ClipboardError> { panic!("unguarded write") }
+            fn write_text_acquired_if(&self, text: &str, current: &dyn Fn() -> bool) -> Result<bool, ClipboardError> {
+                if !current() { return Ok(false); }
+                self.0.lock().unwrap().push(text.into());
+                Ok(true)
+            }
+        }
+        let entry = StopwatchEntry {
+            id: 9, generation: 3, paused: true, label: "Fixture".into(),
+            start: std::time::Instant::now(), elapsed: Duration::from_secs(12),
+        };
+        let expected = WatchIdentity::from(&entry);
+        let stale = WatchIdentity { generation: 2, ..expected };
+        assert!(watch_in_snapshot(&[expected], expected));
+        assert!(!watch_in_snapshot(&[expected], stale));
+        assert!(!watch_in_snapshot(&[expected, expected], expected));
+        let watches = HashMap::from([(entry.id, entry)]);
+        let clipboard = Clipboard::default();
+        let claims = std::cell::Cell::new(0);
+        let claim = || { claims.set(claims.get() + 1); true };
+        assert!(copy_time_from(&watches, stale, &clipboard, &|| true, &claim).is_err());
+        assert!(copy_time_from(&watches, expected, &clipboard, &|| false, &claim).is_err());
+        assert_eq!(claims.get(), 0);
+        assert!(clipboard.0.lock().unwrap().is_empty());
+        let text = copy_time_from(&watches, expected, &clipboard, &|| true, &claim).unwrap();
+        assert_eq!(claims.get(), 1);
+        assert_eq!(*clipboard.0.lock().unwrap(), [text]);
+    }
+
     fn action(label: &str, command: &str) -> Action {
         Action {
             label: label.into(),
@@ -923,6 +1094,29 @@ mod tests {
             generation,
             paused,
         }
+    }
+
+    #[test]
+    fn sheet_watch_rebind_accepts_only_elapsed_label_changes() {
+        use super::{LauncherResultOrigin, LauncherSearchResult, SheetTarget};
+        let original = watch(7, 3, false);
+        let entry = project("sw show", &[action("Sprint (00:00:05.00)", "stopwatch:show:7")], &[original]).remove(0);
+        let target = SheetTarget { watch: original, entry };
+        let result = |label: &str, watch: WatchIdentity| {
+            let entry = project("sw show", &[action(label, "stopwatch:show:7")], &[watch]).remove(0);
+            LauncherSearchResult { action: entry.action.clone(), origin: LauncherResultOrigin::StopwatchSearch(entry),
+                display_label: None, hide_description: false }
+        };
+        assert!(target.matches_result(&result("Sprint (00:00:06.01)", original)));
+        assert!(!target.matches_result(&result("Relay (00:00:06.01)", original)));
+        assert!(!target.matches_result(&result("Sprint (invalid)", original)));
+        assert!(!target.matches_result(&result("Sprint (00:00:06.01)", watch(7, 4, false))));
+        assert!(!target.matches_result(&result("Sprint (00:00:06.01, paused)", watch(7, 3, true))));
+        let mut forged = result("Sprint (00:00:06.01)", original);
+        forged.action.label.push('!');
+        assert!(!target.matches_result(&forged));
+        assert!(super::same_show_label("Stopwatch 7: 00:00:05.00", "Stopwatch 7: 00:00:06.01", original));
+        assert!(!super::same_show_label("Stopwatch 7: 00:00:05.00", "Stopwatch 8: 00:00:06.01", original));
     }
 
     #[test]

@@ -37,6 +37,7 @@ mod recent_commands;
 mod command_history;
 mod pinned_commands;
 mod pinned_query_results;
+pub(super) use pinned_query_results::StaticEngine as PinnedStaticEngine;
 mod query_list;
 pub(super) use pinned_query_results::Origin as PinnedResultOrigin;
 use multi_launcher::dashboard::widgets::{PinnedQueryResultsConfig, QueryListConfig};

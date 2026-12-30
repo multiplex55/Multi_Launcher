@@ -3,6 +3,7 @@ mod chooser;
 use super::jump::{PinnedResultsBindings, PinnedResultsControl as Control};
 use super::tempfiles_properties::{ActiveDrag, Number, refresh_number_capture};
 use super::*;
+use super::super::dashboard::PinnedStaticEngine;
 pub(super) use chooser::ResultsChooser;
 use multi_launcher::dashboard::checked_editor::PinnedResultsProperty as Property;
 use multi_launcher::dashboard::widgets::{
@@ -133,6 +134,18 @@ fn resolve_engines(name: &str, installed: bool, enabled: bool, choices: Vec<Stri
         fallback,
         warning,
     }
+}
+
+fn static_choices(
+    enabled: impl Fn(&str) -> bool,
+    installed: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    PinnedStaticEngine::ALL
+        .into_iter()
+        .map(PinnedStaticEngine::name)
+        .filter(|name| enabled(name) && installed(name))
+        .map(str::to_owned)
+        .collect()
 }
 
 impl Engines {
@@ -596,6 +609,10 @@ impl Editor {
         if enabled("omni_search") {
             choices.push("omni_search".to_owned());
         }
+        // Keep the existing fallback order for previously supported owners.
+        choices.extend(static_choices(enabled, |id| {
+            root.search_catalog.providers.plugins().any(|provider| provider.name() == id)
+        }));
         let installed = multi_launcher::plugin::builtin_plugin_ids().contains(&name.trim())
             || root
                 .search_catalog
@@ -953,6 +970,25 @@ mod tests {
             super::installed_suggestions(&config, &providers, &[]),
             ["foldersize", "folders list", "folders "]
         );
+    }
+
+    #[test]
+    fn pinned_results_static_choices_require_enabled_and_installed_owners() {
+        let all = super::static_choices(|_| true, |_| true);
+        assert_eq!(all, ["text_case", "unit_convert"]);
+        let choices = super::static_choices(|id| id != "unit_convert", |_| true);
+        assert_eq!(choices, ["text_case"]);
+        let choices = super::static_choices(|_| true, |id| id != "text_case");
+        assert_eq!(choices, ["unit_convert"]);
+        assert!(super::static_choices(|_| false, |_| true).is_empty());
+        assert!(super::static_choices(|_| true, |_| false).is_empty());
+        for name in all {
+            let available = resolve_engines(&name, true, true, vec![name.clone()]);
+            assert_eq!(available.fallback, None);
+            assert_eq!(available.warning, None);
+            let disabled = resolve_engines(&name, true, false, vec![]);
+            assert!(disabled.warning.unwrap().contains("disabled"));
+        }
     }
 
     #[test]

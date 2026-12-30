@@ -62,10 +62,26 @@ fn seconds(value: f32, min: f32) -> Duration {
     Duration::from_secs_f32(value)
 }
 
-fn wait(config: &RecycleBinConfig, clock: &Clock, now: Instant) -> Option<Duration> {
-    let mode = if config.manual_refresh_only && config.refresh_mode == RefreshMode::Auto {
+fn refresh_mode(config: &RecycleBinConfig) -> RefreshMode {
+    if config.manual_refresh_only && config.refresh_mode == RefreshMode::Auto {
         RefreshMode::Manual
-    } else { config.refresh_mode };
+    } else {
+        config.refresh_mode
+    }
+}
+
+fn refresh_tooltip(config: &RecycleBinConfig) -> String {
+    match refresh_mode(config) {
+        RefreshMode::Manual => "Manual refresh only.".into(),
+        RefreshMode::Throttled => format!("Minimum refresh interval {:.0}s.",
+            seconds(config.refresh_throttle_secs, 0.0).as_secs_f32()),
+        RefreshMode::Auto => format!("Cached for {:.0}s. Refresh to update recycle bin stats immediately.",
+            seconds(config.refresh_interval_secs, 1.0).as_secs_f32()),
+    }
+}
+
+fn wait(config: &RecycleBinConfig, clock: &Clock, now: Instant) -> Option<Duration> {
+    let mode = refresh_mode(config);
     let interval = seconds(config.refresh_interval_secs, 1.0);
     let throttle = seconds(config.refresh_throttle_secs, 0.0);
     let delay = if clock.requested {
@@ -170,8 +186,9 @@ impl RootWindow {
             .child(Label::new(super::slot_heading(&slot.identity))
                 .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         if !valid { return tile.child(Label::new("Invalid Recycle Bin settings.")).into_any_element(); }
+        let Widget::RecycleBin { config, .. } = &slot.widget else { return tile.into_any_element(); };
         let identity = slot.identity.clone();
-        let refresh = Button::new("recycle-bin-refresh").small().label("Refresh")
+        let refresh = Button::new("recycle-bin-refresh").small().label("Refresh").tooltip(refresh_tooltip(config))
             .on_click(cx.listener(move |root, _, window, cx| {
                 if !window.has_active_dialog(cx) && !window.has_active_prompt()
                     && root.dashboard_action_current(generation, &identity, epoch, revision, window, cx) {
@@ -214,6 +231,24 @@ mod tests {
         Slot { identity: SlotIdentity::Id { id: id.into(), widget: "recycle_bin".into(), occurrence: 0 },
             widget: Widget::RecycleBin { config: RecycleBinConfig { refresh_mode: mode, ..Default::default() }, valid: true },
             overflow: Default::default(), row: 0, col: 0, row_span: 1, col_span: 1 }
+    }
+
+    #[::core::prelude::v1::test]
+    fn refresh_help_matches_the_effective_schedule() {
+        let mut config = RecycleBinConfig {
+            refresh_interval_secs: 12.0,
+            refresh_mode: RefreshMode::Auto,
+            manual_refresh_only: false,
+            ..Default::default()
+        };
+        assert_eq!(refresh_tooltip(&config), "Cached for 12s. Refresh to update recycle bin stats immediately.");
+        config.manual_refresh_only = true;
+        assert_eq!(refresh_tooltip(&config), "Manual refresh only.");
+        config.refresh_mode = RefreshMode::Throttled;
+        config.refresh_throttle_secs = 7.0;
+        assert_eq!(refresh_tooltip(&config), "Minimum refresh interval 7s.");
+        config.refresh_mode = RefreshMode::Manual;
+        assert_eq!(refresh_tooltip(&config), "Manual refresh only.");
     }
 
     #[::core::prelude::v1::test]

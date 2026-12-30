@@ -964,6 +964,22 @@ fn document_receipt_current(session: Option<&CalculationPadSession>, basis: Opti
         && revision == expected_revision
 }
 
+fn saved_document_button(document: &calculation_pad::PadDocumentSummary) -> Button {
+    let text = format!("{} · {} lines · {} bytes", document.name, document.line_count, document.source_bytes);
+    let accessible = format!("{}, {} lines, {} bytes", document.name, document.line_count, document.source_bytes);
+    Button::new(SharedString::from(format!("pad-open-{}", document.id)))
+        .small()
+        .ghost()
+        .w_full()
+        .min_w_0()
+        .h_auto()
+        .min_h(px(24.))
+        .py_1()
+        .accessibility_label(accessible)
+        .tooltip(text.clone())
+        .child(div().w_full().min_w_0().whitespace_normal().child(text))
+}
+
 fn document_usage_limit_status(
     used: usize,
     limit: usize,
@@ -6402,21 +6418,8 @@ impl CalculationPadView {
                     for document in &self.documents {
                         let id = document.id;
                         let open_receipt = receipt.clone();
-                        let row = format!(
-                            "{} · {} lines · {} bytes",
-                            document.name,
-                            document.line_count, document.source_bytes
-                        );
-                        let accessible_row = format!(
-                            "{}, {} lines, {} bytes",
-                            document.name, document.line_count, document.source_bytes
-                        );
                         rows = rows.child(
-                            Button::new(SharedString::from(format!("pad-open-{id}")))
-                                .label(row)
-                                .accessibility_label(accessible_row)
-                                .small()
-                                .ghost()
+                            saved_document_button(document)
                                 .disabled(controls_pending || self.format.busy)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if view.document_panel_receipt_is_current(
@@ -7973,6 +7976,38 @@ mod tests {
         transition_format_allowed, transition_work_is_clear, typed_delimiter_edit,
         TypedCharacterEdit,
     };
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn saved_document_rows_fill_the_chooser_and_wrap_long_names() {
+        use super::*;
+
+        struct SavedRows(calculation_pad::PadDocumentSummary);
+        impl Render for SavedRows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().w(px(180.))
+                    .child(saved_document_button(&self.0).debug_selector(|| "saved-document-row".into()))
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| appearance::apply_saved_theme(
+            &Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx,
+        ));
+        let document = calculation_pad::PadDocumentSummary {
+            id: serde_json::from_str("1").unwrap(),
+            name: "A saved calculation with a long descriptive name for the chooser".into(),
+            line_count: 12,
+            source_bytes: 300,
+        };
+        let handle = app.open_window(size(px(300.), px(200.)), |_, _| SavedRows(document));
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = visual.debug_bounds("saved-document-row").expect("saved document row");
+        assert_eq!(bounds.size.width, px(180.));
+        assert!(bounds.size.height > px(24.), "long names should wrap");
+    }
 
     #[test]
     fn pad_result_text_and_inspector_match_supported_value_kinds() {

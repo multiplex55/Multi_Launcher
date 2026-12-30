@@ -10,7 +10,7 @@ mod jump;
 mod child_jump;
 use super::*;
 use editor::{Editor, EditorAction};
-use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use multi_launcher::plugin::Plugin;
@@ -277,6 +277,42 @@ fn saved_editor_receipt(
     Some(AgendaReceipt { snapshot, selected_day, mode, range_start, range_end, instance })
 }
 
+// Duplicate leaves the selected occurrence unchanged. Snooze changes it and
+// retires Details when the original occurrence is no longer current.
+fn rebound_duplicate_receipt(
+    previous: &AgendaReceipt,
+    snapshot: Arc<CheckedCalendarSnapshot>,
+    result_id: &str,
+    saved_at: NaiveDateTime,
+) -> Option<AgendaReceipt> {
+    if snapshot.revision != previous.snapshot.revision.wrapping_add(1).max(1)
+        || Arc::ptr_eq(&previous.snapshot, &snapshot)
+        || !painted_receipt_is_current(&previous.snapshot, previous)
+        || !snapshot.actionable
+    { return None; }
+    let before = unique_event(&previous.snapshot, &previous.instance)?;
+    let after = unique_event(&snapshot, &previous.instance)?;
+    if result_id == before.id.as_str() || after != before { return None; }
+    let mut duplicates = snapshot.events.iter().filter(|event| event.id == result_id);
+    let duplicate = duplicates.next()?;
+    if duplicates.next().is_some() || duplicate.created_at != saved_at
+        || duplicate.start != previous.instance.start { return None; }
+    let selected_day = previous.instance.start.date();
+    let (range_start, range_end) = agenda_range(selected_day, previous.mode)?;
+    let mut candidates = agenda_instances(&snapshot.events, selected_day, previous.mode)
+        .into_iter().filter(|instance| same_occurrence(instance, &previous.instance));
+    let instance = candidates.next()?;
+    if candidates.next().is_some() { return None; }
+    let receipt = AgendaReceipt { snapshot, selected_day, mode: previous.mode, range_start, range_end, instance };
+    details_receipt_is_current(&receipt.snapshot, selected_day, receipt.mode, &receipt).then_some(receipt)
+}
+
+enum MutationPresentation {
+    Editor(Option<AgendaReceipt>),
+    Details { previous: AgendaReceipt, rebound: Option<AgendaReceipt> },
+    Close,
+}
+
 fn agenda_receipt_is_current(
     snapshot: &Arc<CheckedCalendarSnapshot>,
     selected_day: NaiveDate,
@@ -342,6 +378,14 @@ fn details_close_blocked(lease: &AtomicBool, confirming_delete: bool, composing:
 fn rebind_details_lease(lease: &mut Arc<AtomicBool>) {
     let live = lease.swap(false, Ordering::AcqRel);
     *lease = Arc::new(AtomicBool::new(live));
+}
+
+fn same_child_close_lease(current: Option<&Arc<AtomicBool>>, expected: Option<&Arc<AtomicBool>>) -> bool {
+    match (current, expected) {
+        (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 struct Details {
@@ -480,6 +524,15 @@ pub(super) struct CalendarView {
     details_activation_guard: Option<Subscription>,
 }
 impl CalendarView {
+    fn child_close_lease(&self) -> Option<&Arc<AtomicBool>> {
+        self.editor.as_ref().map(|editor| &editor.lease)
+            .or_else(|| self.details.as_ref().map(|details| &details.lease))
+    }
+
+    fn child_close_lease_current(&self, expected: Option<&Arc<AtomicBool>>) -> bool {
+        same_child_close_lease(self.child_close_lease(), expected)
+    }
+
     fn child_current(&self, kind: child::Kind, window: &Window, cx: &App) -> bool {
         self.root.upgrade().is_some_and(|root| {
             let root = root.read(cx);
@@ -1421,20 +1474,37 @@ impl CalendarView {
         let worker_child = child_mount.clone();
         let day = self.day;
         let mode = self.mode;
+        let duplicate_details = self.details.as_ref().and_then(|details| {
+            let CalendarMutation::Duplicate { occurrence } = &mutation else { return None; };
+            (details.lease.load(Ordering::Acquire)
+                && Arc::ptr_eq(&details.receipt.snapshot, &snapshot)
+                && same_occurrence(&details.receipt.instance, occurrence))
+                .then(|| details.receipt.clone())
+        });
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
             let editor_save = matches!(&mutation, CalendarMutation::Create(_) | CalendarMutation::Edit { .. });
-            let saved_at = Local::now().naive_local();
+            // Calendar timestamps are stored to whole seconds.
+            let now = Local::now().naive_local();
+            let saved_at = now.with_nanosecond(0).unwrap_or(now);
             owner.mutate_if_current(&snapshot, mutation, saved_at, || {
                 worker_lease.load(Ordering::Acquire) && worker_mount.is_current() && worker_child.is_current()
                     && !admission.is_fenced() && current_foreground_identity() == Some(native.identity)
                     && visibility.request_revision.load(Ordering::Acquire) == revision
                     && json_utility::native_host_current(&visibility, revision, Some(native), popout)
             }).map(|id| {
-                let id = id.filter(|_| editor_save)?;
                 let updated = owner.snapshot();
-                if Arc::ptr_eq(&updated, &snapshot) { return None; }
-                saved_editor_receipt(updated, &id, saved_at, day, mode)
+                if editor_save {
+                    let receipt = id.as_deref().and_then(|id| {
+                        (!Arc::ptr_eq(&updated, &snapshot)).then(|| saved_editor_receipt(updated.clone(), id, saved_at, day, mode)).flatten()
+                    });
+                    MutationPresentation::Editor(receipt)
+                } else if let Some(previous) = duplicate_details {
+                    let rebound = id.as_deref().and_then(|id| rebound_duplicate_receipt(&previous, updated, id, saved_at));
+                    MutationPresentation::Details { previous, rebound }
+                } else {
+                    MutationPresentation::Close
+                }
             }).map_err(|error| error.to_string())
         });
         let host = window.window_handle();
@@ -1452,13 +1522,37 @@ impl CalendarView {
                         return;
                     }
                     match result {
-                        Ok(saved) => {
-                            view.month.selected_event = saved.filter(|receipt| {
-                                view.day == day && view.mode == mode
-                                    && view.owner.try_lock().ok().and_then(|slot| slot.clone())
-                                        .and_then(Result::ok)
-                                        .is_some_and(|live| Arc::ptr_eq(&live.snapshot(), &receipt.snapshot))
-                            });
+                        Ok(presentation) => {
+                            let current_snapshot = view.owner.try_lock().ok().and_then(|slot| slot.clone())
+                                .and_then(Result::ok).map(|owner| owner.snapshot());
+                            let receipt_current = |receipt: &AgendaReceipt| current_snapshot.as_ref()
+                                .is_some_and(|live| painted_receipt_is_current(live, receipt));
+                            if let MutationPresentation::Details { previous, rebound: Some(receipt) } = &presentation {
+                                let retain = view.day == day && view.mode == mode
+                                    && view.editor.is_none() && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                                    && view.child_current(child::Kind::Details, window, cx)
+                                    && view.details.as_ref().is_some_and(|details| details.lease.load(Ordering::Acquire)
+                                        && same_agenda_receipt(&details.receipt, previous))
+                                    && receipt_current(receipt);
+                                if retain {
+                                    let details = view.details.as_mut().expect("checked details");
+                                    rebind_details_lease(&mut details.lease);
+                                    details.receipt = receipt.clone();
+                                    details.error = None;
+                                    details.confirming_delete = false;
+                                    view.day = receipt.selected_day;
+                                    view.month.selected_event = Some(receipt.clone());
+                                    view.feedback = Some("Calendar updated.".into());
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                            view.month.selected_event = match presentation {
+                                MutationPresentation::Editor(saved) => saved.filter(|receipt| {
+                                    view.day == day && view.mode == mode && receipt_current(receipt)
+                                }),
+                                _ => None,
+                            };
                             if let Some(receipt) = &view.month.selected_event {
                                 view.day = receipt.selected_day;
                             }
@@ -2523,6 +2617,20 @@ mod tests {
     }
 
     #[test]
+    fn calendar_child_close_cannot_close_a_rebound_details_presentation() {
+        use super::{AtomicBool, Ordering, rebind_details_lease, same_child_close_lease};
+        let mut current = Arc::new(AtomicBool::new(true));
+        let painted = current.clone();
+        assert!(same_child_close_lease(Some(&current), Some(&painted)));
+        rebind_details_lease(&mut current);
+        assert!(!painted.load(Ordering::Acquire));
+        assert!(!same_child_close_lease(Some(&current), Some(&painted)));
+        assert!(same_child_close_lease(Some(&current), Some(&current)));
+        assert!(!same_child_close_lease(Some(&current), None));
+        assert!(same_child_close_lease(None, None));
+    }
+
+    #[test]
     fn calendar_editor_save_retains_enter_selection_only_for_checked_write() {
         let temp = tempfile::tempdir().unwrap();
         let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
@@ -2575,6 +2683,91 @@ mod tests {
         let mut all_day = instance;
         all_day.all_day = true;
         assert_eq!(super::details_time(&all_day), "2026-12-05 (all day)");
+    }
+
+    #[test]
+    fn calendar_details_rebinds_original_after_duplicate_and_closes_on_snooze() {
+        use super::{CalendarMutation, rebound_duplicate_receipt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            temp.path().join("settings.json"),
+        ).unwrap();
+        let owner = multi_launcher::plugins::calendar::CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        let source = event("meeting", time(5, 23, 50), time(6, 0, 10), false, None);
+        owner.mutate_if_current(&owner.snapshot(), CalendarMutation::Create(source), time(4, 12, 0), || true).unwrap();
+        let snapshot = owner.snapshot();
+        // A Week row can originate in a range anchored before the occurrence.
+        let (range_start, range_end) = agenda_range(date(4), AgendaMode::Week).unwrap();
+        let instance = agenda_instances(&snapshot.events, date(4), AgendaMode::Week).remove(0);
+        let original = AgendaReceipt { snapshot, selected_day: date(4), mode: AgendaMode::Week,
+            range_start, range_end, instance };
+        let duplicated_at = time(4, 12, 1);
+        let duplicate_id = owner.mutate_if_current(&original.snapshot,
+            CalendarMutation::Duplicate { occurrence: original.instance.clone() }, duplicated_at, || true).unwrap().unwrap();
+        let duplicated = owner.snapshot();
+        let retained = rebound_duplicate_receipt(&original, duplicated.clone(), &duplicate_id, duplicated_at).unwrap();
+        assert_eq!(retained.instance.source_event_id, "meeting");
+        assert_eq!(retained.selected_day, date(5));
+        assert!(same_occurrence(&retained.instance, &original.instance));
+        assert!(!details_receipt_is_current(&duplicated, date(5), AgendaMode::Week, &original));
+        assert!(rebound_duplicate_receipt(&original, duplicated.clone(), "meeting", duplicated_at).is_none());
+        assert!(rebound_duplicate_receipt(&original, original.snapshot.clone(), &duplicate_id, duplicated_at).is_none());
+
+        let again_at = time(4, 12, 2);
+        let again_id = owner.mutate_if_current(&duplicated, CalendarMutation::Duplicate {
+            occurrence: retained.instance.clone(),
+        }, again_at, || true).unwrap().unwrap();
+        let duplicated_again = owner.snapshot();
+        let retained_again = rebound_duplicate_receipt(&retained, duplicated_again.clone(), &again_id, again_at).unwrap();
+        assert!(same_occurrence(&retained_again.instance, &original.instance));
+        // A later snapshot cannot authorize an earlier duplicate completion.
+        assert!(rebound_duplicate_receipt(&original, duplicated_again.clone(), &duplicate_id, duplicated_at).is_none());
+
+        let snoozed_at = time(4, 12, 3);
+        let source_id = owner.mutate_if_current(&duplicated_again,
+            CalendarMutation::Snooze { occurrence: retained_again.instance.clone(), minutes: 15 }, snoozed_at, || true).unwrap().unwrap();
+        let snoozed = owner.snapshot();
+        let source = unique_event(&snoozed, &retained_again.instance).unwrap();
+        assert_eq!(source.id, source_id);
+        assert_eq!(source.start, time(6, 0, 5));
+        assert_eq!(source.end, Some(time(6, 0, 25)));
+        assert!(!multi_launcher::plugins::calendar::calendar_occurrence_is_current(
+            source, retained_again.instance.start, Some(retained_again.instance.end)));
+        assert!(!details_receipt_is_current(&snoozed, date(5), AgendaMode::Week, &retained_again));
+        assert!(rebound_duplicate_receipt(&retained_again, snoozed, &source_id, snoozed_at).is_none());
+        owner.shutdown();
+    }
+
+    #[test]
+    fn calendar_details_snoozes_the_selected_later_series_occurrence() {
+        use super::CalendarMutation;
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            temp.path().join("settings.json"),
+        ).unwrap();
+        let owner = multi_launcher::plugins::calendar::CheckedCalendarOwner::start(&root, Arc::new(|| {})).unwrap();
+        let rule = RecurrenceRule { frequency: RecurrenceFrequency::Daily, interval: 1,
+            weekly_days: vec![], nth_weekday: None, end: RecurrenceEnd::Never, custom_unit: None };
+        let source = event("series", time(2, 23, 50), time(3, 0, 10), false, Some(rule));
+        owner.mutate_if_current(&owner.snapshot(), CalendarMutation::Create(source), time(1, 12, 0), || true).unwrap();
+        let snapshot = owner.snapshot();
+        let (range_start, range_end) = agenda_range(date(5), AgendaMode::Day).unwrap();
+        let instance = agenda_instances(&snapshot.events, date(5), AgendaMode::Day).into_iter()
+            .find(|instance| instance.start.date() == date(5)).unwrap();
+        let original = AgendaReceipt { snapshot, selected_day: date(5), mode: AgendaMode::Day,
+            range_start, range_end, instance };
+        let saved_at = time(1, 12, 1);
+        let id = owner.mutate_if_current(&original.snapshot, CalendarMutation::Snooze {
+            occurrence: original.instance.clone(), minutes: 15,
+        }, saved_at, || true).unwrap().unwrap();
+        let snoozed = owner.snapshot();
+        let source = unique_event(&snoozed, &original.instance).unwrap();
+        assert_eq!(source.id, id);
+        assert_eq!(source.start, time(3, 0, 5));
+        assert!(!multi_launcher::plugins::calendar::calendar_occurrence_is_current(
+            source, original.instance.start, Some(original.instance.end)));
+        assert!(!details_receipt_is_current(&snoozed, date(5), AgendaMode::Day, &original));
+        owner.shutdown();
     }
 
     #[test]
