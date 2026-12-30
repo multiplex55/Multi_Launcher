@@ -10,6 +10,11 @@ extern crate gpui_fast as gpui;
 extern crate gpui_fast_platform as gpui_platform;
 
 mod a11y_disabled;
+/// Mark a custom control's existing accessibility node as disabled.
+/// The wrapper preserves the element's role, layout and hit testing.
+pub fn disabled_accessibility_node(element: impl gpui::Element) -> impl gpui::IntoElement {
+    a11y_disabled::A11yDisabled::new(element, true)
+}
 mod accordion;
 pub mod actions;
 mod alert_dialog;

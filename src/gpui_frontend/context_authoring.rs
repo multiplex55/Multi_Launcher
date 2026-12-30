@@ -149,6 +149,8 @@ pub(super) fn snapshot_matches_target(
 pub(super) enum Choice {
     AppEdit(SavedTarget),
     AppRepair(SavedTarget),
+    EditNote { slug: String },
+    EditTodo(TodoEditTarget),
     Favorite(Action),
     Pin { expected: Option<multi_launcher::history::HistoryPin>, remove: bool },
     RecomputePins,
@@ -158,6 +160,180 @@ pub(super) enum Choice {
     FolderRepair,
     BookmarkAlias,
     BookmarkRemove,
+}
+
+/// A context-menu edit is bound to the checked Todo publication that supplied
+/// the clicked row. An index alone can refer to a different item after a write.
+#[derive(Clone)]
+pub(super) struct TodoEditTarget {
+    index: usize,
+    owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>,
+    snapshot: Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>,
+    membership: Arc<AtomicU64>,
+    revision: u64,
+    projection: Option<Arc<omni_search::Projection>>,
+}
+
+impl PartialEq for TodoEditTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && Arc::ptr_eq(&self.owner, &other.owner)
+            && Arc::ptr_eq(&self.snapshot, &other.snapshot)
+            && Arc::ptr_eq(&self.membership, &other.membership) && self.revision == other.revision
+            && match (&self.projection, &other.projection) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+impl Eq for TodoEditTarget {}
+impl std::fmt::Debug for TodoEditTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TodoEditTarget").field("index", &self.index)
+            .field("generation", &self.snapshot.generation).finish()
+    }
+}
+
+enum EditorOperation {
+    Note(String),
+    Todo(usize),
+}
+
+fn editor_operation(item: &multi_launcher::universal_actions::UniversalAction, action: &Action)
+    -> Option<EditorOperation>
+{
+    use multi_launcher::commands::{NoteCommand, TodoCommand};
+    use multi_launcher::universal_actions::{ActionSafety, ActionTarget, action_ids};
+    if !item.is_available() || !item.effective_presentation(ActionSurface::ContextMenu).visible
+        || item.safety != ActionSafety::Normal || action.args.is_some()
+    {
+        return None;
+    }
+    match (&item.target, &item.operation, parse_action(action).ok()?) {
+        (ActionTarget::Note { slug: target },
+            UniversalActionOperation::UiIntent(UniversalUiIntent::EditNote { slug }), Command::Note(NoteCommand::Open { slug: source }))
+            if item.id == action_ids::NOTE_EDIT && !slug.is_empty() && slug == target && slug == &source && action.desc == "Note" =>
+                Some(EditorOperation::Note(slug.clone())),
+        (ActionTarget::Todo { index: target },
+            UniversalActionOperation::Command { command: Command::Todo(TodoCommand::Edit { index }), original_action },
+            Command::Todo(TodoCommand::Done { index: source }))
+            if item.id == action_ids::TODO_EDIT && target == index && index == &source && original_action == action && action.desc == "Todo" =>
+                Some(EditorOperation::Todo(*index)),
+        _ => None,
+    }
+}
+
+impl RootWindow {
+    fn context_note_current(&self, receipt: &ContextFavoriteReceipt, slug: &str, cx: &App) -> bool {
+        use multi_launcher::plugins::omni_search::OmniSource;
+        if self.plugin_membership_uncertain { return false; }
+        let query = &receipt.invocation.history_query;
+        let action = &receipt.result.action;
+        (match &receipt.result.origin {
+            LauncherResultOrigin::Note { version, note } => {
+                self.notes_search_enabled() && *version == multi_launcher::plugins::note::note_version()
+                    && note.slug == slug && !note.path.as_os_str().is_empty()
+                    && self.search_catalog.providers.note_source(&multi_launcher::common::query::split_action_filters(query).0, action)
+                        .is_some_and(|(current, live)| current == *version && Arc::ptr_eq(&live, note))
+            }
+            LauncherResultOrigin::OmniNote { version, note } => {
+                self.omni_search_enabled()
+                    && omni_search::notes_enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                        self.search_catalog.providers.omni.settings().include_notes)
+                    && self.search_catalog.providers.omni.projection(query).is_some_and(|projection|
+                        projection.source_for(action) == Some(OmniSource::Note)
+                            && projection.note_for(action).is_some_and(|(current, live)|
+                                current == *version && Arc::ptr_eq(&live, note) && live.slug == slug))
+            }
+            LauncherResultOrigin::LinkNote(link) => {
+                self.notes_membership_enabled() && link.version == multi_launcher::plugins::note::note_version()
+                    && link.note.slug == slug && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "link")
+                    && self.search_catalog.providers.link.current_note_open(&self.launcher_results,
+                        receipt.generation, receipt.row, query, link, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+            }
+            _ => false,
+        }) && self.plugin_editor.as_ref().is_none_or(|editor| !editor.read(cx).pending)
+    }
+
+    fn context_todo_current(&self, receipt: &ContextFavoriteReceipt, target: &TodoEditTarget) -> bool {
+        use multi_launcher::plugins::omni_search::OmniSource;
+        let query = &receipt.invocation.history_query;
+        let action = &receipt.result.action;
+        if !self.todo_edit_search_enabled() || !Arc::ptr_eq(&self.todo_membership_epoch, &target.membership)
+            || target.membership.load(Ordering::Acquire) != target.revision
+            || !self.todo_owner.try_lock().is_ok_and(|slot| matches!(slot.as_ref(),
+                Some(Ok(owner)) if Arc::ptr_eq(owner, &target.owner)))
+            || !Arc::ptr_eq(&target.owner.snapshot(), &target.snapshot)
+            || target.owner.receipt(&target.snapshot, action).is_none()
+        { return false; }
+        match (&receipt.result.origin, &target.projection) {
+            (LauncherResultOrigin::TodoMutation(mutation), None) =>
+                mutation.edit_source_current(self, query, action, &target.owner, &target.snapshot),
+            (LauncherResultOrigin::Omni(OmniSource::Todo), Some(projection)) =>
+                self.omni_search_enabled()
+                    && self.search_catalog.providers.omni.projection(query).is_some_and(|current| Arc::ptr_eq(&current, projection))
+                    && projection.source_for(action) == Some(OmniSource::Todo)
+                    && projection.todo_for(action).is_some()
+                    && self.search_catalog.providers.omni.todo_settlement_current(action, projection, &target.owner, &target.snapshot),
+            _ => false,
+        }
+    }
+
+    pub(super) fn context_editor_choice(&self, item: &multi_launcher::universal_actions::UniversalAction,
+        receipt: &ContextFavoriteReceipt, cx: &App) -> Option<Choice>
+    {
+        match editor_operation(item, &receipt.result.action)? {
+            EditorOperation::Note(slug) => self.context_note_current(receipt, &slug, cx).then_some(Choice::EditNote { slug }),
+            EditorOperation::Todo(index) => {
+                let (owner, snapshot) = todo_view::pinned_todo_snapshot(&self.todo_owner)?;
+                let projection = match &receipt.result.origin {
+                    LauncherResultOrigin::Omni(multi_launcher::plugins::omni_search::OmniSource::Todo) =>
+                        Some(self.search_catalog.providers.omni.projection(&receipt.invocation.history_query)?),
+                    _ => None,
+                };
+                let target = TodoEditTarget { index, owner, snapshot, projection,
+                    membership: self.todo_membership_epoch.clone(), revision: self.todo_membership_epoch.load(Ordering::Acquire) };
+                self.context_todo_current(receipt, &target).then_some(Choice::EditTodo(target))
+            }
+        }
+    }
+
+    pub(super) fn open_context_editor(&mut self, receipt: ContextFavoriteReceipt, choice: Choice,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        let query = receipt.invocation.history_query.clone();
+        let generation = receipt.generation;
+        let index = receipt.row;
+        match choice {
+            Choice::EditNote { slug } if self.context_note_current(&receipt, &slug, cx) => {
+                let action = receipt.result.action.clone();
+                let (note, version, origin) = match &receipt.result.origin {
+                    LauncherResultOrigin::Note { version, note } => (note.clone(), *version,
+                        note_editor::OpenOrigin::Search { generation, index, query, action }),
+                    LauncherResultOrigin::OmniNote { version, note } => (note.clone(), *version,
+                        note_editor::OpenOrigin::Omni { generation, index, query, action }),
+                    LauncherResultOrigin::LinkNote(link) => (link.note.clone(), link.version,
+                        note_editor::OpenOrigin::Link { generation, index, query, receipt: link.clone() }),
+                    _ => return,
+                };
+                self.open_checked_note(note.as_ref().clone(), version, origin, window, cx);
+            }
+            Choice::EditTodo(target) if self.context_todo_current(&receipt, &target) => {
+                let Some(entry) = target.snapshot.entries.get(target.index) else { return; };
+                let Some(basis) = target.owner.edit_basis(&target.snapshot, &entry.id) else { return; };
+                let Some(permit) = self.restart_admission.admit() else { return; };
+                let source = receipt.clone();
+                let checked = target.clone();
+                self.present_context_todo(target.owner, target.snapshot, basis, permit, move |root, _, cx| {
+                    root.query.read(cx).value().as_str() == query
+                        && root.context_favorite_serial == source.serial
+                        && source.matches(&root.launcher_results, &query, root.root_visibility.request_revision.load(Ordering::Acquire))
+                        && root.context_todo_current(&source, &checked)
+                }, window, cx);
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn tempfile_choice(
@@ -231,6 +407,51 @@ mod tests {
     use super::super::{Action, LauncherResultOrigin, LauncherSearchResult};
     use multi_launcher::universal_actions::{ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext, UniversalActionOperation, UniversalActionRegistry, UniversalUiIntent};
     use std::collections::HashMap;
+
+    #[::core::prelude::v1::test]
+    fn context_editor_choices_require_the_stock_visible_exact_operation() {
+        use super::{EditorOperation, editor_operation};
+        use multi_launcher::universal_actions::{
+            ActionAvailability, ActionPresentationOverride, ActionSafety, ActionTarget, action_ids,
+        };
+        let aliases = HashMap::new();
+        let resolver = ActionTargetResolverContext::new(&aliases, &aliases, &[]);
+        let context = ActionResolutionContext::new(ActionSurface::ContextMenu, "fixture");
+        for (wire, desc, id) in [
+            ("note:open:alpha", "Note", action_ids::NOTE_EDIT),
+            ("todo:done:3", "Todo", action_ids::TODO_EDIT),
+        ] {
+            let row = Action { label: "Fixture".into(), desc: desc.into(), action: wire.into(), args: None };
+            let resolved = ActionTargetResolver.resolve(&row, &resolver);
+            let items = UniversalActionRegistry.resolve(&resolved, &context);
+            let item = items.iter().find(|item| item.id == id).unwrap();
+            assert!(matches!((desc, editor_operation(item, &row)),
+                ("Note", Some(EditorOperation::Note(slug))) if slug == "alpha")
+                || matches!((desc, editor_operation(item, &row)), ("Todo", Some(EditorOperation::Todo(3)))));
+            let mut hidden = item.clone();
+            hidden.presentation.surface_overrides.insert(ActionSurface::ContextMenu,
+                ActionPresentationOverride { visible: Some(false), ..Default::default() });
+            assert!(editor_operation(&hidden, &row).is_none());
+            let mut disabled = item.clone();
+            disabled.availability = ActionAvailability::Disabled { reason: "Unavailable".into() };
+            assert!(editor_operation(&disabled, &row).is_none());
+            let mut destructive = item.clone();
+            destructive.safety = ActionSafety::Destructive;
+            assert!(editor_operation(&destructive, &row).is_none());
+            let mut wrong_target = item.clone();
+            wrong_target.target = match desc {
+                "Note" => ActionTarget::Note { slug: "other".into() },
+                _ => ActionTarget::Todo { index: 4 },
+            };
+            assert!(editor_operation(&wrong_target, &row).is_none());
+            for other in items.iter().filter(|other| other.id != id) {
+                assert!(editor_operation(other, &row).is_none());
+            }
+            let mut changed = row.clone();
+            changed.action = if desc == "Note" { "note:open:other" } else { "todo:done:4" }.into();
+            assert!(editor_operation(item, &changed).is_none());
+        }
+    }
 
     #[test]
     fn saved_associations_bind_saved_identity_and_unique_live_records_independently() {

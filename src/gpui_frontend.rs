@@ -14821,7 +14821,8 @@ impl RootWindow {
                 UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) =>
                     context_authoring::Choice::RecomputePins,
                 operation => context_authoring::app_choice(operation, saved.as_ref())
-                    .or_else(|| context_authoring::authoring_choice(operation, action, folder, bookmark))?,
+                    .or_else(|| context_authoring::authoring_choice(operation, action, folder, bookmark))
+                    .or_else(|| self.context_editor_choice(&item, &receipt, cx))?,
             };
             if association.is_some() && matches!(choice, context_authoring::Choice::FolderRepair) {
                 return None;
@@ -14923,6 +14924,8 @@ impl RootWindow {
                                             root.start_context_app_action(receipt, target, false, focus, window, cx),
                                         context_authoring::Choice::AppRepair(target) =>
                                             root.start_context_app_action(receipt, target, true, focus, window, cx),
+                                        choice @ (context_authoring::Choice::EditNote { .. } | context_authoring::Choice::EditTodo(_)) =>
+                                            root.open_context_editor(receipt, choice, window, cx),
                                         context_authoring::Choice::RecomputePins => root.recompute_result_pins(window, cx),
                                         context_authoring::Choice::Pin { expected, remove } => {
                                             root.write_result_pin(action.clone(), query.clone(), expected, remove, window, cx);

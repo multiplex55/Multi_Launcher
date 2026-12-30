@@ -2,6 +2,9 @@
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 use scoped_jump::ScopedJump;
+use std::collections::{HashMap, HashSet};
+mod category;
+pub(super) use category::CategoryPopup;
 use std::rc::Rc;
 
 #[derive(PartialEq)]
@@ -14,11 +17,14 @@ struct Scope {
     enabled: bool,
     scroll: Point<Pixels>,
     viewport: gpui::Size<Pixels>,
+    picker: Option<query_picker::ChoiceState>,
+    picker_scroll: Point<Pixels>,
 }
 
 struct Target {
     id: TargetId,
     focus: FocusHandle,
+    kind: TargetKind,
 }
 
 fn measured_focus(
@@ -29,11 +35,13 @@ fn measured_focus(
     targets.iter().find(|target| target.id == *id).map(|target| target.focus.clone())
 }
 
-pub(super) struct Jump {
+pub(in crate::gpui_frontend::gesture_editor) struct Jump {
     core: ScopedJump,
     scope: Option<Scope>,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     targets: RefCell<Vec<Target>>,
+    controls: RefCell<HashMap<String, FocusHandle>>,
+    seen_controls: RefCell<HashSet<String>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -61,7 +69,8 @@ impl Jump {
                 cx.notify();
             }
         });
-        Self { core, scope: None, draft: None, targets: Default::default(), _subscriptions: [blur, activation] }
+        Self { core, scope: None, draft: None, targets: Default::default(), controls: Default::default(),
+            seen_controls: Default::default(), _subscriptions: [blur, activation] }
     }
 
     fn invalidate(&mut self) {
@@ -72,8 +81,19 @@ impl Jump {
         self.targets.get_mut().clear();
     }
 
-    pub(super) fn radio(
-        &self, key: &'static str, label: &'static str, focus: &FocusHandle,
+    pub(in crate::gpui_frontend::gesture_editor) fn control(&self, key: &str, cx: &App) -> FocusHandle {
+        self.seen_controls.borrow_mut().insert(key.to_owned());
+        self.controls.borrow_mut().entry(key.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
+    }
+
+    pub(super) fn finish_controls(&self) {
+        let seen = self.seen_controls.borrow();
+        self.controls.borrow_mut().retain(|key, _| seen.contains(key));
+    }
+
+    pub(in crate::gpui_frontend::gesture_editor) fn wrap(
+        &self, key: &str, label: &str, kind: TargetKind, focus: &FocusHandle,
         element: impl IntoElement, cx: &App,
     ) -> AnyElement {
         if self.draft.is_none() {
@@ -81,8 +101,8 @@ impl Jump {
         }
         let mut targets = self.targets.borrow_mut();
         let order = targets.len() as u64;
-        targets.push(Target { id: self.core.id(key), focus: focus.clone() });
-        self.core.wrap(element, key.into(), label, TargetKind::Selectable, order, self.draft.clone(), cx)
+        targets.push(Target { id: self.core.id(key), focus: focus.clone(), kind });
+        self.core.wrap(element, key.into(), label, kind, order, self.draft.clone(), cx)
     }
 
     pub(super) fn gutter(&self, cx: &App) -> Pixels {
@@ -100,7 +120,7 @@ impl Jump {
 
 impl BindAction {
     fn jump_scope(&self, window: &Window, cx: &Context<Self>) -> Option<Scope> {
-        if !self.mount.is_current() || self.pending.is_some()
+        if !self.mount.is_current() || self.pending.is_some() || self.category_popup.is_some()
             || self.manager.upgrade().is_none_or(|manager| manager.read(cx).busy)
             || !self.authority(cx).window_current(window, cx) || window.has_active_prompt()
             || [&self.label, &self.action, &self.execute_args, &self.picker.filter, &self.picker.args]
@@ -114,6 +134,8 @@ impl BindAction {
             mount: self.mount.generation(), window: window.window_handle().window_id(), native,
             kind: draft.kind, revision: draft.revision, enabled: *self.enabled.read(cx),
             scroll: self.scroll.offset(), viewport: window.viewport_size(),
+            picker: self.picker_fields().state(&self.picker, cx),
+            picker_scroll: self.picker.result_offset(),
         })
     }
 
@@ -125,6 +147,7 @@ impl BindAction {
             jump.scope = scope;
         }
         jump.targets.get_mut().clear();
+        jump.seen_controls.get_mut().clear();
         jump.draft = jump.scope.as_ref().and_then(|_| jump.core.begin());
         let draft = jump.draft.clone()?;
         let slot = jump.core.frame.clone();
@@ -152,6 +175,9 @@ impl BindAction {
 
     pub(super) fn rebind_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.type_focus = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+        self.category_popup = None;
+        self.category_trigger = cx.focus_handle().tab_stop(true);
+        self.category_focus = cx.focus_handle();
         if let Some(jump) = self.jump.take() {
             self.jump = Some(Jump::new(jump.core.controller.fresh(), &self.focus, window, cx));
         }
@@ -160,10 +186,15 @@ impl BindAction {
     pub(in crate::gpui_frontend) fn handle_binding_jump(
         &mut self, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
+        if context_stack_has_primary(&window.context_stack(), "PopupMenu") {
+            return self.handle_category_jump(receipt, window, cx);
+        }
         let Some(jump) = self.jump.as_ref() else { return false; };
         let held = receipt.held && matches!(receipt.virtual_key, 0x0d | 0x20)
             && receipt.modifiers == Modifiers::default()
-            && self.type_focus.iter().any(|focus| focus.is_focused(window));
+            && jump.targets.borrow().iter().any(|target| {
+                target.kind != TargetKind::TextEntry && target.focus.is_focused(window)
+            });
         if !held && !jump.core.controller.should_process_key_down(receipt) { return false; }
         let manager = self.manager.upgrade();
         let host_current = manager.as_ref().is_some_and(|manager| {
@@ -227,7 +258,7 @@ mod tests {
             let id = core.id(key);
             let metadata = TargetMetadata::new(id.clone(), label, TargetKind::Selectable, index as u64);
             draft.targets.push(clipped_jump_geometry(metadata, bounds, if index == 1 { clipped } else { bounds }).unwrap());
-            targets.push(Target { id, focus: focus.clone() });
+            targets.push(Target { id, focus: focus.clone(), kind: TargetKind::Selectable });
         }
         let frame = draft.finish(None, &[], &core.controller.alphabet(), metrics);
         let selected = BindingKind::Execute;

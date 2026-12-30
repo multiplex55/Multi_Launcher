@@ -291,23 +291,32 @@ pub(super) fn transfer_held(child: &mut JumpModeController, root: &mut JumpModeC
 
 // GPUI supplies contexts from the root to the focused control. A native
 // submenu must retain its own keys even while its parent chooser is mounted.
-fn editor_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
+fn innermost_popup(contexts: &[KeyContext]) -> Option<&[KeyContext]> {
     let popup = contexts.iter().rposition(|context| {
         context_stack_has_primary(std::slice::from_ref(context), "PopupMenu")
     })?;
-    let inner = &contexts[popup + 1..];
-    match (
-        context_stack_has_primary(inner, "CalculationPadConfig"),
-        context_stack_has_primary(inner, "CalculationChartSelector"),
-        context_stack_has_primary(inner, "MarkdownStudioPopup"),
-        context_stack_has_primary(inner, "DiagramStudioPopup"),
-    ) {
-        (true, false, false, false) => Some(EditorScope::Pad),
-        (false, true, false, false) => Some(EditorScope::Charts),
-        (false, false, true, false) => Some(EditorScope::MarkdownStudio),
-        (false, false, false, true) => Some(EditorScope::Diagram),
-        _ => None,
-    }
+    Some(&contexts[popup + 1..])
+}
+
+fn editor_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
+    let inner = innermost_popup(contexts)?;
+    let mut owners = [
+        ("CalculationPadConfig", EditorScope::Pad),
+        ("CalculationChartSelector", EditorScope::Charts),
+        ("MarkdownStudioPopup", EditorScope::MarkdownStudio),
+        ("DiagramStudioPopup", EditorScope::Diagram),
+        ("BatchRenameRuleChooser", EditorScope::BatchRename),
+    ].into_iter().filter_map(|(name, owner)| {
+        context_stack_has_primary(inner, name).then_some(owner)
+    });
+    let owner = owners.next()?;
+    owners.next().is_none().then_some(owner)
+}
+
+fn binding_dialog_owns_popup(contexts: &[KeyContext]) -> bool {
+    innermost_popup(contexts).is_none_or(|inner| {
+        context_stack_has_primary(inner, "GestureBindingCategory")
+    })
 }
 
 fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
@@ -457,7 +466,8 @@ pub(super) fn dispatch(
     }
     let popup = context_stack_has_primary(contexts, "PopupMenu");
     if context_stack_has_primary(contexts, "GestureBindingDialog") {
-        if popup || !dialog || context_stack_has_primary(contexts, "AlertDialog")
+        if !binding_dialog_owns_popup(contexts) || !dialog
+            || context_stack_has_primary(contexts, "AlertDialog")
             || !window.is_window_active() || window.has_active_prompt()
         {
             return false;
@@ -469,6 +479,36 @@ pub(super) fn dispatch(
         });
         return editor.is_some_and(|editor| {
             gesture_editor::dispatch_binding_jump(&editor, receipt, window, app)
+        });
+    }
+    if context_stack_has_primary(contexts, "MouseGestureSettings") {
+        return gesture_settings::dispatch_settings_jump(root, contexts, receipt, window, app);
+    }
+    if context_stack_has_primary(contexts, "MouseSettingsPane") {
+        let Some(root) = root.upgrade() else { return false; };
+        let state = root.read(app);
+        let Some(view) = state.mouse_settings.view.clone() else { return false; };
+        let allowed = !dialog && !popup && !state.restart_admission.is_fenced()
+            && !context_stack_has_primary(contexts, "MouseSettingsResize")
+            && window.is_window_active() && !window.has_active_prompt()
+            && hosted_jump_view(state, Some(view.clone()), contexts, receipt, window, app).is_some();
+        return view.update(app, |view, cx| {
+            view.handle_mouse_settings_jump(receipt, allowed, window, cx)
+        });
+    }
+    if context_stack_has_primary(contexts, "MouseGesturesPane")
+        || context_stack_has_primary(contexts, "MouseGesturesWindow")
+    {
+        if dialog || popup || !window.is_window_active() || window.has_active_prompt() {
+            return false;
+        }
+        let editor = root.upgrade().and_then(|root| {
+            let state = root.read(app);
+            if state.restart_admission.is_fenced() { return None; }
+            hosted_jump_view(state, state.gesture_editor.clone(), contexts, receipt, window, app)
+        });
+        return editor.is_some_and(|editor| {
+            gesture_editor::dispatch_editor_jump(&editor, receipt, window, app)
         });
     }
     if context_stack_has_primary(contexts, "DataHealthPane") {
@@ -635,13 +675,15 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if matches!(editor_popup, Some(EditorScope::MarkdownStudio | EditorScope::Diagram)) {
+        if matches!(editor_popup, Some(EditorScope::MarkdownStudio | EditorScope::Diagram | EditorScope::BatchRename)) {
             if !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
                 || root.restart_admission.is_fenced() || root.floating_workspace.active_capture().is_some()
             {
                 return false;
             }
-            if editor_popup == Some(EditorScope::MarkdownStudio) {
+            if editor_popup == Some(EditorScope::BatchRename) {
+                batch_rename = hosted_jump_view(root, root.batch_rename_view.clone(), contexts, receipt, window, cx);
+            } else if editor_popup == Some(EditorScope::MarkdownStudio) {
                 markdown = hosted_jump_view(root, root.markdown_studio.clone(), contexts, receipt, window, cx);
             } else {
                 diagram = hosted_jump_view(root, root.diagram_studio.clone(), contexts, receipt, window, cx);
@@ -898,6 +940,9 @@ pub(super) fn dispatch(
         return view.update(app, |view, cx| view.handle_file_lock_jump(receipt, window, cx));
     }
     if let Some(view) = batch_rename {
+        if editor_popup == Some(EditorScope::BatchRename) {
+            return view.update(app, |view, cx| view.handle_batch_rename_rule_chooser_key(receipt, window, cx));
+        }
         return view.update(app, |view, cx| view.handle_batch_rename_jump(receipt, window, cx));
     }
     if let Some(view) = search_replace {
@@ -1085,6 +1130,19 @@ pub(super) fn host_matches(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn binding_category_never_claims_a_nested_popup() {
+        use super::{binding_dialog_owns_popup, KeyContext};
+        let owns = |names: &[&str]| {
+            let stack: Vec<_> = names.iter().map(|name| KeyContext::parse(name).unwrap()).collect();
+            binding_dialog_owns_popup(&stack)
+        };
+        assert!(owns(&["Dialog", "GestureBindingDialog", "Input"]));
+        assert!(owns(&["PopupMenu", "GestureBindingCategory", "Button"]));
+        assert!(!owns(&["PopupMenu", "GestureBindingCategory", "PopupMenu", "Button"]));
+        assert!(!owns(&["GestureBindingCategory", "PopupMenu", "Input"]));
+    }
+
+    #[test]
     fn editor_popup_jump_stays_with_the_innermost_menu() {
         use super::{editor_popup_scope, EditorScope, KeyContext};
         let route = |names: &[&str]| {
@@ -1096,6 +1154,7 @@ mod tests {
             ("CalculationChartSelector", EditorScope::Charts),
             ("MarkdownStudioPopup", EditorScope::MarkdownStudio),
             ("DiagramStudioPopup", EditorScope::Diagram),
+            ("BatchRenameRuleChooser", EditorScope::BatchRename),
         ] {
             assert_eq!(route(&["CalculationPad", "PopupMenu", name, "Button"]), Some(scope));
             assert_eq!(route(&["PopupMenu", name, "PopupMenu", "Button"]), None);

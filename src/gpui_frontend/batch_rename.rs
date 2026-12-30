@@ -3,6 +3,7 @@
 use super::*;
 mod folder_tree;
 mod jump;
+mod rule_chooser;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     batch_rename::{
@@ -464,7 +465,10 @@ pub(super) struct BatchRenameView {
     protect: bool,
     rules: Vec<RuleDraft>,
     next_rule_id: u64,
-    adding_rule: bool,
+    new_rule_kind: RuleKind,
+    rule_trigger: FocusHandle,
+    rule_popup_focus: FocusHandle,
+    rule_chooser: Option<rule_chooser::Chooser>,
     rule_error: Option<String>,
     filter: Entity<InputState>,
     _subscriptions: [Subscription; 1],
@@ -551,7 +555,10 @@ impl BatchRenameView {
             protect: true,
             rules: Vec::new(),
             next_rule_id: 0,
-            adding_rule: false,
+            new_rule_kind: RuleKind::Prefix,
+            rule_trigger: cx.focus_handle(),
+            rule_popup_focus: cx.focus_handle(),
+            rule_chooser: None,
             rule_error: None,
             filter,
             _subscriptions: subscriptions,
@@ -603,6 +610,9 @@ impl BatchRenameView {
         self.native = native;
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.rule_trigger = cx.focus_handle();
+        self.rule_popup_focus = cx.focus_handle();
+        self.rule_chooser = None;
         self.confirmation = None;
         // A pending preview is bound to the old mount. Rebuild it for the new mount.
         if self.review.is_some() {
@@ -628,6 +638,7 @@ impl BatchRenameView {
     }
 
     fn clear_scan(&mut self) {
+        self.rule_chooser = None;
         self.expanded_folders.clear();
         self.confirmation = None;
         if let Some(pending) = self.pending.take() {
@@ -1173,7 +1184,6 @@ impl BatchRenameView {
             fields.push(input);
         }
         self.rules.push(RuleDraft { id, kind, fields, _subscriptions: subscriptions });
-        self.adding_rule = false;
         self.request_preview(cx);
     }
 
@@ -1477,6 +1487,8 @@ impl BatchRenameView {
     fn rules(&self, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount;
         let weak = cx.weak_entity();
+        let kind = self.new_rule_kind;
+        let enabled = self.rule_controls_enabled();
         let mut body = div()
             .flex()
             .flex_col()
@@ -1491,41 +1503,30 @@ impl BatchRenameView {
                     .gap_2()
                     .child(
                         self.jump.checkbox(checkbox("rename-protect", "Protect extension (default)", self.protect, cx)
+                            .disabled(!enabled)
                             .on_change(move |state, _, _, app| {
                                 let _ = weak.update(app, |view, cx| {
-                                    if view.current(mount) {
+                                    if view.current(mount) && view.rule_controls_enabled() && view.rule_chooser.is_none() {
                                         view.protect = state == CheckboxState::Checked;
                                         view.request_preview(cx);
                                     }
                                 });
-                            }), "protect", "Protect extension", 100_000, true, cx),
+                            }), "protect", "Protect extension", 100_000, enabled, cx),
                     )
+                    .child(self.rule_type_selector(cx))
                     .child(
                         self.jump.button(Button::new("rename-add")
                             .label("Add rule")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if view.current(mount) {
-                                    view.adding_rule = !view.adding_rule;
-                                    cx.notify();
+                            .disabled(!enabled || self.rule_chooser.is_some())
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.current(mount) && view.rule_controls_enabled()
+                                    && view.rule_chooser.is_none() && view.new_rule_kind == kind
+                                {
+                                    view.add_rule(kind, window, cx);
                                 }
-                            })), "add-rule", "Add rule", 100_001, true, cx),
+                            })), "add-rule", "Add rule", 100_002, enabled && self.rule_chooser.is_none(), cx),
                     ),
             );
-        if self.adding_rule {
-            let mut choices = div().flex().flex_wrap().gap_2();
-            for (index, kind) in RuleKind::ALL.into_iter().enumerate() {
-                choices = choices.child(
-                    self.jump.button(Button::new(("rename-kind", index))
-                        .label(kind.label())
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.current(mount) {
-                                view.add_rule(kind, window, cx);
-                            }
-                        })), format!("rule-kind/{index}"), kind.label(), 100_010 + index as u64, true, cx),
-                );
-            }
-            body = body.child(choices);
-        }
         if let Some(error) = &self.rule_error {
             body = body.child(Label::new(error.clone()));
         }

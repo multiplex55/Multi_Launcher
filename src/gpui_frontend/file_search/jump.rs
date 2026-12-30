@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 use scoped_jump::ScopedJump;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[derive(PartialEq)]
 struct Scope {
@@ -42,6 +42,7 @@ pub(super) struct Jump {
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     controls: RefCell<HashMap<String, FocusHandle>>,
     targets: RefCell<Vec<Target>>,
+    radio_hint_symbols: Cell<usize>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -77,6 +78,7 @@ impl Jump {
             draft: None,
             controls: Default::default(),
             targets: Default::default(),
+            radio_hint_symbols: Cell::new(1),
             _subscriptions: [blur, activation],
         }
     }
@@ -103,6 +105,17 @@ fn checked_result(
 
 fn measured(frame: &JumpGeometryFrame, core: &ScopedJump, id: &TargetId) -> bool {
     frame.generation == core.generation && frame.has_target(id)
+}
+
+fn hint_symbols_for(count: usize, alphabet: usize) -> usize {
+    let alphabet = alphabet.max(2);
+    let mut symbols = 1;
+    let mut capacity = alphabet;
+    while capacity < count {
+        capacity = capacity.saturating_mul(alphabet);
+        symbols += 1;
+    }
+    symbols
 }
 
 impl FileSearchView {
@@ -202,6 +215,14 @@ impl FileSearchView {
                         cx.notify();
                         return;
                     }
+                    let symbols = hint_symbols_for(frame.targets.len(), jump.core.controller.alphabet().symbols().len());
+                    if symbols > jump.radio_hint_symbols.get() {
+                        // Reserve space before Jump starts, and never shrink it
+                        // while a prefix or a changing viewport is being measured.
+                        jump.radio_hint_symbols.set(symbols);
+                        cx.notify();
+                        return;
+                    }
                     let controller = &mut jump.core.controller;
                     if !window.is_window_active() || !view.focus.contains_focused(window, cx) {
                         if controller.retire() {
@@ -230,6 +251,16 @@ impl FileSearchView {
                 .or_insert_with(|| cx.focus_handle().tab_stop(true))
                 .clone(),
         )
+    }
+
+    /// Leave the badge area clear of the radio label while Jump is active.
+    pub(super) fn radio_hint_space(&self, cx: &App) -> Option<(f32, f32)> {
+        let jump = self.jump.as_ref().filter(|jump| jump.draft.is_some())?;
+        let metrics = appearance::current(cx).metrics;
+        Some((
+            jump_mode::jump_badge_width(jump.radio_hint_symbols.get(), metrics),
+            jump_mode::jump_badge_height(metrics),
+        ))
     }
 
     pub(super) fn jump_button(
@@ -446,6 +477,16 @@ mod tests {
     use gpui_kit::{Bounds, point, size};
     use multi_launcher::gui::theme::{SystemAppearance, resolve_theme};
     use multi_launcher::launcher::jump_mode::TargetMetadata;
+
+    #[::core::prelude::v1::test]
+    fn radio_hint_space_covers_the_longest_allocated_code() {
+        assert_eq!(hint_symbols_for(0, 26), 1);
+        assert_eq!(hint_symbols_for(26, 26), 1);
+        assert_eq!(hint_symbols_for(27, 26), 2);
+        assert_eq!(hint_symbols_for(676, 26), 2);
+        assert_eq!(hint_symbols_for(677, 26), 3);
+        assert_eq!(hint_symbols_for(5, 2), 3);
+    }
 
     #[::core::prelude::v1::test]
     fn file_search_jump_checks_projection_exact_path_search_and_content_occurrence() {

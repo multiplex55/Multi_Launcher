@@ -340,26 +340,26 @@ impl GestureEditor {
                     .gap_1()
                     .child(Label::new(format!("Recorded tokens: {recorded_tokens}")))
                     .child(
-                        Button::new("gesture-use-recording")
+                        self.editor_jump_button(format!("record-use-{index}"), "Use Recording", Button::new("gesture-use-recording")
                             .label("Use Recording")
                             .disabled(disabled || preview.is_none() || self.recording.is_some())
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.use_recording(window, cx)),
-                            ),
+                            ), !(disabled || preview.is_none() || self.recording.is_some()), cx),
                     )
                     .child(
-                        Button::new("gesture-clear-recording")
+                        self.editor_jump_button(format!("record-clear-{index}"), "Clear Recording", Button::new("gesture-clear-recording")
                             .label("Clear Recording")
                             .disabled(busy || (preview.is_none() && self.recording.is_none()))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.cancel_recording(cx);
                                 view.recording_preview = None;
                                 cx.notify();
-                            })),
+                            })), !(busy || (preview.is_none() && self.recording.is_none())), cx),
                     )
                     .when(!row.stroke.is_empty(), |controls| {
                         controls.child(
-                            Button::new("gesture-clear-saved")
+                            self.editor_jump_button(format!("record-clear-saved-{index}"), "Clear Saved", Button::new("gesture-clear-saved")
                                 .label("Clear Saved")
                                 .disabled(disabled)
                                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -375,7 +375,7 @@ impl GestureEditor {
                                             cx,
                                         );
                                     }
-                                })),
+                                })), !disabled, cx),
                         )
                     }),
             )

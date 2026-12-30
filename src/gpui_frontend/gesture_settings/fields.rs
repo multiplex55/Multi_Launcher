@@ -1,10 +1,9 @@
 //! Compact controls for the dedicated gesture settings body.
 use super::super::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use super::super::*;
-use super::{GestureTarget, navigation::Measure};
+use super::{GestureTarget, choices::ChoiceOwner, navigation::Measure, jump::Paint};
 use gpui_kit::component::{
     Sizable as _, Size,
-    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use multi_launcher::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use multi_launcher::plugins::mouse_gestures::{MouseGestureSettings, add_ignore_window_title};
@@ -336,6 +335,10 @@ impl Fields {
         ]
     }
 
+    pub(super) fn dragging_number(&self) -> bool {
+        self.numerics.iter().any(|control| control.drag.borrow().is_some())
+    }
+
     pub(super) fn replace_inputs(
         &mut self,
         [
@@ -523,6 +526,8 @@ impl Fields {
         open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         trail_swatch: AnyElement,
         measure: Option<Measure>,
+        jump: Paint,
+        owner: ChoiceOwner,
     ) -> impl IntoElement {
         DeferredFields {
             fields: self.clone(),
@@ -532,6 +537,8 @@ impl Fields {
             on_edit,
             open_picker: Rc::new(open_picker),
             measure,
+            jump,
+            owner,
             trail_swatch,
         }
     }
@@ -546,6 +553,8 @@ impl Fields {
         open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         trail_swatch: AnyElement,
         measure: Option<Measure>,
+        jump: Paint,
+        owner: ChoiceOwner,
         cx: &App,
     ) -> AnyElement {
         let chrome = appearance::current(cx);
@@ -557,7 +566,7 @@ impl Fields {
         };
         let checkbox = |target, id, focus, label, checked, edit| {
             let control = check(id, focus, label, checked, disabled, edit, &on_edit, palette);
-            measured(target, div().flex().flex_col().child(control))
+            measured(target, div().flex().flex_col().child(jump.field(target, control, cx)))
         };
 
         div()
@@ -593,7 +602,7 @@ impl Fields {
             ))
             .child(
                 measured(GestureTarget::TrailColor, row("Trail color"))
-                    .child(trail_swatch)
+                    .child(jump.field(GestureTarget::TrailColor, trail_swatch, cx))
                     .child(input(
                         &self.color,
                         "Trail color, hexadecimal RGBA",
@@ -601,37 +610,37 @@ impl Fields {
                         text_disabled,
                     )),
             )
-            .child(measured(GestureTarget::TrailWidth, numeric_row("Trail width")).child(numeric_input(
+            .child(measured(GestureTarget::TrailWidth, numeric_row("Trail width")).child(jump.field(GestureTarget::TrailWidth, numeric_input(
                 NumericField::Width,
                 &self.width,
                 &self.numerics[0],
                 "Trail width, 1 to 20",
                 text_disabled,
                 &on_edit,
-            )))
+            ), cx)))
             .child(rule(border))
             .child(Label::new("Timing / Performance")
                 .text_size(px(chrome.metrics.heading_text_size * (17.0 / 18.0)))
                 .line_height(px(18.0)))
             .child(
-                measured(GestureTarget::TrailInterval, numeric_row("Trail refresh interval (ms)")).child(numeric_input(
+                measured(GestureTarget::TrailInterval, numeric_row("Trail refresh interval (ms)")).child(jump.field(GestureTarget::TrailInterval, numeric_input(
                     NumericField::TrailInterval,
                     &self.trail_interval,
                     &self.numerics[1],
                     "Trail refresh interval, 4 to 250 milliseconds",
                     text_disabled,
                     &on_edit,
-                )),
+                ), cx)),
             )
             .child(
-                measured(GestureTarget::RecognitionInterval, numeric_row("Recognition interval (ms)")).child(numeric_input(
+                measured(GestureTarget::RecognitionInterval, numeric_row("Recognition interval (ms)")).child(jump.field(GestureTarget::RecognitionInterval, numeric_input(
                     NumericField::RecognitionInterval,
                     &self.recognition_interval,
                     &self.numerics[2],
                     "Recognition interval, 4 to 500 milliseconds",
                     text_disabled,
                     &on_edit,
-                )),
+                ), cx)),
             )
             .child(
                 div()
@@ -650,24 +659,24 @@ impl Fields {
             ))
             .child(
                 measured(GestureTarget::HintOffsetX, row("Hint offset (x, y)"))
-                    .child(numeric_input(
+                    .child(jump.field(GestureTarget::HintOffsetX, numeric_input(
                         NumericField::HintX,
                         &self.hint_x,
                         &self.numerics[NumericField::HintX.index()],
                         "Horizontal hint offset, −200 to 200",
                         text_disabled,
                         &on_edit,
-                    ))
-                    .child(numeric_input(
+                    ), cx))
+                    .child(jump.field(GestureTarget::HintOffsetY, numeric_input(
                         NumericField::HintY,
                         &self.hint_y,
                         &self.numerics[NumericField::HintY.index()],
                         "Vertical hint offset, −200 to 200",
                         text_disabled,
                         &on_edit,
-                    )),
+                    ), cx)),
             )
-            .child(measured(GestureTarget::WheelCycleGate, row("Wheel cycling")).child(choice(
+            .child(measured(GestureTarget::WheelCycleGate, row("Wheel cycling")).child(super::choices::trigger(GestureTarget::WheelCycleGate, owner.clone(), &jump, cx,
                 "gesture-settings-wheel",
                 &self.controls.wheel,
                 settings.wheel_cycle_gate,
@@ -677,10 +686,9 @@ impl Fields {
                     (WheelCycleGate::Shift, "Shift + wheel"),
                 ],
                 Edit::Wheel,
-                &on_edit,
             )))
             .child(rule(border))
-            .child(measured(GestureTarget::CancelBehavior, row("Cancel behavior")).child(choice(
+            .child(measured(GestureTarget::CancelBehavior, row("Cancel behavior")).child(super::choices::trigger(GestureTarget::CancelBehavior, owner.clone(), &jump, cx,
                 "gesture-settings-cancel",
                 &self.controls.cancel,
                 settings.cancel_behavior,
@@ -690,9 +698,8 @@ impl Fields {
                     (CancelBehavior::PassThroughClick, "Pass through right-click"),
                 ],
                 Edit::Cancel,
-                &on_edit,
             )))
-            .child(measured(GestureTarget::NoMatchBehavior, row("No-match behavior")).child(choice(
+            .child(measured(GestureTarget::NoMatchBehavior, row("No-match behavior")).child(super::choices::trigger(GestureTarget::NoMatchBehavior, owner.clone(), &jump, cx,
                 "gesture-settings-no-match",
                 &self.controls.no_match,
                 settings.no_match_behavior,
@@ -706,7 +713,6 @@ impl Fields {
                     (NoMatchBehavior::ShowNoMatchHint, "Show no-match hint"),
                 ],
                 Edit::NoMatch,
-                &on_edit,
             )))
             .child(
                 div()
@@ -714,14 +720,14 @@ impl Fields {
                     .child("Fallback runs when a gesture does not match; default is pass-through right-click."),
             )
             .child(rule(border))
-            .child(self.render_ignored(settings, disabled, text_disabled, on_edit, measure.clone()))
+            .child(self.render_ignored(settings, disabled, text_disabled, on_edit, measure.clone(), &jump, cx))
             .child(
                 div().child(
-                    Button::new("gesture-settings-select-window")
+                    jump.button(Button::new("gesture-settings-select-window")
                         .label("Select window...")
                         .with_size(Size::Small)
                         .disabled(disabled || !cfg!(windows))
-                        .on_click(open_picker),
+                        .on_click(open_picker), "Select window", u64::MAX - 3, !disabled && cfg!(windows), cx),
                 ),
             )
             .child(div().text_sm().child(
@@ -738,6 +744,8 @@ impl Fields {
         text_disabled: bool,
         on_edit: EditHandler,
         measure: Option<Measure>,
+        jump: &Paint,
+        cx: &App,
     ) -> AnyElement {
         let add_input = self.ignore.clone();
         let on_add = on_edit.clone();
@@ -757,7 +765,7 @@ impl Fields {
                     .ignore_window_titles
                     .iter()
                     .cloned()
-                    .map(|title| ignored_title_row(title, disabled, on_edit.clone())),
+                    .enumerate().map(|(index, title)| ignored_title_row(index, title, disabled, on_edit.clone(), jump, cx)),
             )
             .child(
                 div()
@@ -774,21 +782,21 @@ impl Fields {
                             .flex_1()
                             .min_w(px(0.0))
                             .child(
-                                Input::new(&self.ignore)
+                                jump.field(GestureTarget::IgnoreWindowTitles, Input::new(&self.ignore)
                                     .aria_label("Ignored window title")
                                     .with_size(Size::Small)
-                                    .readonly(text_disabled),
+                                    .readonly(text_disabled), cx),
                             ),
                     )
                     .child(
-                        Button::new("gesture-settings-ignore-add")
+                        jump.button(Button::new("gesture-settings-ignore-add")
                             .label("Add")
                             .with_size(Size::Small)
                             .disabled(disabled)
                             .on_click(move |_, window, cx| {
                                 let title = add_input.read(cx).value().to_string();
                                 on_add(Edit::AddTitle(title), window, cx);
-                            }),
+                            }), "Add ignored window", u64::MAX - 4, !disabled, cx),
                     ),
             )
             .into_any_element()
@@ -804,6 +812,8 @@ struct DeferredFields {
     on_edit: EditHandler,
     trail_swatch: AnyElement,
     measure: Option<Measure>,
+    jump: Paint,
+    owner: ChoiceOwner,
     open_picker: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
 }
 
@@ -817,13 +827,15 @@ impl RenderOnce for DeferredFields {
             move |event, window, app| (self.open_picker)(event, window, app),
             self.trail_swatch,
             self.measure,
+            self.jump,
+            self.owner,
             cx,
         )
     }
 }
 
 #[inline(never)]
-fn ignored_title_row(title: String, disabled: bool, on_remove: EditHandler) -> AnyElement {
+fn ignored_title_row(index: usize, title: String, disabled: bool, on_remove: EditHandler, jump: &Paint, cx: &App) -> AnyElement {
     let label_id = SharedString::from(format!("gesture-settings-ignore-title:{title}"));
     let remove_id = SharedString::from(format!("gesture-settings-ignore-remove-{title}"));
     div()
@@ -837,13 +849,13 @@ fn ignored_title_row(title: String, disabled: bool, on_remove: EditHandler) -> A
                 .child(Label::new(title.clone()).id(label_id)),
         )
         .child(
-            Button::new(remove_id)
+            jump.button(Button::new(remove_id)
                 .label("Remove")
                 .with_size(Size::Small)
                 .disabled(disabled)
                 .on_click(move |_, window, cx| {
                     on_remove(Edit::RemoveTitle(title.clone()), window, cx)
-                }),
+                }), "Remove ignored window", 13 + index as u64, !disabled, cx),
         )
         .into_any_element()
 }
@@ -1105,40 +1117,6 @@ fn check(
                 )
                 .child(Label::new(label).id(label)),
         )
-}
-
-fn choice<T: Copy + Eq + 'static, const N: usize>(
-    id: &'static str,
-    focus: &FocusHandle,
-    current: T,
-    disabled: bool,
-    options: [(T, &'static str); N],
-    edit: fn(T) -> Edit,
-    on_edit: &EditHandler,
-) -> impl IntoElement {
-    let caption = options
-        .iter()
-        .find_map(|(value, label)| (*value == current).then_some(*label))
-        .unwrap_or_default();
-    let on_edit = on_edit.clone();
-    div().id(id).accessibility_id(id).child(
-        Button::new(id)
-            .track_focus(focus)
-            .label(caption)
-            .with_size(Size::Small)
-            .disabled(disabled)
-            .dropdown_menu(move |mut menu, _, _| {
-                for (value, label) in options {
-                    let on_edit = on_edit.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(value == current)
-                            .on_click(move |_, window, cx| on_edit(edit(value), window, cx)),
-                    );
-                }
-                menu
-            }),
-    )
 }
 
 #[cfg(test)]

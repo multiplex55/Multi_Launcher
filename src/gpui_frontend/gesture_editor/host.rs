@@ -438,6 +438,20 @@ impl GestureEditor {
                     .is_mounted(FLOATING_KEY, self.floating_mount_identity()))
     }
 
+    // Initial loading only reads the retained owner's snapshot. The window may
+    // still be acquiring foreground activation after a detached-host transfer.
+    // Require the exact installed host and mount without granting effect authority.
+    pub(super) fn initial_read_host_current(&self, window: &Window, cx: &Context<Self>) -> bool {
+        let (Some(native), Some(root)) = (self.host_native, self.root.upgrade()) else { return false; };
+        let root = root.read(cx);
+        self.open && !self.rehosting && self.lost_host.is_none() && self.mount.is_current()
+            && self.host.window_id() == window.window_handle().window_id()
+            && checked_native_window(window).ok().flatten() == Some(native)
+            && native_window_is_valid(native) && self.host_is_tracked(root, native)
+            && root.gesture_editor.as_ref().is_some_and(|editor| editor.entity_id() == cx.entity_id())
+            && !root.restart_admission.is_fenced()
+    }
+
     pub(in crate::gpui_frontend) fn transition_source_current(
         &self,
         root: &RootWindow,
@@ -774,6 +788,7 @@ impl GestureEditor {
         self.close_focus = cx.focus_handle();
         self.collapse_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        if let Some(jump) = self.jump.as_mut() { jump.rebind(); }
         self.row_enabled_focus.clear();
         self.sync_row_focus(cx);
     }

@@ -680,7 +680,7 @@ impl FileSearchView {
             .child(div().flex().flex_wrap().items_center().gap(px(6.0))
                 .child(div().flex().items_center().gap(px(6.0)).w(px(346.0)).max_w_full().flex_shrink_0()
                     .child(Label::new("Type").id("file-search-type-label").text_size(px(13.0)).flex_shrink_0())
-                    .child(types))
+                    .child(div().flex_1().min_w(px(0.0)).child(types)))
                 .when(size_active, |row| row.child(
                     Label::new("Files only while File Size is active; your type preference is retained.")
                         .id("file-search-type-size-hint").text_size(px(12.5)).line_height(px(16.0))

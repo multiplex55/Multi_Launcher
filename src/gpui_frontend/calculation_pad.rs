@@ -7329,7 +7329,7 @@ impl Render for CalculationPadView {
         }
         if self.inspector.open {
             panel = panel.child(self.body_section(BodySection::Inspector, cx).w_full().flex_shrink_0()
-                .child(self.render_inspector(cx)));
+                .child(self.render_inspector(&jump_draft, cx)));
         }
         if let Some(editable_inputs_panel) = editable_inputs_panel {
             panel = panel.child(editable_inputs_panel);

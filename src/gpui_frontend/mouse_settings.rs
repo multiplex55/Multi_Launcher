@@ -9,6 +9,7 @@ use multi_launcher::coordinate_tool::{
 use utility_host::HostedUtility;
 use utility_mount::{MountOwner, MountReceipt, UtilityPopup};
 use floating_workspace::PointerKind;
+mod jump;
 
 pub(super) const KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MouseSettings;
@@ -329,6 +330,8 @@ pub(super) struct Panel {
     draft: Draft,
     readout: Readout,
     sliders: Vec<(Field, Entity<SliderState>, Subscription)>,
+    jump: jump::Paint,
+    body_scroll: ScrollHandle,
     section: Group,
     pending: bool,
     ready: bool,
@@ -416,6 +419,8 @@ impl Panel {
             draft,
             readout,
             sliders,
+            jump: jump::Paint::default(),
+            body_scroll: ScrollHandle::new(),
             section: Group::Coordinates,
             pending: false,
             ready,
@@ -543,8 +548,8 @@ impl Panel {
         group: Group,
         label: &'static str,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        Button::new(label)
+    ) -> AnyElement {
+        let button = Button::new(label)
             .small()
             .label(label)
             .on_click(cx.listener(move |panel, _, window, cx| {
@@ -552,13 +557,14 @@ impl Panel {
                     panel.section = group;
                     cx.notify();
                 }
-            }))
+            }));
+        self.jump.button(button, jump::Control::Group(group), true, cx)
     }
-    fn toggle(&self, mode: Mode, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toggle(&self, mode: Mode, label: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let enabled = mode.enabled(&self.readout.runtime);
         let mount = self.mount.clone();
         let weak = cx.entity().downgrade();
-        Checkbox::new(label)
+        let checkbox = Checkbox::new(label)
             .checked(enabled)
             .accessibility_label(label)
             .on_change(move |state, _, window, app| {
@@ -573,17 +579,19 @@ impl Panel {
                     }
                 });
             })
-            .child(settings_editor::checkbox_content(label, enabled, cx))
+            .child(settings_editor::checkbox_content(label, enabled, cx));
+        self.jump.checkbox(checkbox, jump::Control::Session(mode), true, cx)
     }
     fn choice(
         &self,
+        control: jump::Control,
         label: &'static str,
         value: String,
         edit: fn(&mut CoordinateToolPreferences),
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let mount = self.mount.clone();
-        Button::new(label)
+        let button = Button::new(label)
             .small()
             .label(format!("{label}  {value}"))
             .on_click(cx.listener(move |panel, _, window, cx| {
@@ -591,7 +599,8 @@ impl Panel {
                     edit(&mut panel.draft.draft);
                     cx.notify();
                 }
-            }))
+            }));
+        self.jump.button(button, control, true, cx)
     }
     fn render_field(&self, field: Field, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (_, state, _) = self.sliders.iter().find(|(f, _, _)| *f == field)?;
@@ -612,7 +621,7 @@ impl Panel {
                         .child(Label::new(format!("{}  {value}", field.label()))),
                 )
                 .child(
-                    Slider::new(state)
+                    self.jump.slider(Slider::new(state)
                         .accessibility_label(field.label())
                         .w(px(160.))
                         .h(px(24.))
@@ -645,7 +654,7 @@ impl Panel {
                                                 .bg(fill),
                                         ),
                                 ),
-                        ),
+                        ), field, cx),
                 )
                 .into_any_element(),
         )
@@ -657,6 +666,7 @@ impl Render for Panel {
             return Empty.into_any_element();
         }
         self.sync_sliders(window, cx);
+        let publisher = self.prepare_mouse_settings_jump(cx);
         let mut body = div()
             .id("mouse-settings-body")
             .flex()
@@ -664,14 +674,15 @@ impl Render for Panel {
             .gap_2()
             .p_3()
             .when(self.popout, |d| {
-                d.child(
+                d.child(self.jump.button(
                     Button::new("mouse-settings-dock")
                         .label("Dock to launcher")
                         .small()
                         .on_click(cx.listener(|panel, _, window, cx| {
                             panel.request_rehost(false, window, cx)
                         })),
-                )
+                    jump::Control::Dock, true, cx,
+                ))
             })
             .child(
                 div()
@@ -703,6 +714,7 @@ impl Render for Panel {
             Group::Coordinates => {
                 body = body
                     .child(self.choice(
+                        jump::Control::Space,
                         "Coordinate space",
                         format!("{:?}", self.draft.draft.space),
                         |p| {
@@ -715,6 +727,7 @@ impl Render for Panel {
                         cx,
                     ))
                     .child(self.choice(
+                        jump::Control::HudDetail,
                         "HUD detail",
                         format!("{:?}", self.draft.draft.hud_detail),
                         |p| {
@@ -728,6 +741,7 @@ impl Render for Panel {
             }
             Group::Click => {
                 body = body.child(self.choice(
+                    jump::Control::ClickStyle,
                     "Style",
                     format!("{:?}", self.draft.draft.click.style),
                     |p| {
@@ -743,6 +757,7 @@ impl Render for Panel {
             Group::Crosshair => {
                 body = body
                     .child(self.bool_choice(
+                        jump::Control::CrossGuides,
                         "Virtual desktop guides",
                         self.draft.draft.crosshair.virtual_desktop_guides,
                         |p| {
@@ -751,6 +766,7 @@ impl Render for Panel {
                         cx,
                     ))
                     .child(self.bool_choice(
+                        jump::Control::CrossOutline,
                         "High contrast outline",
                         self.draft.draft.crosshair.high_contrast_outline,
                         |p| p.crosshair.high_contrast_outline = !p.crosshair.high_contrast_outline,
@@ -759,6 +775,7 @@ impl Render for Panel {
             }
             Group::Halo => {
                 body = body.child(self.bool_choice(
+                    jump::Control::HaloOutline,
                     "Outline",
                     self.draft.draft.halo.outline_enabled,
                     |p| p.halo.outline_enabled = !p.halo.outline_enabled,
@@ -768,6 +785,7 @@ impl Render for Panel {
             Group::Magnifier => {
                 body = body
                     .child(self.choice(
+                        jump::Control::ZoomMode,
                         "Destination",
                         format!("{:?}", self.draft.draft.zoom.mode),
                         |p| {
@@ -779,6 +797,7 @@ impl Render for Panel {
                         cx,
                     ))
                     .child(self.bool_choice(
+                        jump::Control::ZoomOutline,
                         "Outline",
                         self.draft.draft.zoom.outline_enabled,
                         |p| p.zoom.outline_enabled = !p.zoom.outline_enabled,
@@ -793,7 +812,7 @@ impl Render for Panel {
             _ => None,
         };
         if let Some(reset) = reset {
-            body = body.child(self.choice("Reset draft", String::new(), reset, cx));
+            body = body.child(self.choice(jump::Control::Reset(self.section), "Reset draft", String::new(), reset, cx));
         }
         for &field in Field::ALL.iter().filter(|f| f.group() == self.section) {
             if let Some(row) = self.render_field(field, cx) {
@@ -813,7 +832,7 @@ impl Render for Panel {
         let footer = div()
             .flex()
             .gap_2()
-            .child(
+            .child(self.jump.button(
                 Button::new("mouse-apply")
                     .label("Apply")
                     .primary()
@@ -832,8 +851,9 @@ impl Render for Panel {
                             ));
                         }
                     })),
-            )
-            .child(
+                jump::Control::Apply, self.draft.dirty(), cx,
+            ))
+            .child(self.jump.button(
                 Button::new("mouse-cancel")
                     .label("Cancel")
                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -841,8 +861,9 @@ impl Render for Panel {
                             cx.emit(Action::Close(cancel_mount.clone()));
                         }
                     })),
-            )
-            .child(
+                jump::Control::Cancel, true, cx,
+            ))
+            .child(self.jump.button(
                 Button::new("mouse-close")
                     .label("Close")
                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -850,16 +871,20 @@ impl Render for Panel {
                             cx.emit(Action::Close(close_mount.clone()));
                         }
                     })),
-            );
+                jump::Control::Close, true, cx,
+            ));
         div()
             .size_full()
             .flex()
             .flex_col()
+            .track_focus(&self.focus)
+            .key_context("MouseSettingsPane")
             .child(
                 div()
                     .id("mouse-settings-scroll")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.body_scroll)
                     .child(
                         body.child(Label::new(status))
                             .when_some(self.readout.error.clone(), |d, error| {
@@ -877,6 +902,7 @@ impl Render for Panel {
                     ),
             )
             .child(div().p_3().child(footer))
+            .children(publisher)
             .into_any_element()
     }
 }
@@ -956,12 +982,14 @@ impl Panel {
 
     fn bool_choice(
         &self,
+        control: jump::Control,
         label: &'static str,
         enabled: bool,
         edit: fn(&mut CoordinateToolPreferences),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.choice(
+            control,
             label,
             if enabled { "On".into() } else { "Off".into() },
             edit,

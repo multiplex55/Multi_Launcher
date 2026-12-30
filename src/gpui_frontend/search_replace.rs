@@ -18,7 +18,9 @@ use multi_launcher::{
         TextSearchResult,
     },
 };
+mod choices;
 mod jump;
+use choices::ChoiceGroup;
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::SearchReplace;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 560.,
@@ -1526,18 +1528,7 @@ impl SearchReplaceView {
             )))
             .child(div().max_w(px(520.)).child(self.jump.field(Input::new(&self.file_filter).aria_label("Filter files by path"),
                 "file-filter", "Filter files", 20, self.file_filter.read(cx).focus_handle(cx), cx)))
-            .child(self.jump.button(Button::new("replace-file-sort").label(match self.file_sort {
-                FileSort::Path => "Sort: Path order",
-                FileSort::MatchCount => "Sort: Match count",
-            }).on_click(cx.listener(|view, _, _, cx| {
-                view.file_sort = match view.file_sort {
-                    FileSort::Path => FileSort::MatchCount,
-                    FileSort::MatchCount => FileSort::Path,
-                };
-                view.file_view_revision = view.file_view_revision.wrapping_add(1);
-                view.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
-            })), "file-sort", "Sort files", 21, true, cx))
+            .child(self.choice_row(ChoiceGroup::Sort, cx))
             .child(div().flex().gap_2().children([true, false].into_iter().map(|checked| {
                 let indices = visible.clone();
                 let owner = cx.weak_entity();
@@ -1554,7 +1545,7 @@ impl SearchReplaceView {
                     });
                 self.jump.button(button, if checked { "select-visible" } else { "clear-visible" },
                     if checked { "Select visible matches" } else { "Clear visible matches" },
-                    if checked { 22 } else { 23 }, true, cx)
+                    if checked { 23 } else { 24 }, true, cx)
             })))
             .child(file_list)
             .child(Label::new(format!(
@@ -1721,28 +1712,21 @@ impl Render for SearchReplaceView {
                     .child(self.jump.field(Input::new(&self.query).aria_label("Search pattern"),
                         "pattern", "Search pattern", 4, self.query.read(cx).focus_handle(cx), cx)),
             )
-            .child(self.jump.button(Button::new("replace-pattern-mode").label(if self.scope.regex { "Search mode: Rust regex" } else { "Search mode: Literal" }).on_click(cx.listener(|view, _, _, cx| {
-                view.scope.regex = !view.scope.regex;
-                view.invalidate("Search mode changed. Run Search to refresh.");
-                cx.notify();
-            })), "pattern-mode", "Search pattern mode", 5, true, cx))
+            .child(self.choice_row(ChoiceGroup::Pattern, cx))
             .child(self.jump.button(Button::new("replace-case").label(if self.scope.case_sensitive { "Case sensitive: On" } else { "Case sensitive: Off" }).on_click(cx.listener(|view, _, _, cx| {
                 view.scope.case_sensitive = !view.scope.case_sensitive;
                 view.invalidate("Case sensitivity changed. Run Search to refresh.");
                 cx.notify();
-            })), "case-sensitive", "Case sensitive", 6, true, cx))
+            })), "case-sensitive", "Case sensitive", 7, true, cx))
             .child(Label::new("Replace with"))
             .child(
                 div()
                     .max_w(px(520.))
                     .flex_shrink_0()
                     .child(self.jump.field(Input::new(&self.replacement).aria_label("Replacement text"),
-                        "replacement", "Replacement text", 7, self.replacement.read(cx).focus_handle(cx), cx)),
+                        "replacement", "Replacement text", 8, self.replacement.read(cx).focus_handle(cx), cx)),
             )
-            .child(self.jump.button(Button::new("replace-replacement-mode").label(if self.replacement_captures { "Rust capture substitution" } else { "Literal replacement" }).on_click(cx.listener(|view, _, _, cx| {
-                view.replacement_captures = !view.replacement_captures;
-                view.request_preview(cx);
-            })), "replacement-mode", "Replacement mode", 8, true, cx))
+            .child(self.choice_row(ChoiceGroup::Replacement, cx))
             .when(self.replacement_captures, |body| body.child(Label::new("Capture syntax: $1, ${name}, $$")))
             .when(self.advanced, |mut body| {
                 for (index, (input, label, hint)) in [
@@ -1753,7 +1737,7 @@ impl Render for SearchReplaceView {
                 ].into_iter().enumerate() {
                     body = body.child(Label::new(label).id(("replace-filter-label", index)))
                         .child(self.jump.field(Textarea::new(input).aria_label(label),
-                        &format!("filter/{index}"), label, 9 + index as u64, input.read(cx).focus_handle(cx), cx))
+                        &format!("filter/{index}"), label, 11 + index as u64, input.read(cx).focus_handle(cx), cx))
                         .child(Label::new(hint).id(("replace-filter-hint", index)));
                 }
                 body
@@ -1778,7 +1762,7 @@ impl Render for SearchReplaceView {
                             view.invalidate("Search canceled. No files were changed.");
                             cx.notify();
                         }
-                    })), "cancel-search", "Cancel search", 13, true, cx),
+                    })), "cancel-search", "Cancel search", 15, true, cx),
             );
         }
         if let Some(review) = &self.review {

@@ -64,6 +64,17 @@ impl Paint {
             order, self.draft.clone(), cx)
     }
 
+    pub(super) fn selectable(
+        &self, button: Button, name: &'static str, label: &'static str, order: u64, cx: &App,
+    ) -> AnyElement {
+        let Some(panel) = &self.panel else { return button.into_any_element(); };
+        let mut panel = panel.borrow_mut();
+        let focus = panel.focus.entry(name.into()).or_insert_with(|| cx.focus_handle()).clone();
+        let button = panel.core.reserve_button_hint(button.track_focus(&focus), 128, order, cx);
+        panel.core.wrap(button, name.into(), label, TargetKind::Selectable,
+            order, self.draft.clone(), cx)
+    }
+
     pub(super) fn checkbox(
         &self, control: Checkbox, name: String, label: &str,
         order: u64, enabled: bool, cx: &App,
@@ -244,6 +255,15 @@ mod tests {
             runtime: (false, false, Vec::new()),
         };
         let mut changed = scope.clone();
+        changed.options.1 = true;
+        assert!(scope != changed);
+        changed = scope.clone();
+        changed.options.3 = true;
+        assert!(scope != changed);
+        changed = scope.clone();
+        changed.options.5 = FileSort::MatchCount;
+        assert!(scope != changed);
+        changed = scope.clone();
         changed.confirmation = Some((1, 0));
         assert!(scope != changed);
         let mut next_page = changed.clone();

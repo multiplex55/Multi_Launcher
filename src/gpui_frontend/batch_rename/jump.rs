@@ -13,7 +13,8 @@ struct Scope {
     filter: String,
     folders_open: bool,
     expanded: Vec<usize>,
-    adding_rule: bool,
+    new_rule_kind: RuleKind,
+    rule_chooser: Option<u64>,
     protect: bool,
     recursive: bool,
     rules: Vec<(u64, RuleKind, Vec<String>)>,
@@ -63,6 +64,13 @@ impl Paint {
         panel.core.wrap(control.track_focus(&focus).tab_stop(true), name, label, TargetKind::Checkbox, order, self.draft.clone(), app)
     }
 
+    pub(super) fn selector(&self, control: impl IntoElement, focus: &FocusHandle, name: &str, label: &str, order: u64, app: &App) -> AnyElement {
+        let Some(panel) = &self.panel else { return control.into_any_element(); };
+        let mut panel = panel.borrow_mut();
+        panel.focus.insert(name.to_owned(), focus.clone());
+        panel.core.wrap(control, name.to_owned(), label, TargetKind::ComboBox, order, self.draft.clone(), app)
+    }
+
     pub(super) fn input(&self, control: impl IntoElement, input: &Entity<InputState>, name: String, label: &str, order: u64, app: &App) -> AnyElement {
         let Some(panel) = &self.panel else { return control.into_any_element(); };
         let mut panel = panel.borrow_mut();
@@ -95,7 +103,8 @@ impl BatchRenameView {
             filter: self.filter.read(cx).value().to_string(),
             folders_open: self.folders_open,
             expanded,
-            adding_rule: self.adding_rule,
+            new_rule_kind: self.new_rule_kind,
+            rule_chooser: self.rule_chooser.as_ref().map(|chooser| chooser.opening()),
             protect: self.protect,
             recursive: self.recursive,
             rules: self.rules.iter().map(|rule| (rule.id, rule.kind,
@@ -203,7 +212,8 @@ mod tests {
             filter: String::new(),
             folders_open: false,
             expanded: Vec::new(),
-            adding_rule: false,
+            new_rule_kind: RuleKind::Prefix,
+            rule_chooser: None,
             protect: true,
             recursive: false,
             rules: Vec::new(),
@@ -225,6 +235,8 @@ mod tests {
         assert!(panel.matches(Some(&scope), offsets));
         assert!(!panel.matches(Some(&Scope { visible: 9, ..scope.clone() }), offsets));
         assert!(!panel.matches(Some(&Scope { revision: 5, ..scope.clone() }), offsets));
+        assert!(!panel.matches(Some(&Scope { new_rule_kind: RuleKind::Number, ..scope.clone() }), offsets));
+        assert!(!panel.matches(Some(&Scope { rule_chooser: Some(12), ..scope.clone() }), offsets));
         assert!(!panel.matches(Some(&Scope { confirmation: Some((1, 0)), ..scope.clone() }), offsets));
         assert!(!panel.matches(Some(&scope), (px(0.), px(0.), px(11.), px(0.))));
         let confirmation = Scope { confirmation: Some((1, 0)), ..scope.clone() };

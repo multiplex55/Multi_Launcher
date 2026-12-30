@@ -646,7 +646,7 @@ impl DiagramStudio {
                     cx,
                 )
             } else {
-                element.into_any_element()
+                gpui_kit::base::disabled_accessibility_node(element).into_any_element()
             });
         }
         // Publish after the deferred popup's rows have been measured.
@@ -903,6 +903,19 @@ impl DiagramStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn unavailable_menu_item_reports_its_role_and_disabled_state() {
+        use gpui::Element as _;
+        use gpui_kit::accesskit::{Node, Role};
+
+        let row = div().id("undo").role(Role::MenuItem).aria_label("Undo");
+        let item = gpui_kit::base::disabled_accessibility_node(row).into_element();
+        assert_eq!(item.a11y_role(), Some(Role::MenuItem));
+        let mut node = Node::new(Role::MenuItem);
+        item.write_a11y_info(&mut node);
+        assert!(node.is_disabled());
+    }
 
     #[::core::prelude::v1::test]
     fn popup_jump_requires_the_innermost_popup_context() {

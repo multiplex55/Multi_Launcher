@@ -98,7 +98,7 @@ pub(super) struct Panel {
     pub(super) open: bool,
     model: ProgrammerInspector,
     line: Option<LineId>,
-    epoch: u64,
+    pub(super) epoch: u64,
     error: Option<String>,
     inputs: Option<[Entity<InputState>; 4]>,
     target_mode: Option<IntegerMode>,
@@ -258,6 +258,14 @@ impl Panel {
 }
 
 impl CalculationPadView {
+    pub(super) fn inspector_composition_active(&self, cx: &App) -> bool {
+        let panel = &self.inspector;
+        panel.open && (panel.grouping_input.as_ref().is_some_and(|input| input.read(cx).has_active_composition())
+            || panel.inputs.as_ref().is_some_and(|inputs| inputs.iter().any(|input| input.read(cx).has_active_composition()))
+            || panel.comparison.open && panel.comparison.inputs.as_ref()
+                .is_some_and(|inputs| inputs.iter().any(|input| input.read(cx).has_active_composition())))
+    }
+
     fn inspector_comparison_selection(&self) -> (Option<LineId>, Option<SourceCaret>) {
         (self.inspector_comparison_candidate().map(|reference| reference.line_id), self.source_caret.placed.clone())
     }
@@ -610,7 +618,7 @@ impl CalculationPadView {
         }).detach();
     }
 
-    fn inspector_display_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn inspector_display_controls(&self, draft: &jump::Draft, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = &self.inspector;
         let epoch = panel.epoch;
         let options = panel.model.format_options();
@@ -622,19 +630,21 @@ impl CalculationPadView {
             ("Pad to width", options.pad_to_width, InspectorFormatOptions { pad_to_width: !options.pad_to_width, ..options }),
             ("Plain digits", options == InspectorFormatOptions::default(), InspectorFormatOptions::default()),
         ].into_iter().enumerate() {
-            controls = controls.child(Button::new(("inspector-format", index)).small().label(name)
+            controls = controls.child(self.jump.inspector_button(Button::new(("inspector-format", index)).small().label(name)
                 .selected(active).disabled(disabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch == epoch && view.inspector.model.format_options() == options
                         && view.parent_actions_available(window, cx) {
                         view.inspector_preferences(Some(preferences(next)), cx);
                     }
-                })));
+                })), format!("inspector/{:?}", ("inspector-format", index)), !(disabled), draft, cx));
         }
         controls = controls.child(Label::new(format!("Group digits: {}", options.grouping)));
         if let Some(input) = &panel.grouping_input {
-            controls = controls.child(div().w(px(92.)).child(Input::new(input).small().aria_label("Group digits")))
-                .child(Button::new("inspector-apply-grouping").small().label("Set grouping").disabled(disabled)
+            controls = controls.child(div().w(px(92.)).child(self.jump.inspector_input(
+                Input::new(input).small().aria_label("Group digits"), input.focus_handle(cx),
+                "inspector/group-digits".into(), "Group digits", draft, cx)))
+                .child(self.jump.inspector_button(Button::new("inspector-apply-grouping").small().label("Set grouping").disabled(disabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch != epoch || view.inspector.model.format_options() != options
                             || !view.parent_actions_available(window, cx) { return; }
@@ -649,22 +659,22 @@ impl CalculationPadView {
                         let next = InspectorFormatOptions { grouping, ..options };
                         view.inspector_preferences(Some(preferences(next)), cx);
                         cx.notify();
-                    })));
+                    })), format!("inspector/{:?}", "inspector-apply-grouping"), !(disabled), draft, cx));
         }
         if busy { controls = controls.child(Label::new("Updating preferences…")); }
         if let Some(error) = &panel.preference_error {
             controls = controls.child(Label::new(error.clone()))
-                .child(Button::new("inspector-retry").small().label("Reload preferences")
+                .child(self.jump.inspector_button(Button::new("inspector-retry").small().label("Reload preferences")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
                             view.inspector_preferences(None, cx);
                         }
-                    })));
+                    })), format!("inspector/{:?}", "inspector-retry"), true, draft, cx));
         }
         controls
     }
 
-    pub(super) fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_inspector(&self, draft: &jump::Draft, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = &self.inspector;
         let epoch = panel.epoch;
         let value = panel.model.value();
@@ -686,7 +696,7 @@ impl CalculationPadView {
             let enabled = basis.and_then(|basis| panel.payload(self.session.as_ref(), basis, CopyTarget::InspectorBase(base))).is_some();
             body = body.child(div().flex().flex_wrap().items_center().gap_2()
                 .child(Label::new(title).id(InspectorLabel::BaseTitle(index).id()))
-                .child(Button::new(("inspector-copy-base", index)).label("Copy").small().disabled(!enabled)
+                .child(self.jump.inspector_button(Button::new(("inspector-copy-base", index)).label("Copy").small().disabled(!enabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if let Some(basis) = basis
                             && enabled && view.inspector.epoch == epoch
@@ -696,10 +706,10 @@ impl CalculationPadView {
                         {
                             view.copy(CopyTarget::InspectorBase(base), basis, window, cx);
                         }
-                    })))
+                    })), format!("inspector/{:?}", ("inspector-copy-base", index)), !(!enabled), draft, cx))
                 .child(Label::new(panel.model.format(base)).id(InspectorLabel::BaseValue(index).id())));
         }
-        body = body.child(self.inspector_display_controls(cx));
+        body = body.child(self.inspector_display_controls(draft, cx));
         let mut operations = vec![
             ("NOT".to_owned(), Operation::Not),
             ("Reinterpret bits".into(), Operation::Reinterpret),
@@ -721,7 +731,7 @@ impl CalculationPadView {
         let mut controls = div().flex().flex_wrap().gap_1();
         for (index, (label, operation)) in operations.into_iter().enumerate() {
             controls = controls.child(
-                Button::new(("inspector-operation", index))
+                self.jump.inspector_button(Button::new(("inspector-operation", index))
                     .label(label)
                     .small()
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -734,7 +744,7 @@ impl CalculationPadView {
                         view.inspector.operate(operation);
                         view.revoke_copy();
                         cx.notify();
-                    })),
+                    })), format!("inspector/{:?}", ("inspector-operation", index)), true, draft, cx),
             );
         }
         body = body.child(controls);
@@ -742,7 +752,7 @@ impl CalculationPadView {
         let group = panel.bit_grouping.unwrap_or(4).min(width);
         let mut selector = div().flex().flex_wrap().items_center().gap_1().child(Label::new("Bit grouping"));
         for size in bit_groups(width) {
-            selector = selector.child(Button::new(("inspector-bit-group", size as usize)).small()
+            selector = selector.child(self.jump.inspector_button(Button::new(("inspector-bit-group", size as usize)).small()
                 .label(size.to_string()).selected(size == group)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch == epoch && view.inspector.model.value() == value
@@ -750,7 +760,7 @@ impl CalculationPadView {
                         view.inspector.bit_grouping = Some(size);
                         cx.notify();
                     }
-                })));
+                })), format!("inspector/{:?}", ("inspector-bit-group", size as usize)), true, draft, cx));
         }
         body = body.child(selector);
         let mut groups = div().flex().flex_wrap().gap_2();
@@ -760,7 +770,7 @@ impl CalculationPadView {
             let mut bits = div().flex().flex_wrap().gap_1();
             for bit in (start..=end).rev() {
                 let set = panel.model.bit(bit) == Ok(true);
-                bits = bits.child(Button::new(("inspector-bit", bit as usize)).small()
+                bits = bits.child(self.jump.inspector_button(Button::new(("inspector-bit", bit as usize)).small()
                     .label(format!("{bit}:{}", u8::from(set))).selected(set)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
@@ -769,20 +779,20 @@ impl CalculationPadView {
                         view.inspector.operate(Operation::Toggle(bit));
                         view.revoke_copy();
                         cx.notify();
-                    })));
+                    })), format!("inspector/{:?}", ("inspector-bit", bit as usize)), true, draft, cx));
             }
             groups = groups.child(div().max_w_full().flex().flex_col()
                 .child(Label::new(title).id(InspectorLabel::Group(start).id())).child(bits));
         }
         body = body.child(groups);
         body = body.child(div().flex().gap_2()
-            .child(Button::new("inspector-import-labels").label("Import labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
-                .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Import, epoch, window, cx))))
-            .child(Button::new("inspector-export-labels").label("Export labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
-                .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Export, epoch, window, cx)))));
+            .child(self.jump.inspector_button(Button::new("inspector-import-labels").label("Import labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Import, epoch, window, cx))), format!("inspector/{:?}", "inspector-import-labels"), !(panel.file_busy || panel.pending_labels.is_some()), draft, cx))
+            .child(self.jump.inspector_button(Button::new("inspector-export-labels").label("Export labels…").disabled(panel.file_busy || panel.pending_labels.is_some())
+                .on_click(cx.listener(move |view, _, window, cx| view.inspector_label_file(LabelFileAction::Export, epoch, window, cx))), format!("inspector/{:?}", "inspector-export-labels"), !(panel.file_busy || panel.pending_labels.is_some()), draft, cx)));
         if let Some((labels, _)) = &panel.pending_labels {
             body = body.child(Label::new(format!("Replace current labels with {} imported labels?", labels.len())));
-            body = body.child(Button::new("inspector-confirm-labels").label("Replace labels")
+            body = body.child(self.jump.inspector_button(Button::new("inspector-confirm-labels").label("Replace labels")
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
                     let Some((labels, stamp)) = view.inspector.pending_labels.take() else { return; };
@@ -800,14 +810,14 @@ impl CalculationPadView {
                     view.inspector.retire_file();
                     view.revoke_copy();
                     cx.notify();
-                })));
-            body = body.child(Button::new("inspector-cancel-labels").label("Cancel")
+                })), format!("inspector/{:?}", "inspector-confirm-labels"), true, draft, cx));
+            body = body.child(self.jump.inspector_button(Button::new("inspector-cancel-labels").label("Cancel")
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
                         view.inspector.retire_file();
                         cx.notify();
                     }
-                })));
+                })), format!("inspector/{:?}", "inspector-cancel-labels"), true, draft, cx));
         }
         if let Some(feedback) = &panel.file_feedback { body = body.child(Label::new(feedback.clone())); }
         if let Some(mode) = panel.target_mode {
@@ -817,7 +827,8 @@ impl CalculationPadView {
             for (index, label) in ["Shift or rotate count", "Range start", "Range end (exclusive)", "Label"].into_iter().enumerate() {
                 body = body.child(div().flex().items_center().gap_2()
                     .child(Label::new(label).id(InspectorLabel::Draft(index).id()))
-                    .child(Input::new(&inputs[index]).small().aria_label(label)));
+                    .child(self.jump.inspector_input(Input::new(&inputs[index]).small().aria_label(label),
+                        inputs[index].focus_handle(cx), format!("inspector/draft/{index}"), label, draft, cx)));
             }
             let mut actions = div().flex().flex_wrap().gap_1();
             for (index, (label, action)) in [
@@ -826,7 +837,7 @@ impl CalculationPadView {
                 ("Field mask", DraftAction::Mask), ("Extract bits", DraftAction::Extract),
                 ("Add or update label", DraftAction::Annotate),
             ].into_iter().enumerate() {
-                actions = actions.child(Button::new(("inspector-draft-action", index)).label(label).small()
+                actions = actions.child(self.jump.inspector_button(Button::new(("inspector-draft-action", index)).label(label).small()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
                         let Some(inputs) = &view.inspector.inputs else { return; };
@@ -835,7 +846,7 @@ impl CalculationPadView {
                         view.inspector.apply_draft(action, fields);
                         view.revoke_copy();
                         cx.notify();
-                    })));
+                    })), format!("inspector/{:?}", ("inspector-draft-action", index)), true, draft, cx));
             }
             body = body.child(actions);
         }
@@ -845,28 +856,28 @@ impl CalculationPadView {
                 if panel.model.annotation_is_valid(annotation) { "" } else { " (outside width)" });
             body = body.child(div().flex().items_center().gap_2()
                 .child(Label::new(label).id(InspectorLabel::Annotation(range.start, range.end).id()))
-                .child(Button::new(format!("inspector-remove-label-{}-{}", range.start, range.end)).label("Remove").small()
+                .child(self.jump.inspector_button(Button::new(format!("inspector-remove-label-{}-{}", range.start, range.end)).label("Remove").small()
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
                         view.inspector.retire_file();
                         view.inspector.model.remove_annotation(range.clone());
                         view.revoke_copy();
                         cx.notify();
-                    }))));
+                    })), format!("inspector/remove-label/{}/{}", annotation.range.start, annotation.range.end), true, draft, cx)));
         }
         if let Some(error) = &panel.error {
             body = body.child(Label::new(error.clone()));
         }
-        body = body.child(Button::new("inspector-comparison-toggle").label("Compare two values")
+        body = body.child(self.jump.inspector_button(Button::new("inspector-comparison-toggle").label("Compare two values")
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
                     view.inspector.comparison.open = !view.inspector.comparison.open;
                     view.revoke_copy();
                     cx.notify();
                 }
-            })));
+            })), format!("inspector/{:?}", "inspector-comparison-toggle"), true, draft, cx));
         if panel.comparison.open {
-            body = body.child(self.render_inspector_comparison(cx));
+            body = body.child(self.render_inspector_comparison(draft, cx));
         }
         if let Some(basis) = self
             .session
@@ -874,7 +885,7 @@ impl CalculationPadView {
             .and_then(|session| session.evaluation_basis())
         {
             body = body.child(
-                Button::new("inspector-copy")
+                self.jump.inspector_button(Button::new("inspector-copy")
                     .label("Copy expression")
                     .disabled(panel.payload(self.session.as_ref(), basis, CopyTarget::Inspector).is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -883,21 +894,21 @@ impl CalculationPadView {
                         {
                             view.copy(CopyTarget::Inspector, basis, window, cx);
                         }
-                    })),
+                    })), format!("inspector/{:?}", "inspector-copy"), !(panel.payload(self.session.as_ref(), basis, CopyTarget::Inspector).is_none()), draft, cx),
             );
         }
         body.child(
-            Button::new("inspector-insert")
+            self.jump.inspector_button(Button::new("inspector-insert")
                 .label("Insert at source selection")
                 .disabled(!panel.source_current(self.session.as_ref()))
                 .on_click(
                     cx.listener(move |view, _, window, cx| {
                         view.inspector_insert(epoch, window, cx)
                     }),
-                ),
+                ), format!("inspector/{:?}", "inspector-insert"), !(!panel.source_current(self.session.as_ref())), draft, cx),
         )
         .child(
-            Button::new("inspector-close")
+            self.jump.inspector_button(Button::new("inspector-close")
                 .label("Close")
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
@@ -909,11 +920,11 @@ impl CalculationPadView {
                         view.request_body_reveal(BodySection::Source, window, cx);
                         cx.notify();
                     }
-                })),
+                })), format!("inspector/{:?}", "inspector-close"), true, draft, cx),
         )
     }
 
-    fn render_inspector_comparison(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_inspector_comparison(&self, draft: &jump::Draft, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = &self.inspector.comparison;
         let epoch = self.inspector.epoch;
         let candidate = self.inspector_comparison_candidate();
@@ -925,18 +936,19 @@ impl CalculationPadView {
                         .id(InspectorLabel::Side(index).id()));
                 if panel.selected[index].is_some() {
                     row = row.child(Label::new("Selected result").id(InspectorLabel::Selected(index).id()))
-                        .child(Button::new(("inspector-comparison-expression", index)).label("Use expression").small()
+                        .child(self.jump.inspector_button(Button::new(("inspector-comparison-expression", index)).label("Use expression").small()
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.inspector.epoch == epoch && view.parent_actions_available(window, cx) {
                                     view.inspector.comparison.selected[index] = None;
                                     view.revoke_copy();
                                     cx.notify();
                                 }
-                            })));
+                            })), format!("inspector/{:?}", ("inspector-comparison-expression", index)), true, draft, cx));
                 } else {
-                    row = row.child(Input::new(input).small());
+                    row = row.child(self.jump.inspector_input(Input::new(input).small(), input.focus_handle(cx),
+                        format!("inspector/comparison/{index}/input"), "Comparison input", draft, cx));
                 }
-                row = row.child(Button::new(("inspector-comparison-selected", index)).label("Use selected result").small()
+                row = row.child(self.jump.inspector_button(Button::new(("inspector-comparison-selected", index)).label("Use selected result").small()
                     .disabled(candidate.is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.inspector.epoch == epoch && view.parent_actions_available(window, cx)
@@ -945,11 +957,11 @@ impl CalculationPadView {
                             view.revoke_copy();
                             cx.notify();
                         }
-                    })));
+                    })), format!("inspector/{:?}", ("inspector-comparison-selected", index)), !(candidate.is_none()), draft, cx));
                 body = body.child(row);
             }
         }
-        body = body.child(Button::new("inspector-comparison-run").label("Compare / Refresh")
+        body = body.child(self.jump.inspector_button(Button::new("inspector-comparison-run").label("Compare / Refresh")
             .disabled(self.session.as_ref().and_then(|s| s.comparison_context()).is_none())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.inspector.epoch != epoch || !view.parent_actions_available(window, cx) { return; }
@@ -960,7 +972,7 @@ impl CalculationPadView {
                 view.inspector.comparison.result = Some(context.compare(request));
                 view.inspector.comparison.selection = Some(selection);
                 cx.notify();
-            })));
+            })), format!("inspector/{:?}", "inspector-comparison-run"), !(self.session.as_ref().and_then(|s| s.comparison_context()).is_none()), draft, cx));
         if let Some(result) = &panel.result {
             let current = self.inspector_comparison_current(cx).is_some();
             if !current { body = body.child(Label::new("Comparison is stale; refresh to use the current Pad and inputs.")); }
@@ -979,7 +991,7 @@ impl CalculationPadView {
                         format_unsigned(bits, NumericBase::Hexadecimal))).id(InspectorLabel::Radices(right).id()));
                 }
                 let basis = result.context.basis;
-                body = body.child(Button::new(("inspector-comparison-copy", usize::from(right)))
+                body = body.child(self.jump.inspector_button(Button::new(("inspector-comparison-copy", usize::from(right)))
                     .label(if right { "Copy right result" } else { "Copy left result" }).small()
                     .disabled(self.inspector_comparison_text(basis, right, cx).is_none())
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -987,7 +999,7 @@ impl CalculationPadView {
                             && view.inspector_comparison_text(basis, right, cx).is_some() {
                             view.copy(CopyTarget::InspectorComparison { right }, basis, window, cx);
                         }
-                    })));
+                    })), format!("inspector/{:?}", ("inspector-comparison-copy", usize::from(right))), !(self.inspector_comparison_text(basis, right, cx).is_none()), draft, cx));
             }
             body = body.child(Label::new(result.relation.description()));
         }

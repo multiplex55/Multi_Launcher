@@ -1,6 +1,7 @@
 //! Retained checked editor for the supported Mouse Gestures subset.
 use super::*;
 pub(super) mod host;
+mod jump;
 mod bind_action;
 mod query_picker;
 mod recorder;
@@ -22,6 +23,12 @@ pub(in crate::gpui_frontend) fn dispatch_binding_jump(
     child.is_some_and(|child| {
         child.update(app, |child, cx| child.handle_binding_jump(receipt, window, cx))
     })
+}
+
+pub(in crate::gpui_frontend) fn dispatch_editor_jump(
+    editor: &Entity<GestureEditor>, receipt: PhysicalKeydown, window: &mut Window, app: &mut App,
+) -> bool {
+    editor.update(app, |editor, cx| editor.handle_editor_jump(receipt, window, cx))
 }
 
 fn direction_tokens_hint(mode: DirMode) -> &'static str {
@@ -346,6 +353,7 @@ fn rename_allowed(dirty: bool, retained: Option<&(CatalogRow, GestureEntry, Stri
 }
 
 pub(super) struct GestureEditor {
+    jump: Option<jump::Jump>,
     pub open: bool,
     pub(super) root: WeakEntity<RootWindow>,
     owner: Arc<GpuiGestureOwner>,
@@ -557,13 +565,15 @@ impl GestureEditor {
     fn new(
         root: WeakEntity<RootWindow>,
         owner: Arc<GpuiGestureOwner>,
+        controller: JumpModeController,
         initial_size: PreferredWindowSize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
-        Self { open: true, root, owner, mount_owner, mount, host: window.window_handle(),
+        let jump = Some(jump::Jump::new(controller));
+        Self { jump, open: true, root, owner, mount_owner, mount, host: window.window_handle(),
             host_native: checked_native_window(window).ok().flatten(),
             host_popout: false, effect_authority: Arc::new(AtomicBool::new(true)), rehosting: false, transition: None, lost_host: None, token_copy: None, token_copy_guard: None,
             last_focus: host::ToolFocus::Panel,
@@ -623,15 +633,8 @@ impl GestureEditor {
         if !self.initial_snapshot_pending || !mount.is_current() || !mount.matches(&self.mount) || !self.open {
             return;
         }
-        self.initial_snapshot_pending = false;
-        self.busy = false;
-        if !self.current(window, cx) {
-            self.status = Some("Mouse Gestures could not be loaded because the launcher is no longer active.".into());
-            cx.notify();
-            return;
-        }
-        self.project_pending_row_in_current_host(window, cx);
-        self.run(None, window, cx);
+        self.initial_start_from_render = true;
+        self.run_checked(None, None, window, cx);
     }
 
     fn record_return_focus(&mut self, focus: Option<FocusReturn>, window: &Window, cx: &App) {
@@ -1280,7 +1283,13 @@ impl GestureEditor {
         cx: &mut Context<Self>,
     ) {
         self.revoke_token_copy();
-        if self.busy || self.pending_projection.is_some() || window.has_active_dialog(cx) { return; }
+        // A restored popup may still be activating. Only its first read may run
+        // before foreground ownership, and only on the exact installed host.
+        let initial_read = self.initial_snapshot_pending && self.initial_start_from_render
+            && edit.is_none() && binding_save.is_none() && self.active_operation.is_none();
+        if initial_read {
+            if !self.initial_read_host_current(window, cx) { return; }
+        } else if self.busy || self.pending_projection.is_some() || window.has_active_dialog(cx) { return; }
         let native_child = binding_save.as_ref().and_then(|save| save.native);
         if let Some(save) = &binding_save {
             if !self.binding_parent_current(save.id, &save.mount, cx)
@@ -1293,8 +1302,8 @@ impl GestureEditor {
                 (None, Some(GestureEdit::SetQuery { .. } | GestureEdit::Execute { .. } | GestureEdit::AddToggleLauncher { .. })) => {}
                 _ => return,
             }
-        } else if !self.current(window, cx) { return; }
-        self.cancel_recording(cx);
+        } else if !initial_read && !self.current(window, cx) { return; }
+        if !initial_read { self.cancel_recording(cx); }
         let Some(root) = self.root.upgrade() else { return; };
         let root = root.read(cx);
         let Some(permit) = root.restart_admission.admit() else { return; };
@@ -1358,6 +1367,10 @@ impl GestureEditor {
             self.enable_lease = Some(lease.clone());
             Some(lease)
         } else { None };
+        if initial_read {
+            self.initial_snapshot_pending = false;
+            self.initial_start_from_render = false;
+        }
         let receipt = self.begin_operation(native, revision);
         let effect_host = receipt.host.clone();
         let child_lease = binding_save.as_ref().and_then(|save| save.lease.clone());
@@ -1507,7 +1520,7 @@ impl GestureEditor {
                     Some((add_rename, binding_saved))
                 });
                 let Some((add_rename, binding_saved)) = settlement else { return; };
-                if !binding_saved && !added && !directions && !recorded && !execute && !new_query && removed_binding.is_none() { return; }
+                if !initial_read && !binding_saved && !added && !directions && !recorded && !execute && !new_query && removed_binding.is_none() { return; }
                 let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                     if !view.open || view.operation_generation != receipt.generation
                         || view.host.window_id() != receipt.host.window
@@ -1672,6 +1685,7 @@ impl Render for GestureEditor {
             }
         }
         let busy = self.busy || self.pending_projection.is_some() || self.binding_child.is_some();
+        let jump_publisher = self.begin_editor_jump(window, cx);
         if self.host_popout {
             panel = self.render_native_controls(panel, busy, cx);
         }
@@ -1716,11 +1730,11 @@ impl Render for GestureEditor {
         panel = self.render_preferences(panel, busy, cx);
         let panel = self.render_feedback(panel, busy, cx);
         if let Some(child) = self.binding_child.as_ref().filter(|child| child.read(cx).attached()) {
-            panel.child(deferred(
+            panel.children(jump_publisher).child(deferred(
                 anchored().position(point(px(0.0), px(0.0))).child(child.clone()),
             ).with_priority(gpui_kit::base::POPUP_PRIORITY - 1))
         } else {
-            panel
+            panel.children(jump_publisher)
         }
     }
 }
@@ -1769,10 +1783,10 @@ impl GestureEditor {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         panel = panel.child(div().flex().items_center().gap_2()
-            .child(Button::new("gesture-dock").label("Dock").disabled(busy || self.recording.is_some())
-                .on_click(cx.listener(|view, _, window, cx| { view.request_rehost(false, window, cx); })))
-            .child(Button::new("gesture-close").label("Close").disabled(busy)
-                .on_click(cx.listener(|view, _, window, cx| view.request_native_close(window, cx)))))
+            .child(self.editor_jump_button(format!("gesture-dock"), "Dock", Button::new("gesture-dock").label("Dock").disabled(busy || self.recording.is_some())
+                .on_click(cx.listener(|view, _, window, cx| { view.request_rehost(false, window, cx); })), !(busy || self.recording.is_some()), cx))
+            .child(self.editor_jump_button(format!("gesture-close"), "Close", Button::new("gesture-close").label("Close").disabled(busy)
+                .on_click(cx.listener(|view, _, window, cx| view.request_native_close(window, cx))), !(busy), cx)))
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
                 if !window.has_active_dialog(cx)
                     && quick_help_escape_capture_should_close(&window.context_stack(), true) {
@@ -1800,16 +1814,22 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if self.snapshot.is_none() {
+            return if self.initial_snapshot_pending || self.busy {
+                panel.child(Label::new("Loading Mouse Gestures settings…"))
+            } else { panel };
+        }
+        let busy = busy || !self.settings_baseline_valid;
         let mut toolbar = div().flex().flex_wrap().items_center().gap_2();
         let receipt = self.mount.clone();
-        toolbar = toolbar.child(Button::new("gesture-enabled").label(format!("Enabled: {}", self.enabled)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+        toolbar = toolbar.child(self.editor_jump_button(format!("gesture-enabled"), "Enabled", Button::new("gesture-enabled").label(format!("Enabled: {}", self.enabled)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !view.busy && receipt.is_current() && view.current(window, cx) { view.enabled = !view.enabled; cx.notify(); }
-        })));
+        })), !(busy), cx));
         let receipt = self.mount.clone();
-        toolbar = toolbar.child(Button::new("gesture-practice").label(format!("Practice: {}", self.practice)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+        toolbar = toolbar.child(self.editor_jump_button(format!("gesture-practice"), "Practice", Button::new("gesture-practice").label(format!("Practice: {}", self.practice)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !view.busy && receipt.is_current() && view.current(window, cx) { view.practice = !view.practice; cx.notify(); }
-        })));
-        toolbar = toolbar.child(Button::new("gesture-save-settings").label("Save settings / retry capture").disabled(busy || self.snapshot.is_none() || !self.settings_baseline_valid).on_click(cx.listener(|view, _, window, cx| view.save_preferences(window, cx))));
+        })), !(busy), cx));
+        toolbar = toolbar.child(self.editor_jump_button(format!("gesture-save-settings"), "Save settings / retry capture", Button::new("gesture-save-settings").label("Save settings / retry capture").disabled(busy || self.snapshot.is_none() || !self.settings_baseline_valid).on_click(cx.listener(|view, _, window, cx| view.save_preferences(window, cx))), !(busy || self.snapshot.is_none() || !self.settings_baseline_valid), cx));
         panel.child(toolbar)
     }
 
@@ -1820,8 +1840,8 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        panel = panel.child(Button::new("gesture-add").label("Add gesture").disabled(busy || self.snapshot.is_none()).on_click(cx.listener(|view, _, window, cx| view.run(Some(GestureEdit::Add), window, cx))));
-        panel = panel.child(Button::new("gesture-reload").label("Reload gestures").disabled(busy || self.dirty(cx)).on_click(cx.listener(|view, _, window, cx| view.run(None, window, cx))));
+        panel = panel.child(self.editor_jump_button(format!("gesture-add-gesture"), "Add gesture", Button::new("gesture-add").label("Add gesture").disabled(busy || self.snapshot.is_none()).on_click(cx.listener(|view, _, window, cx| view.run(Some(GestureEdit::Add), window, cx))), !(busy || self.snapshot.is_none()), cx));
+        panel = panel.child(self.editor_jump_button(format!("gesture-reload"), "Reload gestures", Button::new("gesture-reload").label("Reload gestures").disabled(busy || self.dirty(cx)).on_click(cx.listener(|view, _, window, cx| view.run(None, window, cx))), !(busy || self.dirty(cx)), cx));
         panel
     }
 
@@ -1842,7 +1862,7 @@ impl GestureEditor {
                 let label = multi_launcher::mouse_gestures::db::format_gesture_label(row);
                 let mount = self.mount.clone();
                 let expected = row.clone();
-                let select = Button::new(SharedString::from(format!("gesture-row-{index}")))
+                let select = self.editor_jump_button(format!("gesture-gesture-{index}"), "Select gesture", Button::new(SharedString::from(format!("gesture-row-{index}")))
                     .small().flex_1().min_w(px(0.)).accessibility_label(label.clone())
                     .label(label).selected(self.selected == Some(index))
                     .disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
@@ -1854,7 +1874,7 @@ impl GestureEditor {
                         if view.dirty(cx) { view.status = Some("Save or discard the current draft before selecting another gesture.".into()); cx.notify(); }
                         else { view.select(index, window, cx); }
                     }
-                }));
+                })), !(busy), cx);
                 let key = CatalogRow { revision, index };
                 let checkbox = self.render_enablement(key, row, busy || dirty || !current, window, cx);
                 let actions = self.render_catalog_actions(key, row, busy || !current, cx);
@@ -1883,12 +1903,12 @@ impl GestureEditor {
         let mount = self.mount.clone();
         let expected = row.clone();
         panel = panel.child(Label::new("Bindings").id("gesture-bindings-title"))
-            .child(Button::new("gesture-bind-query").label("Add Binding").disabled(busy || self.dirty(cx))
+            .child(self.editor_jump_button(format!("gesture-add-binding-{index}"), "Add Binding", Button::new("gesture-bind-query").label("Add Binding").disabled(busy || self.dirty(cx))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) {
                         view.open_binding(index, expected.clone(), None, window, cx);
                     }
-                })));
+                })), !(busy || self.dirty(cx)), cx));
         let mut bindings = div().id(("gesture-bindings", index)).flex().flex_col().gap_1()
             .max_h(px(200.)).overflow_y_scroll();
         if row.bindings.is_empty() {
@@ -1918,22 +1938,22 @@ impl GestureEditor {
         let mut controls = div().flex().items_center().gap_1();
         let rename_row = row.clone();
         let rename_mount = self.mount.clone();
-        controls = controls.child(Button::new(("gesture-rename", index)).small().label("Rename")
+        controls = controls.child(self.editor_jump_button(format!("gesture-rename-{index}"), "Rename", Button::new(("gesture-rename", index)).small().label("Rename")
             .accessibility_label(format!("Rename gesture: {} ({})", row.label, index + 1))
             .disabled(busy || !rename_allowed(dirty, self.rename_draft.as_ref(), key, row)).on_click(cx.listener(move |view, _, window, cx| {
             if rename_mount.is_current() && rename_mount.matches(&view.mount) {
                 view.present_rename(key, rename_row.clone(), window, cx);
             }
-        })));
+        })), !(busy || !rename_allowed(dirty, self.rename_draft.as_ref(), key, row)), cx));
         let expected = row.clone();
         let mount = self.mount.clone();
-        controls = controls.child(Button::new(("gesture-delete", index)).small().label("Delete")
+        controls = controls.child(self.editor_jump_button(format!("gesture-delete-{index}"), "Delete", Button::new(("gesture-delete", index)).small().label("Delete")
             .accessibility_label(format!("Delete gesture: {} ({})", row.label, index + 1))
             .disabled(busy || dirty).on_click(cx.listener(move |view, _, window, cx| {
             if mount.is_current() && mount.matches(&view.mount) {
                 view.confirm_delete(key, expected.clone(), None, window, cx);
             }
-        })));
+        })), !(busy || dirty), cx));
         controls.into_any_element()
     }
 
@@ -1954,7 +1974,7 @@ impl GestureEditor {
             return div().into_any_element();
         };
         let focused = focus.is_focused(window);
-        Checkbox::new(("gesture-row-enabled", key.index))
+        let checkbox = Checkbox::new(("gesture-row-enabled", key.index))
             .checked(row.enabled)
             .disabled(disabled && !(focused && self.enable_lease.is_some()))
             .accessibility_label(format!("Gesture enabled: {} ({})", row.label, key.index + 1))
@@ -1979,7 +1999,9 @@ impl GestureEditor {
                     .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
                     .when(row.enabled, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
                     .flex().items_center().justify_center().child(if row.enabled { "✓" } else { "" }))
-            .into_any_element()
+            ;
+        self.editor_jump_checkbox(format!("enabled-{}", key.index), "Gesture enabled", checkbox,
+            focus.clone(), !disabled, cx)
     }
 
     #[inline(never)]
@@ -1995,9 +2017,12 @@ impl GestureEditor {
         let expected = row.clone();
         let mount = self.mount.clone();
         let weak = cx.entity().downgrade();
+        let key = format!("gesture-direction-mode-{index}");
+        let focus = self.editor_jump_focus(&key, cx);
         div().flex().items_center().gap_2()
             .child(Label::new("Direction mode"))
-            .child(Button::new("gesture-direction-mode").label(caption)
+            .child(self.editor_jump_menu(key, "Direction mode", Button::new("gesture-direction-mode").label(caption)
+                .track_focus(&focus)
                 .accessibility_label(format!("Direction mode, {caption}"))
                 .disabled(busy || self.dirty(cx))
                 .dropdown_menu(move |mut menu, _, _| {
@@ -2019,7 +2044,7 @@ impl GestureEditor {
                             }));
                     }
                     menu
-                }))
+                }), focus, !(busy || self.dirty(cx)), cx))
     }
 
     #[inline(never)]
@@ -2032,26 +2057,26 @@ impl GestureEditor {
     ) -> impl IntoElement {
         let expected = row.clone();
         let token_mount = self.mount.clone();
-        let save_directions = Button::new("gesture-save-tokens").label("Import / Apply").disabled(busy || self.token_copy.is_some()).on_click(cx.listener(move |view, _, window, cx| {
+        let save_directions = self.editor_jump_button(format!("gesture-import-tokens-{index}"), "Import / Apply", Button::new("gesture-save-tokens").label("Import / Apply").disabled(busy || self.token_copy.is_some()).on_click(cx.listener(move |view, _, window, cx| {
             if !token_mount.is_current() || !token_mount.matches(&view.mount) || !view.token_row_is_current(index, &expected)
                 || !view.token_ui_unblocked(window, cx) { return; }
             let tokens = imported_tokens(view.tokens.read(cx).value().as_str());
             view.run(Some(GestureEdit::Tokens { index, expected: expected.clone(), tokens }), window, cx);
-        }));
+        })), !(busy || self.token_copy.is_some()), cx);
         let export_mount = self.mount.clone();
         let export_row = row.clone();
-        let export = Button::new("gesture-export-tokens").label("Export stored tokens").disabled(busy || self.token_copy.is_some())
+        let export = self.editor_jump_button(format!("gesture-export-tokens-{index}"), "Export stored tokens", Button::new("gesture-export-tokens").label("Export stored tokens").disabled(busy || self.token_copy.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if export_mount.is_current() && export_mount.matches(&view.mount) {
                     view.export_tokens(index, export_row.clone(), window, cx);
                 }
-            }));
+            })), !(busy || self.token_copy.is_some()), cx);
         div().flex().items_center().gap_2()
             .child(div().flex_1().min_w(px(0.0)).child(
-                Input::new(&self.tokens).readonly(busy).aria_label(match row.dir_mode {
+                self.editor_jump_input(format!("tokens-{index}"), "Direction tokens", Input::new(&self.tokens).readonly(busy).aria_label(match row.dir_mode {
                     DirMode::Four => "Four direction tokens",
                     DirMode::Eight => "Eight direction tokens",
-                }),
+                }), self.tokens.read(cx).focus_handle(cx), !busy, cx),
             ))
             .child(save_directions)
             .child(export)
@@ -2070,8 +2095,8 @@ impl GestureEditor {
         let Some(binding_index) = binding else { return panel; };
         let query_mount = self.mount.clone();
         let query_row = row.clone();
-        panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
-        panel = panel.child(Input::new(&self.query).readonly(busy).aria_label("Set query"));
+        panel = panel.child(self.editor_jump_input(format!("binding-{index}"), "Binding name", Input::new(&self.binding).readonly(busy).aria_label("Binding name"), self.binding.read(cx).focus_handle(cx), !busy, cx));
+        panel = panel.child(self.editor_jump_input(format!("query-{index}"), "Set query", Input::new(&self.query).readonly(busy).aria_label("Set query"), self.query.read(cx).focus_handle(cx), !busy, cx));
         let save_label = match row.bindings[binding_index].kind {
             BindingKind::SetQueryAndShow => "Save Set Query and Show",
             BindingKind::SetQueryAndExecute => {
@@ -2080,12 +2105,12 @@ impl GestureEditor {
             }
             _ => "Save Set Query",
         };
-        panel = panel.child(Button::new("gesture-save-query").label(save_label).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+        panel = panel.child(self.editor_jump_button(format!("gesture-save-query-{index}"), save_label, Button::new("gesture-save-query").label(save_label).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) || view.selected_query != binding { return; }
             let label = view.binding.read(cx).value().to_string();
             let query = view.query.read(cx).value().to_string();
             view.run(Some(GestureEdit::SetQuery { index, expected: query_row.clone(), target: QueryBindingTarget::Edit(binding_index), label, query }), window, cx);
-        })));
+        })), !(busy), cx));
         panel
     }
 
@@ -2109,7 +2134,7 @@ impl GestureEditor {
         ] {
             let expected = row.clone();
             let mount = self.mount.clone();
-            let button = Button::new(SharedString::from(format!("gesture-move-{index}-{slot}-{label}")))
+            let button = self.editor_jump_button(format!("gesture-move-binding-{index}-{slot}-{label}"), if label == "up" { "Move binding up" } else { "Move binding down" }, Button::new(SharedString::from(format!("gesture-move-{index}-{slot}-{label}")))
                 .small().label(arrow)
                 .accessibility_label(format!("Move binding {label}: {}", binding.label))
                 .disabled(busy || self.dirty(cx) || destination.is_none())
@@ -2123,11 +2148,11 @@ impl GestureEditor {
                             index, expected: expected.clone(), binding: slot, destination,
                         }), window, cx);
                     }
-                }));
+                })), !(busy || self.dirty(cx) || destination.is_none()), cx);
             actions = actions.child(button);
         }
-        actions = actions.when_some(edit, |actions, edit| actions.child(edit.small()))
-            .child(self.render_remove_binding(index, row, slot, busy, cx).small());
+        actions = actions.when_some(edit, |actions, edit| actions.child(edit))
+            .child(self.render_remove_binding(index, row, slot, busy, cx));
         div().id(("gesture-binding-row", slot)).flex().flex_wrap().items_center().gap_1().flex_shrink_0()
             .child(self.render_binding_checkbox(index, row, slot, busy, cx))
             .child(div().flex().flex_col().min_w(px(0.)).flex_basis(px(130.)).flex_grow(1.)
@@ -2149,10 +2174,13 @@ impl GestureEditor {
         let weak = cx.weak_entity();
         let selected = (self.selected_query, self.selected_execute);
         let key = self.snapshot.as_ref().map(|snapshot| CatalogRow { revision: snapshot.revision, index });
-        Checkbox::new(("gesture-binding-enabled", slot))
+        let jump_key = format!("binding-enabled-{index}-{slot}");
+        let focus = self.editor_jump_focus(&jump_key, cx);
+        let checkbox = Checkbox::new(("gesture-binding-enabled", slot))
             .checked(enabled)
             .disabled(busy || self.dirty(cx) || !binding_can_toggle(entry))
             .accessibility_label(format!("Binding enabled: {} ({})", entry.label, slot + 1))
+            .track_focus(&focus)
             .child(binding_enabled_content("", enabled, palette))
             .on_change(move |state, _, window, app| {
                 let _ = weak.update(app, |view, cx| {
@@ -2166,7 +2194,8 @@ impl GestureEditor {
                         view.run(Some(edit), window, cx);
                     }
                 });
-            }).into_any_element()
+            });
+        self.editor_jump_checkbox(jump_key, "Binding enabled", checkbox, focus, !busy && !self.dirty(cx) && binding_can_toggle(entry), cx)
     }
     fn render_existing_binding_edit(
         &self,
@@ -2175,17 +2204,17 @@ impl GestureEditor {
         slot: usize,
         busy: bool,
         cx: &Context<Self>,
-    ) -> Option<Button> {
+    ) -> Option<AnyElement> {
         let basis = BindingEditBasis::capture(row, slot)?;
         let expected = row.clone();
         let mount = self.mount.clone();
-        Some(Button::new(("gesture-edit-binding", slot)).label("Edit")
+        Some(self.editor_jump_button(format!("gesture-edit-binding-{index}-{slot}"), "Edit", Button::new(("gesture-edit-binding", slot)).label("Edit")
             .disabled(busy || self.dirty(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) {
                     view.open_binding(index, expected.clone(), Some(basis.clone()), window, cx);
                 }
-            })))
+            })), !(busy || self.dirty(cx)), cx))
     }
 
     fn render_remove_binding(
@@ -2195,12 +2224,12 @@ impl GestureEditor {
         binding: usize,
         busy: bool,
         cx: &mut Context<Self>,
-    ) -> Button {
+    ) -> AnyElement {
         let mount = self.mount.clone();
         let expected = row.clone();
         let revision = self.snapshot.as_ref().map(|snapshot| snapshot.revision);
         let selected = (self.selected_query, self.selected_execute);
-        Button::new(("gesture-binding-remove", binding))
+        self.editor_jump_button(format!("gesture-remove-binding-{index}-{binding}"), "Remove", Button::new(("gesture-binding-remove", binding))
             .label("Remove")
             .accessibility_label(format!("Remove binding: {}", row.bindings[binding].label))
             .disabled(busy || self.dirty(cx))
@@ -2213,13 +2242,13 @@ impl GestureEditor {
                         view.confirm_delete(CatalogRow { revision, index }, expected.clone(), Some(binding), window, cx);
                     }
                 }
-            }))
+            })), !(busy || self.dirty(cx)), cx)
     }
 
     #[inline(never)]
     fn binding_choice(
         &self, index: usize, row: &GestureEntry, slot: Option<usize>, busy: bool, cx: &Context<Self>,
-    ) -> Button {
+    ) -> AnyElement {
         let entry = slot.and_then(|slot| row.bindings.get(slot));
         let query = entry.is_some_and(editable_query);
         let selected = if query { self.selected_query } else { self.selected_execute };
@@ -2229,7 +2258,7 @@ impl GestureEditor {
             Some(slot) if query => ("gesture-query-binding", slot),
             _ => ("gesture-execute-binding", slot.map_or(0, |slot| slot + 1)),
         };
-        Button::new(id)
+        self.editor_jump_button(format!("gesture-select-binding-{index}-{slot:?}"), "Select binding", Button::new(id)
             .small()
             .label(entry.map_or_else(|| "Add Execute binding".to_owned(), |entry| entry.label.clone()))
             .selected(selected == slot)
@@ -2250,7 +2279,7 @@ impl GestureEditor {
                 }
                 view.project_pending_row(window, cx);
                 cx.notify();
-            }))
+            })), !(busy || self.dirty(cx)), cx)
     }
 
     #[inline(never)]
@@ -2264,11 +2293,11 @@ impl GestureEditor {
     ) -> Stateful<Div> {
         let executable = self.selected_execute;
         panel = panel.child(self.binding_choice(index, &row, None, busy, cx));
-        panel = panel.child(Input::new(&self.execute_label).readonly(busy).aria_label("Execute binding name"));
-        panel = panel.child(Input::new(&self.execute_target).readonly(busy).aria_label("Local path or HTTP URL"));
-        panel = panel.child(Input::new(&self.execute_args).readonly(busy).aria_label("Binding arguments"));
+        panel = panel.child(self.editor_jump_input(format!("execute-label-{index}"), "Execute binding name", Input::new(&self.execute_label).readonly(busy).aria_label("Execute binding name"), self.execute_label.read(cx).focus_handle(cx), !busy, cx));
+        panel = panel.child(self.editor_jump_input(format!("execute-target-{index}"), "Local path or HTTP URL", Input::new(&self.execute_target).readonly(busy).aria_label("Local path or HTTP URL"), self.execute_target.read(cx).focus_handle(cx), !busy, cx));
+        panel = panel.child(self.editor_jump_input(format!("execute-args-{index}"), "Binding arguments", Input::new(&self.execute_args).readonly(busy).aria_label("Binding arguments"), self.execute_args.read(cx).focus_handle(cx), !busy, cx));
         let execute_mount = self.mount.clone();
-        panel = panel.child(Button::new("gesture-save-execute").label("Save Execute").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+        panel = panel.child(self.editor_jump_button(format!("gesture-save-execute-{index}"), "Save Execute", Button::new("gesture-save-execute").label("Save Execute").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !execute_mount.is_current() || !execute_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&row) || view.selected_execute != executable { return; }
             let label = view.execute_label.read(cx).value().to_string();
             let target = view.execute_target.read(cx).value().to_string();
@@ -2278,7 +2307,7 @@ impl GestureEditor {
                 else { let trimmed = raw_args.trim(); (!trimmed.is_empty()).then(|| trimmed.to_owned()) };
             let binding = executable.map_or(ExecuteBindingTarget::Create { enabled: true }, ExecuteBindingTarget::Edit);
             view.run(Some(GestureEdit::Execute { index, expected: row.clone(), binding, label, target, args }), window, cx);
-        })));
+        })), !(busy), cx));
         panel
     }
 
@@ -2289,14 +2318,14 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        panel = panel.child(Button::new("gesture-discard-draft").label("Discard drafts").disabled(busy || !self.dirty(cx)).on_click(cx.listener(|view, _, window, cx| {
+        panel = panel.child(self.editor_jump_button(format!("gesture-discard-drafts"), "Discard drafts", Button::new("gesture-discard-draft").label("Discard drafts").disabled(busy || !self.dirty(cx)).on_click(cx.listener(|view, _, window, cx| {
             if !view.busy && view.current(window, cx) {
                 if let Some(snapshot) = &view.snapshot { view.enabled = snapshot.enabled; view.practice = snapshot.practice_mode; }
                 view.rename_draft = None;
                 if let Some(index) = view.selected { view.select(index, window, cx); }
                 view.status = None; cx.notify();
             }
-        })));
+        })), !(busy || !self.dirty(cx)), cx));
         if let Some(error) = &self.settings_error { panel = panel.child(Label::new(error.clone()).id("gesture-settings-error")); }
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("gesture-editor-status"));
@@ -2912,7 +2941,8 @@ impl RootWindow {
                 })
                 .unwrap_or(FLOATING_DEFAULT_SIZE);
             let root = cx.entity().downgrade();
-            let view = cx.new(|cx| GestureEditor::new(root, owner, initial_size, window, cx));
+            let controller = self.search_jump_mode.fresh();
+            let view = cx.new(|cx| GestureEditor::new(root, owner, controller, initial_size, window, cx));
             self.gesture_editor = Some(view.clone());
             (view, true)
         };

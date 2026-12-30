@@ -11,6 +11,9 @@ use session::{LiveEdit, Session};
 use std::{collections::VecDeque, rc::Rc};
 
 mod fields;
+mod jump;
+mod choices;
+pub(super) use jump::dispatch_settings_jump;
 pub(super) mod host;
 mod navigation;
 pub(super) use navigation::GestureTarget;
@@ -113,6 +116,8 @@ pub(super) struct GestureSettingsEditor {
     transfer_focus: Option<host::FocusTarget>,
     navigation: Option<navigation::Pending>,
     fields: Fields,
+    jump: jump::Paint,
+    choice: Option<choices::Choice>,
     subscriptions: Vec<Subscription>,
     session: Option<Session>,
     focus: FocusHandle,
@@ -161,6 +166,8 @@ impl GestureSettingsEditor {
             transfer_focus: None,
             navigation: None,
             fields,
+            jump: jump::Paint::default(),
+            choice: None,
             subscriptions,
             session: None,
             focus: cx.focus_handle(),
@@ -241,6 +248,8 @@ impl GestureSettingsEditor {
         cx: &mut Context<Self>,
     ) {
         self.retire_picker(cx);
+        self.choice = None;
+        self.jump = jump::Paint::default();
         self.mount = mount;
         self.host = host;
         self.native = native;
@@ -253,6 +262,8 @@ impl GestureSettingsEditor {
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.retire_picker(cx);
+        self.choice = None;
+        self.jump = jump::Paint::default();
         self.close_color_popup(cx);
         self.navigation = None;
         self.open = false;
@@ -578,6 +589,10 @@ impl Render for GestureSettingsEditor {
             self.trail_picker.hsv = self.trail_colors.project(shown.trail_color).into();
             self.sync_fields = false;
         }
+        self.retire_stale_choice(window, cx);
+        let mut publisher = self.prepare_jump(cx);
+        let popup = if self.choice.is_some() { self.render_choice(publisher.take(), window, cx) } else { None };
+        let shown = self.session.as_ref().map(Session::shown);
         let disabled = self.rehosting || self.busy() || self.picker.is_some();
         let unapplied_draft = shown.is_some_and(|shown| self.fields.has_unapplied_draft(shown, cx));
         let can_save = self
@@ -604,30 +619,30 @@ impl Render for GestureSettingsEditor {
             .border_t_1()
             .border_color(border)
             .child(
-                Button::new("mouse-gesture-settings-reload")
+                self.jump.button(Button::new("mouse-gesture-settings-reload")
                     .label("Reload")
                     .small()
                     .h(px(28.0))
                     .disabled(disabled)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.run(Work::Reload, window, cx);
-                    })),
+                    })), "Reload mouse gesture settings", u64::MAX - 2, !disabled, cx),
             )
             .child(
-                Button::new("mouse-gesture-settings-save")
+                self.jump.button(Button::new("mouse-gesture-settings-save")
                     .label("Save")
                     .small()
                     .h(px(28.0))
                     .disabled(!can_save)
-                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))), "Save mouse gesture settings", u64::MAX - 1, can_save, cx),
             )
             .child(
-                Button::new("mouse-gesture-settings-close")
+                self.jump.button(Button::new("mouse-gesture-settings-close")
                     .label("Close")
                     .small()
                     .h(px(28.0))
                     .disabled(disabled)
-                    .on_click(cx.listener(|view, _, window, cx| view.request_close(window, cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.request_close(window, cx))), "Close mouse gesture settings", u64::MAX, !disabled, cx),
             )
             .child(
                 Button::new("mouse-gesture-settings-rehost")
@@ -639,6 +654,7 @@ impl Render for GestureSettingsEditor {
             );
         div()
             .id("mouse-gesture-settings")
+            .key_context("MouseGestureSettings")
             .role(Role::Group)
             .aria_label("Mouse Gesture Settings")
             .track_focus(&self.focus)
@@ -697,6 +713,11 @@ impl Render for GestureSettingsEditor {
                             open_picker,
                             self.swatch(window, cx),
                             measure,
+                            self.jump.clone(),
+                            choices::ChoiceOwner {
+                                editor: cx.weak_entity(),
+                                mount: self.mount.clone(),
+                            },
                         ))
                     }),
             )
@@ -708,6 +729,8 @@ impl Render for GestureSettingsEditor {
                 |form, message| form.child(Label::new(message)),
             )
             .child(footer)
+            .children(publisher)
+            .children(popup)
     }
 }
 

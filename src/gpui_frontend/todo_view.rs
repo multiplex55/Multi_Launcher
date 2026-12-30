@@ -2258,6 +2258,24 @@ impl RootWindow {
         self.open_todo_view_with(Some(handoff), window, cx);
     }
 
+    /// Open a checked context-menu edit without replacing the launcher query.
+    pub(super) fn present_context_todo(
+        &mut self,
+        owner: Arc<CheckedTodoOwner>,
+        snapshot: Arc<CheckedTodoSnapshot>,
+        basis: CheckedTodoEditBasis,
+        permit: EffectPermit,
+        origin_current: impl Fn(&RootWindow, bool, &App) -> bool + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handoff = TodoEntryHandoff {
+            owner, snapshot, basis, permit, origin_current: std::rc::Rc::new(origin_current),
+            replacement_query: None, gesture: None,
+        };
+        self.open_todo_view_with(Some(handoff), window, cx);
+    }
+
     pub(super) fn present_gesture_todo(
         &mut self, entry: TodoSearchEntry, receipt: Arc<super::gesture_query::GestureTodoOpenReceipt>,
         window: &mut Window, cx: &mut Context<Self>,

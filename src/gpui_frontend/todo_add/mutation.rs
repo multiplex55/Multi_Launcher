@@ -166,6 +166,16 @@ impl MutationReceipt {
             && Arc::ptr_eq(&self.snapshot, &self.owner.snapshot())
     }
 
+    pub(in super::super) fn edit_source_current(
+        &self, root: &RootWindow, query: &str, action: &Action,
+        owner: &Arc<CheckedTodoOwner>, snapshot: &Arc<CheckedTodoSnapshot>,
+    ) -> bool {
+        self.query == query && &self.action == action && self.current()
+            && Arc::ptr_eq(&self.owner, owner) && Arc::ptr_eq(&self.snapshot, snapshot)
+            && Arc::ptr_eq(&self.membership, &root.todo_membership_epoch)
+            && root.todo_edit_search_enabled()
+    }
+
     pub(in super::super) fn settlement_current(&self, root: &RootWindow, query: &str, action: &Action) -> bool {
         self.query == query && &self.action == action && self.authority_current()
             && Arc::ptr_eq(&self.membership, &root.todo_membership_epoch)

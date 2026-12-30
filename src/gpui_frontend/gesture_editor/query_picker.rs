@@ -1,6 +1,7 @@
 //! Checked command and saved application choices for Bind Action drafts.
 use super::*;
-use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::select::SelectState;
+use super::bind_action::Jump;
 use multi_launcher::mouse_gestures::selection::{append_query_args, picked_execute_args};
 
 #[derive(Clone)]
@@ -10,6 +11,7 @@ pub(super) struct QueryPicker {
     pub(super) filter: Entity<InputState>,
     pub(super) args: Entity<InputState>,
     result_scroll: ScrollHandle,
+    categories: Vec<String>,
     root: WeakEntity<RootWindow>,
 }
 
@@ -27,7 +29,7 @@ fn matches_filter(action: &Action, filter: &str) -> bool {
 }
 
 #[derive(PartialEq, Eq)]
-struct ChoiceState {
+pub(super) struct ChoiceState {
     category: String,
     filter: String,
     args: String,
@@ -73,16 +75,27 @@ impl QueryPicker {
         let index = selected.and_then(|selected| categories.iter().position(|category| *category == selected))
             .map(|index| IndexPath::default().row(index));
         Self {
-            category: cx.new(|cx| SelectState::new(categories, index, window, cx)),
+            category: cx.new(|cx| SelectState::new(categories.clone(), index, window, cx)),
             saved_category: cx.new(|cx| SelectState::new(
                 vec!["app".into()], saved_selected.then(|| IndexPath::default().row(0)), window, cx,
             )),
             filter: cx.new(|cx| InputState::new(window, cx)),
             args: cx.new(|cx| InputState::new(window, cx)),
             result_scroll: ScrollHandle::new(),
+            categories,
             root,
         }
     }
+
+    pub(super) fn category_values(&self, execute: bool) -> Vec<String> {
+        if execute { vec!["app".into()] } else { self.categories.clone() }
+    }
+
+    pub(super) fn category_selected(&self, execute: bool, cx: &App) -> Option<String> {
+        (if execute { &self.saved_category } else { &self.category }).read(cx).selected_value().cloned()
+    }
+
+    pub(super) fn result_offset(&self) -> Point<Pixels> { self.result_scroll.offset() }
 
     fn choices(&self, category: &str, kind: BindingKind, cx: &App) -> Vec<Action> {
         if kind == BindingKind::Execute {
@@ -104,10 +117,22 @@ impl QueryPicker {
         &self,
         fields: QueryFields,
         disabled: bool,
+        category: AnyElement,
+        jump: Option<&Jump>,
         can_pick: impl Fn(&mut Window, &mut App) -> bool + Clone + 'static,
         cx: &App,
     ) -> Div {
         let execute = fields.kind.read(cx).kind == BindingKind::Execute;
+        let input_target = |key: &str, label: &str, input: &Entity<InputState>, element: AnyElement| {
+            match jump.filter(|_| !disabled) {
+                Some(jump) => jump.wrap(key, label, TargetKind::TextEntry, &input.focus_handle(cx), element, cx),
+                None => element,
+            }
+        };
+        let filter = input_target("binding/filter", "Action filter", &self.filter,
+            Input::new(&self.filter).aria_label("Filter").readonly(disabled).into_any_element());
+        let args = input_target("binding/add-args", "Additional arguments", &self.args,
+            Input::new(&self.args).aria_label("Args").readonly(disabled).into_any_element());
         let mut list = div().id("gesture-binding-query-choices")
             .flex().flex_col().gap_1().max_h(px(160.0)).overflow_y_scroll().track_scroll(&self.result_scroll);
         if let Some(state) = fields.state(self, cx) {
@@ -119,11 +144,12 @@ impl QueryPicker {
                 let supported = picker_value(&action, state.kind, &state.args).is_some();
                 let caption = format!("{} - {}", action.label, action.desc);
                 let caption = if supported { caption } else { format!("{caption} (unavailable for binding)") };
+                let key = format!("binding/picker/option/{}", choice_identity(&action, index));
                 let state = state.clone();
                 let fields = fields.clone();
                 let picker = self.clone();
                 let can_pick = can_pick.clone();
-                list = list.child(Button::new(("gesture-binding-query-choice", index))
+                let button = Button::new(("gesture-binding-query-choice", index))
                     .label(caption).disabled(disabled || !supported)
                     .on_click(move |_, window, app| {
                         if !can_pick(window, app)
@@ -155,20 +181,33 @@ impl QueryPicker {
                         }
                         fields.label.update(app, |input, cx| input.set_value(&action.label, window, cx));
                         picker.args.update(app, |input, cx| input.set_value("", window, cx));
-                    }));
+                    });
+                let button = if let Some(jump) = jump.filter(|_| !disabled && supported) {
+                    let focus = jump.control(&key, cx);
+                    jump.wrap(&key, "Action option", TargetKind::Button, &focus, button.track_focus(&focus), cx)
+                } else {
+                    button.into_any_element()
+                };
+                list = list.child(button);
             }
         }
         div().flex().flex_col().gap_2()
             .child(Label::new(if execute { "Pick an action" } else { "Pick a query" }))
             .child(div().flex().items_center().gap_2().child(Label::new("Category"))
-                .child(Select::new(if execute { &self.saved_category } else { &self.category })
-                    .accessibility_label("Category").placeholder("Select").disabled(disabled)))
+                .child(category))
             .child(div().flex().items_center().gap_2().child(Label::new("Filter"))
-                .child(Input::new(&self.filter).aria_label("Filter").readonly(disabled)))
+                .child(filter))
             .child(div().flex().items_center().gap_2().child(Label::new("Args"))
-                .child(Input::new(&self.args).aria_label("Args").readonly(disabled)))
+                .child(args))
             .child(list)
     }
+}
+
+fn choice_identity(action: &Action, occurrence: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (&action.action, &action.args, &action.label, &action.desc, occurrence).hash(&mut hash);
+    hash.finish()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -194,7 +233,18 @@ fn picker_value(action: &Action, kind: BindingKind, extra: &str) -> Option<Picke
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, BindingKind, ChoiceState, append_query_args, matches_filter, query_from_command};
+    use super::{Action, BindingKind, ChoiceState, append_query_args, choice_identity, matches_filter, query_from_command};
+
+    #[::core::prelude::v1::test]
+    fn picker_jump_identity_distinguishes_occurrences_and_changed_rows() {
+        let mut row = Action {
+            label: "Folder".into(), desc: "Saved".into(), action: "folder:one".into(), args: None,
+        };
+        let original = choice_identity(&row, 0);
+        assert_ne!(original, choice_identity(&row, 1));
+        row.action = "folder:two".into();
+        assert_ne!(original, choice_identity(&row, 0));
+    }
 
     #[test]
     fn gesture_query_picker_admits_only_exact_single_line_queries() {
@@ -306,7 +356,7 @@ pub(super) struct QueryFields {
 }
 
 impl QueryFields {
-    fn state(&self, picker: &QueryPicker, cx: &App) -> Option<ChoiceState> {
+    pub(super) fn state(&self, picker: &QueryPicker, cx: &App) -> Option<ChoiceState> {
         let draft = self.kind.read(cx);
         let kind = draft.kind;
         let execute = kind == BindingKind::Execute;

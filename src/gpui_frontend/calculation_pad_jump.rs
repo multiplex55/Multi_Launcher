@@ -34,6 +34,7 @@ struct Scope {
     calculate: bool,
     cancel: bool,
     config_popup: Option<u64>,
+    inspector: Option<u64>,
 }
 
 impl Scope {
@@ -104,6 +105,7 @@ impl Role {
 
     fn spec(self, scope: Scope) -> Option<(&'static str, &'static str, TargetKind)> {
         use TargetKind::{Button, Checkbox, TextEntry};
+        if scope.inspector.is_some() { return None; }
         if scope.config_popup.is_some() {
             return Some(match self {
                 Self::MenuDocument => ("menu/document", "Document", Button),
@@ -238,6 +240,54 @@ pub(super) struct PadJump {
     host: Option<HostAuthorityReceipt>,
     buttons: [FocusHandle; Role::ALL.len()],
     guards: Option<(Subscription, Subscription)>,
+    inspector_focus: RefCell<HashMap<String, InspectorFocus>>,
+}
+
+#[derive(Clone)]
+enum InspectorFocus {
+    Button(FocusHandle),
+    Text(FocusHandle),
+}
+
+impl InspectorFocus {
+    fn handle(&self) -> &FocusHandle {
+        match self { Self::Button(handle) | Self::Text(handle) => handle }
+    }
+
+    fn owns_button(&self, window: &Window) -> bool {
+        matches!(self, Self::Button(handle) if handle.is_focused(window))
+    }
+}
+
+fn inspector_order(name: &str) -> u64 {
+    let index = name.split(|c: char| !c.is_ascii_digit()).filter_map(|part| part.parse::<u64>().ok()).last().unwrap_or(0);
+    let base = if name.contains("copy-base") { 1_000 }
+        else if name.contains("inspector-format") { 2_000 }
+        else if name.contains("group-digits") { 2_010 }
+        else if name.contains("apply-grouping") { 2_011 }
+        else if name.contains("retry") { 2_012 }
+        else if name.contains("inspector-operation") { 3_000 }
+        else if name.contains("bit-group") { 4_000 }
+        else if name.contains("inspector-bit") { return 5_000 + 127u64.saturating_sub(index); }
+        else if name.contains("import-labels") { 6_000 }
+        else if name.contains("export-labels") { 6_001 }
+        else if name.contains("confirm-labels") { 6_010 }
+        else if name.contains("cancel-labels") { 6_011 }
+        else if name.contains("inspector/draft/") { 7_000 }
+        else if name.contains("draft-action") { 7_010 }
+        else if name.contains("remove-label") { 8_000 }
+        else if name.contains("comparison-toggle") { 9_000 }
+        else if name.contains("comparison-run") { 9_100 }
+        else if name.contains("comparison-copy") { 9_110 }
+        else if name.contains("comparison") {
+            let offset = if name.contains("selected") { 2 } else { 1 };
+            return 9_010 + index * 3 + offset;
+        }
+        else if name.contains("inspector-copy") { 10_000 }
+        else if name.contains("inspector-insert") { 10_010 }
+        else if name.contains("inspector-close") { 10_020 }
+        else { 11_000 };
+    base + index
 }
 
 impl PadJump {
@@ -251,6 +301,7 @@ impl PadJump {
             host: None,
             buttons: std::array::from_fn(|_| cx.focus_handle()),
             guards: None,
+            inspector_focus: RefCell::new(HashMap::new()),
         }
     }
 
@@ -258,6 +309,24 @@ impl PadJump {
         self.core.controller.retire();
         self.core.frame = Default::default();
         self.scope = None;
+        self.inspector_focus.borrow_mut().clear();
+    }
+
+    pub(super) fn inspector_button(&self, button: Button, name: String, enabled: bool, draft: &Draft, cx: &App) -> AnyElement {
+        if !enabled || self.scope.and_then(|scope| scope.inspector).is_none() || draft.is_none() {
+            return button.into_any_element();
+        }
+        let focus = self.inspector_focus.borrow_mut().entry(name.clone())
+            .or_insert_with(|| InspectorFocus::Button(cx.focus_handle())).handle().clone();
+        let order = inspector_order(&name);
+        self.core.wrap(button.track_focus(&focus), name.clone(), &name, TargetKind::Button, order, draft.clone(), cx)
+    }
+
+    pub(super) fn inspector_input(&self, input: impl IntoElement, focus: FocusHandle, name: String, label: &str, draft: &Draft, cx: &App) -> AnyElement {
+        if self.scope.and_then(|scope| scope.inspector).is_none() || draft.is_none() { return input.into_any_element(); }
+        self.inspector_focus.borrow_mut().insert(name.clone(), InspectorFocus::Text(focus));
+        let order = inspector_order(&name);
+        self.core.wrap(input, name, label, TargetKind::TextEntry, order, draft.clone(), cx)
     }
 
     pub(super) fn button(&self, role: Role) -> &FocusHandle {
@@ -381,8 +450,8 @@ impl CalculationPadView {
             || self.completion_receipt.is_some()
             || self.split.drag.is_some()
             || self.comparison.open
-            || self.inspector.open
             || self.inspector.file_choosing()
+            || self.inspector_composition_active(cx)
             || self.editor.read(cx).has_active_composition()
             || self.find.query.read(cx).has_active_composition()
             || self.find.replacement.read(cx).has_active_composition()
@@ -411,6 +480,7 @@ impl CalculationPadView {
                     .is_some_and(|o| o.calculation == CalculationPolicy::Manual),
             cancel,
             config_popup: self.config_menu.as_ref().map(|menu| menu.receipt.serial),
+            inspector: (self.inspector.open && self.config_menu.is_none()).then_some(self.inspector.epoch),
         })
     }
 
@@ -488,6 +558,7 @@ impl CalculationPadView {
         }
         if held_activation
             && (self.config_focus.is_focused(window)
+                || self.jump.inspector_focus.borrow().values().any(|focus| focus.owns_button(window))
                 || self
                     .jump
                     .buttons
@@ -519,7 +590,13 @@ impl CalculationPadView {
             .selected_target
             .as_ref()
             .and_then(|id| Role::selected(core, scope, frame.as_ref()?, id));
+        let inspector_focus = if scope.inspector.is_some() {
+            outcome.selected_target.as_ref().filter(|id| frame.as_ref().is_some_and(|frame| frame.has_target(id)))
+                .and_then(|id| self.jump.inspector_focus.borrow().iter()
+                    .find(|(name, _)| core.id((*name).clone()) == *id).map(|(_, focus)| focus.handle().clone()))
+        } else { None };
         drop(frame);
+        if let Some(focus) = inspector_focus { focus.focus(window, cx); }
         if let Some(role) = role {
             let focus = match role {
                 Role::Config => self.config_focus.clone(),
@@ -566,7 +643,34 @@ mod tests {
             calculate: false,
             cancel: false,
             config_popup: None,
+            inspector: None,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn inspector_scope_retires_pad_targets_and_distinguishes_its_epoch() {
+        let ordinary = scope(Tools::Closed);
+        let inspector = Scope { inspector: Some(12), ..ordinary };
+        assert!(Role::Config.spec(ordinary).is_some());
+        assert!(Role::Config.spec(inspector).is_none());
+        assert!(Role::Editor.spec(inspector).is_none());
+        assert!(!inspector.current(Some(Scope { inspector: Some(13), ..inspector })));
+        let core = mounted();
+        assert_ne!(core.id("inspector/bit/1"), core.id("inspector/bit/2"));
+        assert_ne!(core.id("inspector/group/1"), core.id("inspector/bit/1"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn inspector_targets_follow_display_order() {
+        assert!(inspector_order("inspector/(\"inspector-copy-base\", 3)")
+            < inspector_order("inspector/(\"inspector-format\", 0)"));
+        assert!(inspector_order("inspector/(\"inspector-bit\", 127)")
+            < inspector_order("inspector/(\"inspector-bit\", 0)"));
+        assert!(inspector_order("inspector/draft/3") < inspector_order("inspector/(\"inspector-draft-action\", 0)"));
+        assert!(inspector_order("inspector/comparison/0/input")
+            < inspector_order("inspector/(\"inspector-comparison-selected\", 0)"));
+        assert!(inspector_order("inspector/(\"inspector-comparison-copy\", 1)")
+            < inspector_order("inspector/\"inspector-close\""));
     }
 
     fn mounted() -> scoped_jump::ScopedJump {

@@ -5,7 +5,8 @@ use multi_launcher::mouse_gestures::db::GestureEntry;
 mod native;
 mod jump;
 use native::{NativeHost, PendingHost, Retirement};
-use jump::Jump;
+use jump::CategoryPopup;
+pub(super) use jump::Jump;
 
 #[derive(Clone)]
 pub(super) struct SaveAuthority {
@@ -91,6 +92,9 @@ pub(super) struct BindAction {
     focus: FocusHandle,
     type_focus: [FocusHandle; 5],
     jump: Option<Jump>,
+    category_popup: Option<CategoryPopup>,
+    category_trigger: FocusHandle,
+    category_focus: FocusHandle,
     restore: Option<FocusHandle>,
     parent: AnyWindowHandle,
     native: Option<NativeHost>,
@@ -233,6 +237,9 @@ impl BindAction {
             focus,
             type_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             jump,
+            category_popup: None,
+            category_trigger: cx.focus_handle().tab_stop(true),
+            category_focus: cx.focus_handle(),
             restore: window.focused(cx),
             parent: window.window_handle(),
             native: None,
@@ -349,7 +356,7 @@ impl BindAction {
                         let _ = owner.update(app, |child, cx| child.select_type(kind, window, cx));
                     });
                 if let Some(jump) = self.jump.as_ref().filter(|_| !disabled) {
-                    jump.radio(key, label, focus, radio, cx)
+                    jump.wrap(key, label, TargetKind::Selectable, focus, radio, cx)
                 } else {
                     radio.into_any_element()
                 }
@@ -364,6 +371,45 @@ impl BindAction {
                 cx.stop_propagation();
             }))
             .into_any_element()
+    }
+
+    fn jump_input(
+        &self, key: &str, label: &str, input: &Entity<InputState>,
+        element: impl IntoElement, enabled: bool, cx: &App,
+    ) -> AnyElement {
+        match self.jump.as_ref().filter(|_| enabled) {
+            Some(jump) => jump.wrap(key, label, TargetKind::TextEntry, &input.focus_handle(cx), element, cx),
+            None => element.into_any_element(),
+        }
+    }
+
+    fn jump_button(&self, key: &str, label: &str, button: Button, enabled: bool, cx: &App) -> AnyElement {
+        let Some(jump) = &self.jump else { return button.into_any_element() };
+        let focus = jump.control(key, cx);
+        let button = button.track_focus(&focus);
+        if enabled {
+            jump.wrap(key, label, TargetKind::Button, &focus, button, cx)
+        } else {
+            button.into_any_element()
+        }
+    }
+
+    fn jump_checkbox(&self, checkbox: Checkbox, enabled: bool, cx: &App) -> AnyElement {
+        let Some(jump) = &self.jump else { return checkbox.into_any_element() };
+        let focus = jump.control("binding/enabled", cx);
+        let checkbox = checkbox.track_focus(&focus);
+        if enabled {
+            jump.wrap("binding/enabled", "Binding enabled", TargetKind::Checkbox, &focus, checkbox, cx)
+        } else {
+            checkbox.into_any_element()
+        }
+    }
+
+    fn picker_fields(&self) -> query_picker::QueryFields {
+        query_picker::QueryFields {
+            label: self.label.clone(), action: self.action.clone(), execute_args: self.execute_args.clone(),
+            kind: self.kind.clone(), enabled: self.enabled.clone(),
+        }
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -539,7 +585,7 @@ impl Render for BindAction {
         });
         let selected = self.kind.read(cx).kind;
         let enabled = *self.enabled.read(cx);
-        let enabled_control = self.enabled.clone();
+        let enabled_owner = cx.weak_entity();
         let jump_publisher = self.begin_jump(window, cx);
         let title = div().flex().items_center().px_2().py_1()
             .child(div().flex_1().child(Label::new("Bind action"))
@@ -560,7 +606,8 @@ impl Render for BindAction {
             .child(div().flex().items_center().gap_2()
                 .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Label")))
                 .child(div().flex_1().min_w(px(0.0))
-                    .child(Input::new(&self.label).readonly(disabled).aria_label("Binding name"))))
+                    .child(self.jump_input("binding/label", "Binding label", &self.label,
+                        Input::new(&self.label).readonly(disabled).aria_label("Binding name"), !disabled, cx))))
             .child(div().flex().items_center().gap_2()
                 .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Type")))
                 .child(self.type_choices(selected, disabled, cx)))
@@ -568,31 +615,37 @@ impl Render for BindAction {
                 form.child(div().flex().items_center().gap_2()
                     .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Query")))
                     .child(div().flex_1().min_w(px(0.0))
-                        .child(Input::new(&self.action).readonly(disabled).aria_label("Search query"))))
+                        .child(self.jump_input("binding/query", "Search query", &self.action,
+                            Input::new(&self.action).readonly(disabled).aria_label("Search query"), !disabled, cx))))
             })
             .when(selected == BindingKind::Execute, |form| {
                 form.children([
-                    ("gesture-binding-action-label", "Action", "Executable path", &self.action),
-                    ("gesture-binding-args-label", "Args", "Binding arguments", &self.execute_args),
-                ].into_iter().map(|(label_id, label, aria_label, input)| {
+                    ("gesture-binding-action-label", "binding/action", "Action", "Executable path", "Action identifier", &self.action),
+                    ("gesture-binding-args-label", "binding/args", "Args", "Binding arguments", "Action arguments", &self.execute_args),
+                ].into_iter().map(|(label_id, key, label, aria_label, jump_label, input)| {
                     div().flex().items_center().gap_2()
                         .child(div().w(px(48.0)).flex_shrink_0().child(Label::new(label).id(label_id)))
                         .child(div().flex_1().min_w(px(0.0))
-                            .child(Input::new(input).readonly(disabled).aria_label(aria_label)))
+                            .child(self.jump_input(key, jump_label, input,
+                                Input::new(input).readonly(disabled).aria_label(aria_label), !disabled, cx)))
                 }))
             })
             .when(selected == BindingKind::ToggleLauncher, |form| {
                 form.child(Label::new("No action details required for toggling the launcher."))
             })
-            .child(Checkbox::new("gesture-binding-draft-enabled").checked(enabled).disabled(disabled)
+            .child(self.jump_checkbox(Checkbox::new("gesture-binding-draft-enabled").checked(enabled).disabled(disabled)
                 .accessibility_label("Enabled")
                 .child(binding_enabled_content("Enabled", enabled, palette))
-                .on_change(move |state, _, _, app| {
-                    enabled_control.update(app, |enabled, cx| {
-                        *enabled = state == CheckboxState::Checked;
-                        cx.notify();
+                .on_change(move |state, _, window, app| {
+                    let _ = enabled_owner.update(app, |child, cx| {
+                        if child.type_edit_current(window, cx) {
+                            child.enabled.update(cx, |enabled, cx| {
+                                *enabled = state == CheckboxState::Checked;
+                                cx.notify();
+                            });
+                        }
                     });
-                }))
+                }), !disabled, cx))
             .when(selected == BindingKind::SetQueryAndExecute, |form| {
                 form.child(Label::new(QUERY_EXECUTE_SCOPE))
             });
@@ -602,14 +655,10 @@ impl Render for BindAction {
             let index = self.index;
             let expected = self.expected.clone();
             form = form.child(self.picker.render(
-                query_picker::QueryFields {
-                    label: self.label.clone(),
-                    action: self.action.clone(),
-                    execute_args: self.execute_args.clone(),
-                    kind: self.kind.clone(),
-                    enabled: self.enabled.clone(),
-                },
+                self.picker_fields(),
                 disabled,
+                self.category_popover(selected == BindingKind::Execute, disabled, cx),
+                self.jump.as_ref(),
                 move |window, app| manager.upgrade().is_some_and(|manager| {
                     let editor = manager.read(app);
                     editor.binding_parent_current(authority.id, &authority.mount, app) && authority.window_current(window, app)
@@ -621,10 +670,10 @@ impl Render for BindAction {
             ));
         }
         let footer = div().relative().flex().flex_shrink_0().items_center().gap_2().p_2()
-            .child(Button::new("gesture-binding-child-save").label("Save").disabled(disabled)
-                .on_click(cx.listener(|child, _, window, cx| child.save(window, cx))))
-            .child(Button::new("gesture-binding-child-cancel").label("Cancel").disabled(disabled)
-                .on_click(cx.listener(|child, _, window, cx| child.close(window, cx))))
+            .child(self.jump_button("binding/save", "Save binding", Button::new("gesture-binding-child-save").label("Save").disabled(disabled)
+                .on_click(cx.listener(|child, _, window, cx| child.save(window, cx))), !disabled, cx))
+            .child(self.jump_button("binding/cancel", "Cancel binding", Button::new("gesture-binding-child-cancel").label("Cancel").disabled(disabled)
+                .on_click(cx.listener(|child, _, window, cx| child.close(window, cx))), !disabled, cx))
             .when(!native, |footer| footer.child(div().id("gesture-binding-child-resize").absolute().right_0().bottom_0()
                 .size(px(26.0)).flex().items_center().justify_center()
                 .role(Role::Button).aria_label("Resize Bind action")
@@ -643,6 +692,7 @@ impl Render for BindAction {
                 .flex_1().min_h(px(0.0)).overflow_y_scroll().track_scroll(&self.scroll).child(form))
             .when_some(status, |body, status| body.child(Label::new(status)))
             .child(footer);
+        if let Some(jump) = &self.jump { jump.finish_controls(); }
         div().id("gesture-binding-child-layer").w(viewport.width).h(viewport.height).relative().occlude()
             .key_context("Dialog").tab_group()
             .capture_action(cx.listener(|child, _: &gpui_kit::base::input::Escape, window, cx| {
