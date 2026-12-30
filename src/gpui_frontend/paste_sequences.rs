@@ -144,6 +144,16 @@ struct DraftEditor {
     steps: Vec<(u64, StepEditor)>,
     next_step: u64,
     selected: Option<u64>,
+    reveal_step: Option<u64>,
+}
+
+// The outer scroll owns the header, optional picker, step heading and each
+// step row. Resolve the stable ID at render time, after any reorder.
+fn step_reveal_child<T>(steps: &[(u64, T)], selected: Option<u64>, reveal: Option<u64>, picker: bool) -> Option<usize> {
+    let id = reveal.filter(|id| Some(*id) == selected)?;
+    let index = steps.iter().position(|(key, _)| *key == id)?;
+    let picker_rows = if picker { 1 } else { 0 };
+    Some(2 + picker_rows + index)
 }
 
 enum AuthoringChange {
@@ -252,17 +262,20 @@ impl DraftEditor {
             steps: Vec::new(),
             next_step: 0,
             selected: None,
+            reveal_step: None,
         };
         for step in std::mem::take(&mut editor.source.steps) {
             editor.add_step(step, window, cx);
         }
         editor.selected = None;
+        editor.reveal_step = None;
         editor
     }
 
     fn add_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<PasteSequencesView>) {
         self.next_step += 1;
         self.selected = Some(self.next_step);
+        self.reveal_step = self.selected;
         let editor = match step {
             Step::LiteralText { text } => StepEditor::Literal(cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -303,6 +316,7 @@ impl DraftEditor {
             .filter(|&next| next < self.steps.len() && next != index)
         {
             self.steps.swap(index, next);
+            self.reveal_step = self.selected;
             return true;
         }
         false
@@ -314,7 +328,12 @@ impl DraftEditor {
             if self.selected == Some(key) {
                 self.selected = None;
             }
+            if self.reveal_step == Some(key) { self.reveal_step = None; }
         }
+    }
+
+    fn take_reveal_child(&mut self, picker: bool) -> Option<usize> {
+        step_reveal_child(&self.steps, self.selected, self.reveal_step.take(), picker)
     }
 }
 
@@ -2118,10 +2137,11 @@ impl PasteSequencesView {
             EditorIntent::RemoveStep(id),
             cx,
         );
-        div()
+        let row = div()
             .id(("paste-step", id as usize))
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_1()
             .p_1()
             .border_1()
@@ -2137,25 +2157,22 @@ impl PasteSequencesView {
                     .child(remove)
                     .into_any_element(),
             )
-            .children(field)
-            .into_any_element()
+            .children(field);
+        #[cfg(debug_assertions)]
+        let row = row.debug_selector(move || format!("paste-step-{id}"));
+        row.into_any_element()
     }
 
     #[inline(never)]
-    fn steps(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut group = div()
-            .id("paste-ordered-steps")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(Label::new("Ordered steps"));
+    fn steps(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![Label::new("Ordered steps").into_any_element()];
         for (index, (id, step)) in self.draft.steps.iter().enumerate() {
-            group = group.child(self.step_row(index, *id, step, cx));
+            rows.push(self.step_row(index, *id, step, cx));
         }
         if self.draft.steps.is_empty() {
-            group = group.child(Label::new("Add at least one step."));
+            rows.push(Label::new("Add at least one step.").into_any_element());
         }
-        group.into_any_element()
+        rows
     }
 
     #[inline(never)]
@@ -2212,6 +2229,9 @@ impl PasteSequencesView {
                 "Run status: Preparing steps and prompts".to_owned()
             } else {
                 run_status
+            }))
+            .children(self.root.upgrade().map(|root| {
+                Label::new(root.read(cx).paste_playback.cancellation_help()).text_sm()
             }))
             .children(self.root.upgrade().and_then(|root| root.read(cx).named_paste.as_ref()
                 .and_then(named_run::NamedRun::attribution)).map(Label::new))
@@ -2325,6 +2345,11 @@ impl Render for PasteSequencesView {
         {
             self.outer_scroll.scroll_to_item(1);
         }
+        if !self.rehosting
+            && let Some(child) = self.draft.take_reveal_child(self.picker.is_some())
+        {
+            self.outer_scroll.scroll_to_item(child);
+        }
         let header = div()
             .flex().flex_col().gap_2()
             .child(self.catalog(cx))
@@ -2343,9 +2368,11 @@ impl Render for PasteSequencesView {
             .gap_2()
             .child(header)
             .children(self.picker_body(cx))
-            .child(self.steps(cx))
-            .children(self.preview_body(cx))
-            .into_any_element();
+            .children(self.steps(cx))
+            .children(self.preview_body(cx));
+        #[cfg(debug_assertions)]
+        let scroll = scroll.debug_selector(|| "paste-editor-scroll".into());
+        let scroll = scroll.into_any_element();
         let footer = self.footer(cx);
         div()
             .id("paste-sequences-editor")
@@ -2385,6 +2412,49 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paste_step_reveal_resolves_the_selected_id_after_reordering() {
+        use super::step_reveal_child;
+        let mut steps = vec![(11, ()), (12, ()), (13, ())];
+        assert_eq!(step_reveal_child(&steps, Some(13), Some(13), false), Some(4));
+        steps.swap(1, 2);
+        assert_eq!(step_reveal_child(&steps, Some(13), Some(13), false), Some(3));
+        assert_eq!(step_reveal_child(&steps, Some(13), Some(13), true), Some(4));
+        assert_eq!(step_reveal_child(&steps, Some(12), Some(13), false), None);
+        steps.remove(1);
+        assert_eq!(step_reveal_child(&steps, Some(13), Some(13), false), None);
+        assert_eq!(step_reveal_child(&steps, Some(12), None, false), None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn paste_step_move_reveals_the_rendered_row_in_the_editor_viewport() {
+        use super::*;
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| appearance::apply_saved_theme(&Default::default(),
+            multi_launcher::gui::theme::SystemAppearance::Dark, cx));
+        let handle = app.open_window(size(px(700.), px(550.)), |window, cx| {
+            PasteSequencesView::new(WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()),
+                None, None, Err("Fixture".into()), JumpModeController::new(false, Default::default(), Default::default()), window, cx)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            let steps = (0..35).map(|i| Step::SnippetRef { alias: format!("Snippet {i}") }).collect();
+            view.draft = DraftEditor::new(SequenceDraft::new("Fixture", steps), window, cx);
+            view.watch_draft_inputs(cx);
+            view.draft.selected = Some(30);
+            view.apply_intent(EditorIntent::Move(-1), window, cx);
+            assert_eq!(view.draft.index(30), Some(28));
+            assert_eq!(view.draft.reveal_step, Some(30));
+        }).unwrap();
+        let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+        visual.update(|window, cx| { window.draw(cx).clear(cx); });
+        visual.update(|window, cx| { window.draw(cx).clear(cx); });
+        let viewport = visual.debug_bounds("paste-editor-scroll").expect("editor viewport");
+        let row = visual.debug_bounds("paste-step-30").expect("moved step");
+        assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
+    }
+
     #[test]
     fn paste_authoring_rejects_invalid_delay_before_locking_the_field() {
         use super::{PlaybackMode, parse_delay_ms, set_playback_mode};

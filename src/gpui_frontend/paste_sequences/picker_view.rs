@@ -79,6 +79,7 @@ impl PasteSequencesView {
             return;
         }
         self.jump_focus.borrow_mut().retain(|name, _| !name.starts_with("picker-"));
+        self.draft.reveal_step = None;
         let token = Arc::new(());
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(picker_placeholder(kind)));
         let watch = cx.observe(&query, |_, _, cx| cx.notify());

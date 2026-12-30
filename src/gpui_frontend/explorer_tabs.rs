@@ -193,6 +193,24 @@ impl PickerBasis {
     }
 }
 
+const PICKER_ROW_HEIGHT: f32 = 30.;
+
+fn picker_result_labels(entry: &FolderEntry) -> (String, String) {
+    let format_row = |label: &str, alias: Option<&str>, path: &str| match alias {
+        Some(alias) => format!("{label} ({alias}) — {path}"),
+        None => format!("{label} — {path}"),
+    };
+    let alias = entry.alias.as_deref();
+    let visible = format_row(
+        &entry.label.chars().take(64).collect::<String>(),
+        alias
+            .map(|s| s.chars().take(32).collect::<String>())
+            .as_deref(),
+        &entry.path.chars().take(80).collect::<String>(),
+    );
+    (visible, format_row(&entry.label, alias, &entry.path))
+}
+
 fn folder_matches(entry: &FolderEntry, query: &str) -> bool {
     entry.label.to_lowercase().contains(query)
         || entry.path.to_lowercase().contains(query)
@@ -1965,16 +1983,7 @@ impl Render for ExplorerTabsView {
                         .filter_map(|position| {
                             let index = *matches.get(position)?;
                             let entry = snapshot.as_ref()?.entries().get(index)?;
-                            let label = format!(
-                                "{}{} — {}",
-                                entry.label,
-                                entry
-                                    .alias
-                                    .as_ref()
-                                    .map(|alias| format!(" ({alias})"))
-                                    .unwrap_or_default(),
-                                entry.path
-                            );
+                            let (visible, label) = picker_result_labels(entry);
                             let owner = owner.clone();
                             let focus = result_focus
                                 .borrow_mut()
@@ -1983,7 +1992,8 @@ impl Render for ExplorerTabsView {
                                 .clone();
                             let button = Button::new(("explorer-tabs-saved-folder", index))
                                 .small()
-                                .label(label.clone())
+                                .label(visible)
+                                .accessibility_label(label.clone())
                                 .selected(selected == Some(index))
                                 .tooltip(entry.path.clone())
                                 .on_click(move |_, window, app| {
@@ -1996,15 +2006,13 @@ impl Render for ExplorerTabsView {
                                         )
                                     });
                                 });
-                            Some(div().h(px(30.)).flex().items_center().min_w(px(0.)).child(
-                                row_jump.result(
-                                    button,
-                                    index,
-                                    &label,
-                                    3 + position as u64,
-                                    focus,
-                                    app,
-                                ),
+                            Some(row_jump.result(
+                                button,
+                                index,
+                                &label,
+                                3 + position as u64,
+                                focus,
+                                app,
                             ))
                         })
                         .collect::<Vec<_>>()
@@ -2012,7 +2020,7 @@ impl Render for ExplorerTabsView {
             )
             .track_scroll(&picker.scroll)
             .w_full()
-            .h(px(30. * count.min(6) as f32))
+            .h(px(PICKER_ROW_HEIGHT * count.min(6) as f32))
             .flex_shrink_0();
             return finish!(
                 body.capture_key_down(cx.listener(
@@ -2770,6 +2778,34 @@ mod tests {
     };
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+
+    #[::core::prelude::v1::test]
+    fn picker_caps_visible_characters_but_keeps_full_identity_and_search() {
+        use super::{FolderEntry, folder_matches, picker_result_labels};
+
+        let label = "🍎".repeat(64);
+        let alias = "é".repeat(32);
+        let path = "路".repeat(80);
+        let entry = FolderEntry {
+            label: format!("{label}name"),
+            alias: Some(format!("{alias}other")),
+            path: format!("{path}suffix"),
+        };
+        let (visible, full) = picker_result_labels(&entry);
+        assert_eq!(visible, format!("{label} ({alias}) — {path}"));
+        assert_eq!(full, format!("{label}name ({alias}other) — {path}suffix"));
+        for term in ["name", "other", "suffix"] {
+            assert!(folder_matches(&entry, term));
+        }
+        let plain = FolderEntry {
+            label: "Home".into(),
+            alias: None,
+            path: r"C:\Home".into(),
+        };
+        let (visible, full) = picker_result_labels(&plain);
+        assert_eq!(visible, r"Home — C:\Home");
+        assert_eq!(visible, full);
+    }
 
     #[::core::prelude::v1::test]
     fn transfer_source_tracks_the_captured_dock_mount() {

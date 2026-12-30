@@ -428,15 +428,16 @@ impl RootWindow {
             || !self.file_search.as_ref().is_some_and(|view| view.entity_id() == receipt.owner)
             || source.entity_id() != receipt.owner || !state.is_mounted_in(window.window_handle().window_id(), popout)
             || receipt.kind != FileKind::Directory || receipt.content_key.is_some()
-            || !state.folder_action_is_focused(window) || !state.receipt_is_current(&receipt, source.entity_id()) { return; }
+            || !state.folder_action_is_focused(&receipt, window) || !state.receipt_is_current(&receipt, source.entity_id()) { return; }
         let Some(native) = state.host_native() else { return; };
         if !native_window_is_valid(native) || current_foreground_identity() != Some(native.identity) { return; }
         if !popout && !json_utility::native_host_current(&self.root_visibility,
             self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false) { return; }
         let Ok(root_path) = ExplicitDirectoryRoot::new(receipt.path.clone()) else { return; };
         let fresh = self.folder_size_view.as_ref().is_none_or(|view| !view.read(cx).open);
+        let focus = state.folder_action_focus(&receipt);
         let origin = FileSearchOrigin { receipt, mount: state.mount_receipt(), host: window.window_handle(), native,
-            focus: state.folder_action_focus(), popout, root_revision: self.root_visibility.request_revision.load(Ordering::Acquire), target: HandoffTarget::FolderSize(root_path), fresh };
+            focus, popout, root_revision: self.root_visibility.request_revision.load(Ordering::Acquire), target: HandoffTarget::FolderSize(root_path), fresh };
         let Some(permit) = self.restart_admission.admit() else { return; };
         if let Err(message) = self.open_inherited_folder_size(utility_host::InheritedOrigin::FileSearch(origin), permit, window, cx) {
             source.update(cx, |view, cx| view.report_folder_size_error(message, cx));

@@ -114,7 +114,7 @@ impl RootWindow {
         if !current { return; }
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| match &origin.target {
             HandoffTarget::FolderSize(_) => view.report_folder_size_error(message, cx),
-            HandoffTarget::FileLock(_) => view.report_file_lock_error(message, cx),
+            HandoffTarget::FileLock(_) => view.report_file_lock_error(&origin.receipt, message, cx),
             #[cfg(windows)]
             HandoffTarget::Operations(_) => view.report_operations_error(message, cx),
         }); }

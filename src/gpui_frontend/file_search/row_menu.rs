@@ -77,16 +77,18 @@ impl OperationsOrigin {
         if !self.mount().is_current() || !self.mount().matches(&view.mount_receipt) {
             return None;
         }
-        let issued = match self {
-            Self::Toolbar(_, row) => (!view.popout && view.eligible_single_file_receipt(row, owner)).then_some(row),
+        match self {
+            Self::Toolbar(_, row) => {
+                if view.popout || !view.eligible_single_file_receipt(row, owner) { return None; }
+                exact_operations_source(row, view.selected_receipt(owner).as_ref())
+            }
             Self::Menu(menu, _) => {
                 if !view.row_menu_current(menu, owner) {
                     return None;
                 }
                 menu.operations_source()
             }
-        }?;
-        exact_operations_source(issued, view.selected_receipt(owner).as_ref())
+        }
     }
 }
 
@@ -268,6 +270,9 @@ struct RowMenu {
 #[derive(Default)]
 pub(super) struct RowMenuState {
     serial: u64,
+    // The menu may address an unselected row. Keep that authority separate
+    // from the toolbar selection while a chosen action completes.
+    target: Option<RowMenuReceipt>,
     open: Option<RowMenu>,
     copy: Option<RowCopy>,
     feedback: Option<(RowMenuReceipt, String)>,
@@ -280,6 +285,25 @@ struct RowCopy {
 }
 
 impl RowMenuState {
+    pub(super) fn current_target<'a>(&'a self, view: &FileSearchView, owner: EntityId) -> Option<&'a SelectionReceipt> {
+        let target = self.target.as_ref()?;
+        let live = view.visible_row_receipt(owner, target.row.index)?;
+        target.is_current(self.serial, &view.mount_receipt, view.page_revision(), Some(&live))
+            .then_some(&target.row)
+    }
+
+    pub(super) fn revoke_target(&mut self) {
+        if self.target.take().is_some() {
+            self.serial = self.serial.wrapping_add(1);
+        }
+    }
+
+    fn revoke_target_if(&mut self, serial: u64) {
+        if self.target.as_ref().is_some_and(|target| target.serial == serial) {
+            self.revoke_target();
+        }
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -351,6 +375,7 @@ impl FileSearchView {
         if matches!(shortcut, Shortcut::Editor | Shortcut::Reveal) && !known_result_kind(row.kind) { return false; }
         if matches!(shortcut, Shortcut::CopyLine) && row.content_key.is_none() { return false; }
         self.retire_explorer();
+        self.row_menu.revoke_target();
         self.row_menu.serial = self.row_menu.serial.wrapping_add(1);
         let receipt = RowMenuReceipt {
             serial: self.row_menu.serial,
@@ -374,8 +399,9 @@ impl FileSearchView {
             self.row_menu.serial,
             &self.mount_receipt,
             self.page_revision(),
-            self.selected_receipt(owner).as_ref(),
+            self.visible_row_receipt(owner, receipt.row.index).as_ref(),
         )
+            && self.receipt_is_current(&receipt.row, owner)
     }
 
     #[inline(never)]
@@ -428,13 +454,12 @@ impl FileSearchView {
                     let Some(row_focus) = view.row_focus(&row) else {
                         return;
                     };
+                    let previous_focus = window.focused(cx);
                     row_focus.focus(window, cx);
                     if !row_focus.is_focused(window) || !view.form_gesture_current(&mount, window, cx) {
                         return;
                     }
-                    view.select_row(index, cx);
-                    let Some(row) = view.selected_receipt(cx.entity_id()) else { return; };
-                    view.open_row_menu(row, row_focus, event.position, window, cx);
+                    view.open_row_menu(row, row_focus, previous_focus, event.position, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }),
@@ -442,7 +467,7 @@ impl FileSearchView {
             .into_any_element()
     }
 
-    fn row_focus(&self, row: &SelectionReceipt) -> Option<FocusHandle> {
+    pub(super) fn row_focus(&self, row: &SelectionReceipt) -> Option<FocusHandle> {
         match &row.content_key {
             Some(key) => self.content_focus.get(key),
             None => self.filename_focus.get(&row.index),
@@ -454,6 +479,7 @@ impl FileSearchView {
         &mut self,
         row: SelectionReceipt,
         return_focus: FocusHandle,
+        previous_focus: Option<FocusHandle>,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -467,6 +493,7 @@ impl FileSearchView {
             row,
             settings: Arc::new(self.settings.clone()),
         };
+        self.row_menu.target = Some(receipt.clone());
         let inspection_file = self.eligible_inspection_receipt(&receipt.row, cx.entity_id());
         let directory = receipt.row.kind == FileKind::Directory;
         let known_kind = known_result_kind(receipt.row.kind);
@@ -554,6 +581,7 @@ impl FileSearchView {
                 };
                 let choice = selected.borrow_mut().take();
                 let return_focus = return_focus.clone();
+                let previous_focus = previous_focus.clone();
                 let restore_focus =
                     menu.focus.contains_focused(window, cx) || return_focus.is_focused(window);
                 let weak = cx.entity().downgrade();
@@ -567,12 +595,17 @@ impl FileSearchView {
                                 focus == return_focus || menu.focus.contains(&focus, window)
                             })
                         {
+                            view.row_menu.revoke_target_if(serial);
+                            cx.notify();
                             return;
                         }
-                        return_focus.focus(window, cx);
                         let Some(choice) = choice else {
+                            previous_focus.as_ref().unwrap_or(&return_focus).focus(window, cx);
+                            view.row_menu.revoke_target_if(serial);
+                            cx.notify();
                             return;
                         };
+                        return_focus.focus(window, cx);
                         let weak = cx.entity().downgrade();
                         window.defer(cx, move |window, cx| {
                             let _ = weak.update(cx, |view, cx| {
@@ -587,6 +620,9 @@ impl FileSearchView {
                                         window,
                                         cx,
                                     );
+                                } else {
+                                    view.row_menu.revoke_target_if(serial);
+                                    cx.notify();
                                 }
                             });
                         });
@@ -619,6 +655,7 @@ impl FileSearchView {
             || !window.is_window_active()
         {
             self.row_menu.open = None;
+            self.row_menu.revoke_target();
             return None;
         }
         Some(
@@ -721,7 +758,9 @@ impl FileSearchView {
             }
             Choice::Preview => self.open_preview(receipt.row, window, cx),
             Choice::Explorer => self.open_selected_in_explorer(receipt.row, window, cx),
-            Choice::FileUsers | Choice::Hash if receipt.row.content_key.is_some() => {
+            Choice::FileUsers | Choice::Hash
+                if inspection_uses_row_focus(self.kind, self.selected_receipt(cx.entity_id()).as_ref(), &receipt.row) =>
+            {
                 // The filename toolbar is disabled for Content. Keep the menu's
                 // exact match as the source and return focus for the child.
                 let source = cx.entity().downgrade();
@@ -890,9 +929,70 @@ mod tests {
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::EntityId;
     use multi_launcher::file_search::model::{
-        ContentMatch, FileKind, FileSearchResultKey, PathIdentity, SearchId,
+        ContentMatch, FileKind, FileSearchResultKey, PathIdentity, SearchId, SearchKind,
     };
     use std::path::Path;
+
+    #[test]
+    fn failed_handoff_revokes_only_its_own_menu_target() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let row = SelectionReceipt {
+            owner: EntityId::from(5), search: SearchId(7), generation: 3,
+            selection_revision: 4, index: 1, path: "fixtures/Beta.txt".into(),
+            kind: FileKind::File, content_key: None,
+        };
+        let mut state = super::RowMenuState {
+            serial: 8,
+            target: Some(RowMenuReceipt {
+                serial: 8, mount, projection: (3, 2, 0), row, settings: Default::default(),
+            }),
+            ..Default::default()
+        };
+        state.revoke_target_if(7);
+        assert!(state.target.is_some());
+        assert_eq!(state.serial, 8);
+        state.revoke_target_if(8);
+        assert!(state.target.is_none());
+        assert_eq!(state.serial, 9);
+    }
+
+    #[test]
+    fn context_menu_targets_an_unselected_row_without_replacing_selection() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let selected = SelectionReceipt {
+            owner: EntityId::from(5), search: SearchId(7), generation: 3,
+            selection_revision: 4, index: 0, path: "fixtures/Alpha.txt".into(),
+            kind: FileKind::File, content_key: None,
+        };
+        let target = SelectionReceipt {
+            index: 1, path: "fixtures/Beta.txt".into(), ..selected.clone()
+        };
+        let menu = RowMenuReceipt {
+            serial: 8, mount: mount.clone(), projection: (3, 2, 0), row: target.clone(),
+            settings: Default::default(),
+        };
+        assert!(menu.is_current(8, &mount, (3, 2, 0), Some(&target)));
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&selected)));
+        let matches = super::super::receipt_matches_sources;
+        assert!(matches(&selected, Some(&selected), Some(&target)));
+        assert!(matches(&target, Some(&selected), Some(&target)));
+        assert!(!matches(&target, Some(&selected), None));
+        let stale = SelectionReceipt { selection_revision: 5, ..target.clone() };
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&stale)));
+        assert!(!matches(&stale, Some(&selected), Some(&target)));
+        let row_focus = super::super::inspection_uses_row_focus;
+        assert!(!row_focus(SearchKind::Filename, Some(&selected), &selected));
+        assert!(row_focus(SearchKind::Filename, Some(&selected), &target));
+        assert!(row_focus(SearchKind::Filename, Some(&target), &stale));
+        assert!(row_focus(SearchKind::Content, Some(&target), &target));
+        assert_eq!(ConfiguredRequest::editor(menu.clone(), &[]).unwrap().row().path, target.path);
+        let containing = ContainingDirectoryRequest { menu };
+        assert_eq!(containing.row().path, target.path);
+        assert_eq!(CopyField::FullPath.payload(&target.path, None).as_deref(), Some("fixtures/Beta.txt"));
+        assert_eq!(selected.path, Path::new("fixtures/Alpha.txt"));
+    }
 
     #[::core::prelude::v1::test]
     fn unavailable_metadata_preserves_literal_copy_and_rejects_stale_or_file_only_actions() {

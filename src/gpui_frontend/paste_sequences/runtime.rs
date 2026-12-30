@@ -32,6 +32,12 @@ pub(in crate::gpui_frontend) struct Playback {
 }
 
 impl Playback {
+    pub(super) fn cancellation_help(&self) -> &'static str {
+        let started = matches!(self.snapshot.status, ExplicitPlaybackStatus::Running
+            | ExplicitPlaybackStatus::AwaitAdvance | ExplicitPlaybackStatus::AwaitTarget | ExplicitPlaybackStatus::AwaitPaste);
+        cancellation_help(started, self.acknowledged_escape)
+    }
+
     pub(in crate::gpui_frontend) fn new(escape_cancel_enabled: bool) -> Self {
         let engine = ExplicitPlayback::default();
         Self {
@@ -148,6 +154,16 @@ impl Playback {
         // AwaitAdvance only occurs in Manual mode. At this phase the sole
         // unpinned wake is the effect-free timing gate for the next step.
         self.shortcut_advance()
+    }
+}
+
+fn cancellation_help(started: bool, escape_enabled: bool) -> &'static str {
+    if started && escape_enabled {
+        "End early with Esc, configured Cancel, or Cancel Run."
+    } else if started {
+        "End early with configured Cancel or Cancel Run."
+    } else {
+        "Cancel Run or configured Cancel ends early. Optional Esc cancellation is in Playback Settings."
     }
 }
 
@@ -1406,6 +1422,16 @@ mod tests {
     use super::{hide_edge_current, supported, Control, EffectQueue, Playback, settings_actions};
     use multi_launcher::paste_sequence::PlaybackMode;
     use multi_launcher::paste_sequence::explicit_playback::ExplicitPlaybackStatus;
+
+    #[test]
+    fn cancellation_help_tracks_the_active_escape_preference() {
+        use super::cancellation_help;
+        assert!(cancellation_help(false, false).contains("Playback Settings"));
+        assert!(cancellation_help(false, true).contains("Playback Settings"));
+        assert!(cancellation_help(true, false).contains("configured Cancel or Cancel Run"));
+        assert!(!cancellation_help(true, false).contains("Esc"));
+        assert!(cancellation_help(true, true).contains("Esc, configured Cancel, or Cancel Run"));
+    }
 
     #[test]
     fn saved_start_handback_requires_exact_host_and_checks_actual_original_once() {

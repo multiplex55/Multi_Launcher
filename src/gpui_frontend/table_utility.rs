@@ -1,13 +1,15 @@
 //! Retained Table Utility and CSV Viewer. The session owns all accepted data and jobs.
 use super::*;
+use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::SelectItem;
 use multi_launcher::table_utility::{
     DelimiterChoice, EffectiveSortMode, RowWidthPolicy, TableDelimiter, TableDocumentId,
     TableFileParseOptions, TableJsonShape, TableResourceError, TableResourcePolicy, TableRowId, TableSort,
     TableSortDirection, TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
-    TableFileProjectedPage, TableFileRowId, TableObjectShapeAvailability, TableResourceOwned,
+    TableFileProjectedPage, TableFileRowId, TableObjectShapeAvailability, TableResourceOwned, TableSourceId,
     TABLE_FILE_PAGE_MAX_ROWS,
 };
 use multi_launcher::table_utility_session::{
@@ -53,6 +55,9 @@ pub(super) struct TableUtilityView {
     active_picker: Option<u64>,
     file_history: Vec<u64>,
     file_history_basis: Option<(TableSourceRevision, TableViewRevision)>,
+    file_grid_scroll: ScrollHandle,
+    file_columns_scroll: ScrollHandle,
+    file_grid_source: Option<TableSourceId>,
     pending_file_navigation: Option<(FilePageMove, u64, u64)>,
     include_headers: bool,
     json_shape: TableJsonShape,
@@ -70,6 +75,60 @@ struct Editors {
 }
 
 const SOURCE_PREVIEW_CHARS: usize = 2_048;
+const FILE_ROW_HEADER_WIDTH: f32 = 116.;
+const FILE_COLUMN_WIDTH: f32 = 180.;
+const FILE_COLUMN_WINDOW_LIMIT: f32 = 64.;
+const FILE_SCHEMA_ROW_HEIGHT: f32 = 28.;
+const FILE_SCHEMA_VIEWPORT: f32 = 128.;
+
+fn file_column_label(headers: Option<&[Option<String>]>, column: usize) -> String {
+    headers.and_then(|headers| headers.get(column)).and_then(Option::as_deref)
+        .filter(|header| !header.is_empty())
+        .map(|header| bounded_cell_preview(header, 64))
+        .unwrap_or_else(|| format!("Column {}", column + 1))
+}
+
+fn file_column_window(columns: usize, offset: f32, viewport: f32) -> std::ops::Range<usize> {
+    if columns == 0 { return 0..0; }
+    // Include one column on each side of the viewport to keep scrolling continuous.
+    let viewport = if viewport.is_finite() {
+        viewport.clamp(1., FILE_COLUMN_WIDTH * FILE_COLUMN_WINDOW_LIMIT)
+    } else { 1. };
+    let max_offset = (FILE_ROW_HEADER_WIDTH + columns as f32 * FILE_COLUMN_WIDTH - viewport).max(0.);
+    let offset = if offset.is_finite() { offset.clamp(0., max_offset) } else { 0. };
+    let first = ((offset - FILE_ROW_HEADER_WIDTH) / FILE_COLUMN_WIDTH).floor().max(0.) as usize;
+    let end = ((offset + viewport - FILE_ROW_HEADER_WIDTH) / FILE_COLUMN_WIDTH).ceil().max(0.) as usize;
+    let start = first.saturating_sub(1).min(columns);
+    start..end.saturating_add(1).min(columns).max(start)
+}
+
+fn file_grid_offset(columns: usize, offset: f32, viewport: f32) -> f32 {
+    if !offset.is_finite() || !viewport.is_finite() || viewport <= 0. { return 0.; }
+    let maximum = (FILE_ROW_HEADER_WIDTH + columns as f32 * FILE_COLUMN_WIDTH - viewport).max(0.);
+    offset.clamp(0., maximum)
+}
+
+fn file_schema_window(columns: usize, offset: f32) -> std::ops::Range<usize> {
+    if columns == 0 { return 0..0; }
+    let maximum = (columns as f32 * FILE_SCHEMA_ROW_HEIGHT - FILE_SCHEMA_VIEWPORT).max(0.);
+    let offset = if offset.is_finite() { offset.clamp(0., maximum) } else { 0. };
+    let first = (offset / FILE_SCHEMA_ROW_HEIGHT).floor() as usize;
+    let end = ((offset + FILE_SCHEMA_VIEWPORT) / FILE_SCHEMA_ROW_HEIGHT).ceil() as usize;
+    first.saturating_sub(1)..end.saturating_add(1).min(columns)
+}
+
+fn file_schema_space(rows: usize) -> Div {
+    div().h(px(rows as f32 * FILE_SCHEMA_ROW_HEIGHT)).flex_shrink_0()
+}
+
+fn file_column_space(columns: usize) -> Div {
+    div().w(px(columns as f32 * FILE_COLUMN_WIDTH)).flex_shrink_0()
+}
+
+fn file_grid_cell(text: String) -> Div {
+    div().w(px(FILE_COLUMN_WIDTH)).flex_shrink_0().px_1().overflow_hidden()
+        .child(div().w_full().truncate().child(text))
+}
 
 #[derive(Clone, Copy, Default)]
 struct TransferBlockers {
@@ -80,6 +139,9 @@ struct TransferBlockers {
     overwrite: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseKeyIntent { CancelOverwrite, Close, Blocked }
+
 impl TransferBlockers {
     fn any(self) -> bool {
         self.rehosting || self.picking || self.copying || self.saving || self.overwrite
@@ -88,6 +150,25 @@ impl TransferBlockers {
     fn allows(self, mounted: bool, fenced: bool, composing: bool) -> bool {
         mounted && !fenced && !composing && !self.any()
     }
+
+    fn close_key_intent(self) -> CloseKeyIntent {
+        if self.rehosting || self.picking || self.copying || self.saving {
+            CloseKeyIntent::Blocked
+        } else if self.overwrite {
+            CloseKeyIntent::CancelOverwrite
+        } else {
+            CloseKeyIntent::Close
+        }
+    }
+}
+
+fn table_close_key(key: &str, modifiers: Modifiers) -> bool {
+    (key == "escape" && modifiers == Modifiers::default())
+        || (key == "w" && modifiers == (Modifiers { control: true, ..Modifiers::default() }))
+}
+
+fn table_close_key_is_initial(held: bool, escape: bool, escape_latched: bool) -> bool {
+    !held && (!escape || !escape_latched)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,6 +393,39 @@ impl TableUtilityView {
         });
     }
 
+    fn cancel_overwrite_from_key(&mut self, cx: &mut Context<Self>) {
+        if self.pending_overwrite.take().is_some() {
+            self.session.set_message("JSON replacement cancelled or table changed.");
+            cx.notify();
+        }
+    }
+
+    fn handle_close_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if window.default_prevented() || !table_close_key(&event.keystroke.key, event.keystroke.modifiers)
+            || !self.owns_focus(window, cx) || self.composing(cx) || self.admission.is_fenced()
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
+        { return false; }
+        let contexts = window.context_stack();
+        if ["List", "PopupMenu", "Dialog", "AlertDialog"].into_iter()
+            .any(|context| context_stack_has_primary(&contexts, context))
+        { return false; }
+        let Some(presentation) = self.editors.as_ref().filter(|e|
+            e.receipt.is_current() && e.host == window.window_handle().window_id()
+        ).map(|e| Presentation::capture(&e.receipt)) else { return false; };
+        let intent = self.transfer_blockers().close_key_intent();
+        if intent != CloseKeyIntent::Blocked && !self.current(presentation, window, cx) {
+            return false;
+        }
+        if !event.is_held {
+            match intent {
+                CloseKeyIntent::CancelOverwrite => self.cancel_overwrite_from_key(cx),
+                CloseKeyIntent::Close => self.request_close(window, cx),
+                CloseKeyIntent::Blocked => {}
+            }
+        }
+        true
+    }
+
     fn return_jump_keys(&mut self, cx: &mut Context<Self>) {
         let held = self.jump.take_owned_keys();
         if !held.is_empty() {
@@ -464,6 +578,9 @@ impl TableUtilityView {
             active_picker: None,
             file_history: Vec::new(),
             file_history_basis: None,
+            file_grid_scroll: ScrollHandle::new(),
+            file_columns_scroll: ScrollHandle::new(),
+            file_grid_source: None,
             pending_file_navigation: None,
             include_headers: false,
             json_shape: TableJsonShape::Auto,
@@ -881,6 +998,21 @@ impl TableUtilityView {
 
     fn retire_stale_file_intents(&mut self) {
         let snapshot = self.session.snapshot();
+        let source_id = snapshot.accepted_source.as_ref().and_then(|source| source.file_id());
+        if self.file_grid_source != source_id {
+            self.file_grid_source = source_id;
+            self.file_grid_scroll.set_offset(point(px(0.), px(0.)));
+            self.file_columns_scroll.set_offset(point(px(0.), px(0.)));
+        } else if let Some(page) = snapshot.file_page.as_ref().filter(|page| Some(page.source_id()) == source_id) {
+            let viewport = self.file_grid_scroll.bounds().size.width.as_f32();
+            let offset = -self.file_grid_scroll.offset().x.as_f32();
+            if viewport > 0. {
+                let clamped = file_grid_offset(page.source_columns().len(), offset, viewport);
+                if clamped != offset {
+                    self.file_grid_scroll.set_offset(point(px(-clamped), px(0.)));
+                }
+            }
+        }
         let mount = self.editors.as_ref().map(|editors| &editors.receipt);
         let fenced = self.admission.is_fenced();
         if self.picker.as_ref().is_some_and(|(_, basis)| !copy_basis_current(*basis, &snapshot, mount, fenced)) {
@@ -1352,24 +1484,46 @@ fn check_enabled(
     enabled: bool,
     action: impl Fn(bool) -> Action + 'static,
 ) -> AnyElement {
+    check_with_label(owner, jump, app, basis, id, label, checked, enabled, false, action)
+}
+
+fn check_with_label(
+    owner: WeakEntity<TableUtilityView>,
+    jump: &super::table_jump::TableJump,
+    app: &App,
+    basis: Basis,
+    id: String,
+    label: String,
+    checked: bool,
+    enabled: bool,
+    show_label: bool,
+    action: impl Fn(bool) -> Action + 'static,
+) -> AnyElement {
     let target = action(!checked);
+    let indicator = CheckboxIndicator::new()
+        .checked(checked)
+        .size(px(16.))
+        .flex_shrink_0()
+        .border_1()
+        .child(if checked { "✓" } else { "" });
+    let contents = if show_label {
+        div().flex().items_center().min_w_0().gap_1()
+            .child(indicator).child(Label::new(label.clone()).truncate()).into_any_element()
+    } else {
+        indicator.into_any_element()
+    };
     let element = Checkbox::new(SharedString::from(id.clone()))
         .checked(checked)
         .disabled(!enabled)
         .accessibility_label(label.clone())
+        .when(show_label, |element| element.w_full().min_w_0().overflow_hidden())
         .on_change(move |state, _, window, app| {
             if !enabled { return; }
             let _ = owner.update(app, |view, cx| {
                 view.apply(basis, action(state == CheckboxState::Checked), window, cx);
             });
         })
-        .child(
-            CheckboxIndicator::new()
-                .checked(checked)
-                .size(px(16.))
-                .border_1()
-                .child(if checked { "✓" } else { "" }),
-        );
+        .child(contents);
     if enabled {
         jump.wrap(element, id, &label, super::table_jump::Target::Action(target), 200, app)
     } else {
@@ -1567,7 +1721,7 @@ impl TableUtilityView {
     }
 
     #[inline(never)]
-    fn grid(&self, s: &TableSessionSnapshot, basis: Basis, cx: &mut Context<Self>) -> AnyElement {
+    fn grid(&self, s: &TableSessionSnapshot, basis: Basis, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(source) = s.accepted_source.as_ref().and_then(|source| source.file_source()) {
             let mut body = div().flex().flex_col().gap_1();
             let Some(page) = s.file_page.as_ref() else { return body.child("Loading file page…").into_any_element(); };
@@ -1606,32 +1760,66 @@ impl TableUtilityView {
             body = body.child(format!(
                 "Columns included in result pages ({}/{})", s.selected_columns.len(), source.column_count(),
             ));
-            let mut columns = div().id("table-file-columns").max_h(px(80.)).overflow_scroll().flex().gap_2();
-            for column in 0..source.column_count() {
-                let label = source.headers().and_then(|h| h.get(column)).and_then(Option::as_deref).unwrap_or("Column");
-                columns = columns.child(check(cx.entity().downgrade(), &self.jump, cx, basis, format!("table-file-column-{column}"), format!("{label} {}", column + 1), s.selected_columns.contains(&column), move |selected| Action::Column(column, selected)));
+            let column_count = source.column_count();
+            let visible = file_schema_window(column_count, -self.file_columns_scroll.offset().y.as_f32());
+            let mut column_rows = div().flex().flex_col().flex_shrink_0().w_full().pr(px(18.)).child(file_schema_space(visible.start));
+            for column in visible.clone() {
+                let label = format!("{column}: {}", file_column_label(source.headers(), column));
+                column_rows = column_rows.child(div().h(px(FILE_SCHEMA_ROW_HEIGHT)).flex_shrink_0().flex().items_center()
+                    .child(check_with_label(cx.entity().downgrade(), &self.jump, cx, basis,
+                        format!("table-file-column-{column}"), label, s.selected_columns.contains(&column),
+                        true, true, move |selected| Action::Column(column, selected))));
             }
+            column_rows = column_rows.child(file_schema_space(column_count - visible.end));
+            let columns = div().id("table-file-columns").w_full().min_w_0().max_h(px(FILE_SCHEMA_VIEWPORT))
+                .overflow_y_scroll().lock_scroll_axis().track_scroll(&self.file_columns_scroll)
+                .child(column_rows).vertical_scrollbar(&self.file_columns_scroll);
             body = body.child(columns);
-            let mut rows = div().id("table-file-page").max_h(px(350.)).overflow_scroll();
+            let source_columns = page.source_columns();
+            // Reading the tracked offset makes the rendered column window follow horizontal scrolling.
+            let grid_width = self.file_grid_scroll.bounds().size.width.as_f32();
+            // The window width also covers a wider pane on its first layout or after resizing.
+            let viewport = grid_width.max(window.viewport_size().width.as_f32());
+            let visible = file_column_window(source_columns.len(),
+                -self.file_grid_scroll.offset().x.as_f32(), viewport);
+            let mut header = div().flex().items_center().h(px(32.)).flex_shrink_0()
+                .child(div().w(px(FILE_ROW_HEADER_WIDTH)).flex_shrink_0().child("Row"))
+                .child(file_column_space(visible.start));
+            for &column in &source_columns[visible.clone()] {
+                header = header.child(file_grid_cell(file_column_label(source.headers(), column)));
+            }
+            header = header.child(file_column_space(source_columns.len() - visible.end));
+            let mut rows = div().id("table-file-page").max_h(px(350.)).overflow_y_scroll().lock_scroll_axis()
+                .flex().flex_col().w_full();
             for (index, row) in page.rows().iter().enumerate() {
                 let id = row.id();
                 let identity = FilePageIdentity((*page).clone());
-                let mut cells = div().flex().gap_2().child(check_enabled(
-                    cx.entity().downgrade(), &self.jump, cx, basis,
-                    format!("table-file-row-{}", start + index as u64),
-                    format!("Row {}", start + index as u64 + 1),
-                    s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)),
-                    !s.file_page_pending,
-                    move |selected| Action::FileRow(identity.clone(), id, selected),
-                ));
-                for column in page.source_columns().iter().copied() {
-                    if let Some(cell) = row.cell_for_source_column(page, column) {
-                        cells = cells.child(div().w(px(160.)).overflow_hidden().child(bounded_cell_preview(cell, 128)));
-                    }
+                let mut cells = div().flex().items_center().h(px(28.)).flex_shrink_0().w_full()
+                    .child(div().w(px(FILE_ROW_HEADER_WIDTH)).flex_shrink_0().overflow_hidden().child(check_with_label(
+                        cx.entity().downgrade(), &self.jump, cx, basis,
+                        format!("table-file-row-{}", start + index as u64),
+                        format!("Row {}", start + index as u64 + 1),
+                        s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)),
+                        !s.file_page_pending,
+                        true,
+                        move |selected| Action::FileRow(identity.clone(), id, selected),
+                    )))
+                    .child(file_column_space(visible.start));
+                for projected in visible.clone() {
+                    // Projected cells and source_columns share the same ordering.
+                    let cell = row.cells().get(projected).map(String::as_str).unwrap_or("");
+                    cells = cells.child(file_grid_cell(bounded_cell_preview(cell, 128)));
                 }
+                cells = cells.child(file_column_space(source_columns.len() - visible.end));
                 rows = rows.child(cells);
             }
-            return body.child(rows).into_any_element();
+            let width = FILE_ROW_HEADER_WIDTH + source_columns.len() as f32 * FILE_COLUMN_WIDTH;
+            let grid = div().id("table-file-horizontal").w_full().min_w_0()
+                .max_w(px(FILE_ROW_HEADER_WIDTH + FILE_COLUMN_WIDTH * FILE_COLUMN_WINDOW_LIMIT)).overflow_x_scroll().lock_scroll_axis()
+                .track_scroll(&self.file_grid_scroll)
+                .child(div().w(px(width)).flex_shrink_0().flex().flex_col().child(header).child(rows))
+                .horizontal_scrollbar(&self.file_grid_scroll);
+            return body.child(grid).into_any_element();
         }
         let (Some(doc), Some(projection)) = (&s.document, &s.projection) else {
             return div()
@@ -1887,7 +2075,7 @@ impl Render for TableUtilityView {
                     )
                     .child(mode),
             ))
-            .child(self.grid(&s, basis, cx))
+            .child(self.grid(&s, basis, window, cx))
             .child(output_controls)
             .child(
                 div().flex().border_t_1().border_color(border).pt_2().child(
@@ -1917,6 +2105,12 @@ impl Render for TableUtilityView {
             .size_full()
             .min_h(px(0.))
             .overflow_y_scrollbar()
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.handle_close_key(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .child(body)
             .children(jump_publisher)
             .into_any_element()
@@ -2399,28 +2593,69 @@ impl RootWindow {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
-        let Some(view) = self.table_utility_view.as_ref().map(|view| view.read(cx)) else {
+        self.handle_table_close_key(window, cx, held, true)
+    }
+
+    fn handle_table_close_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+        escape: bool,
+    ) -> bool {
+        let Some(entity) = self.table_utility_view.clone() else {
             return false;
         };
+        if !window.is_window_active() || window.has_active_dialog(cx)
+            || self.action_sheet.is_some() || self.context_favorite_popup.is_some()
+            || self.file_menu_open || self.settings_menu_open || self.help_menu_open
+        {
+            return false;
+        }
+        let view = entity.read(cx);
         let Some(e) = &view.editors else {
             return false;
         };
         let contexts = window.context_stack();
-        if !view.owns_focus(window, cx)
+        if !view.owns_focus(window, cx) || view.admission.is_fenced()
+            || !e.receipt.is_current() || e.host != window.window_handle().window_id()
             || e.source.read(cx).has_active_composition()
             || e.filter.read(cx).has_active_composition()
             || context_stack_has_primary(&contexts, "List")
             || context_stack_has_primary(&contexts, "PopupMenu")
+            || context_stack_has_primary(&contexts, "Dialog")
+            || context_stack_has_primary(&contexts, "AlertDialog")
             || window.has_active_prompt()
         {
             return false;
         }
         let receipt = e.receipt.clone();
-        if !held && !self.pane_escape_latched {
-            if !self.close_table_utility(&receipt, window, cx) {
-                return false;
+        if table_close_key_is_initial(held, escape, self.pane_escape_latched) {
+            match view.transfer_blockers().close_key_intent() {
+                CloseKeyIntent::CancelOverwrite => {
+                    let expected = view.pending_overwrite.as_ref().map(|(basis, path, _)| (*basis, path.clone()));
+                    let presentation = Presentation::capture(&receipt);
+                    // The root owns this dispatch. Recheck the view after the root lease ends.
+                    window.defer(cx, move |window, app| {
+                        let _ = entity.update(app, |view, cx| {
+                            let contexts = window.context_stack();
+                            if view.current(presentation, window, cx) && view.owns_focus(window, cx)
+                                && !view.composing(cx)
+                                && !context_stack_has_primary(&contexts, "List")
+                                && !context_stack_has_primary(&contexts, "PopupMenu")
+                                && view.pending_overwrite.as_ref().map(|(basis, path, _)| (*basis, path.clone())) == expected
+                            {
+                                view.cancel_overwrite_from_key(cx);
+                            }
+                        });
+                    });
+                }
+                CloseKeyIntent::Close => {
+                    if !self.close_table_utility(&receipt, window, cx) { return false; }
+                }
+                CloseKeyIntent::Blocked => {}
             }
-            self.pane_escape_latched = true;
+            if escape { self.pane_escape_latched = true; }
         }
         window.prevent_default();
         true
@@ -2551,6 +2786,17 @@ pub(super) fn render_current_frame(
         )
         .track_focus(&focus)
         .key_context("TableUtilityPane")
+        // The attached frame owns focus after the source editor is hidden.
+        .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if !window.default_prevented() && event.keystroke.key == "w"
+                && table_close_key(&event.keystroke.key, event.keystroke.modifiers)
+                && root.floating_workspace_mount_is_current(key, mount, cx)
+                && root.handle_table_close_key(window, cx, event.is_held, false)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        }))
         .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
             root.capture_root_pointer_down(cx);
         }))
@@ -2584,6 +2830,73 @@ mod tests {
     };
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn file_grid_headers_follow_selected_source_columns() {
+        use super::file_column_label;
+        let headers = [Some("Name".to_owned()), None, Some("Price".to_owned()), Some(String::new())];
+        let source_columns = [2, 0, 1, 3];
+        let labels: Vec<_> = source_columns.iter().map(|&column| file_column_label(Some(&headers), column)).collect();
+        assert_eq!(labels, ["Price", "Name", "Column 2", "Column 4"]);
+        assert_eq!(file_column_label(None, 12), "Column 13");
+        assert_eq!(file_column_label(Some(&headers), 99), "Column 100");
+    }
+
+    #[::core::prelude::v1::test]
+    fn file_grid_virtual_window_tracks_scroll_and_clamps_after_shrinking() {
+        use super::{file_column_window, file_grid_offset};
+        assert_eq!(file_column_window(0, 100., 600.), 0..0);
+        assert_eq!(file_column_window(1024, 0., 600.), 0..4);
+        assert_eq!(file_column_window(1024, 1836., 600.), 8..14);
+        assert_eq!(file_column_window(1024, f32::MAX, 600.), 1019..1024);
+        assert_eq!(file_column_window(3, f32::MAX, 600.), 0..3);
+        // The labeled row selector occupies 116 px alongside 180 px data cells.
+        assert_eq!(file_grid_offset(2, 1836., 600.), 0.);
+        assert_eq!(file_grid_offset(3, 1836., 600.), 56.);
+        assert_eq!(file_grid_offset(5, 1836., 600.), 416.);
+        assert_eq!(file_grid_offset(5, f32::NAN, 600.), 0.);
+        let wide = file_column_window(1024, 50_000., f32::MAX);
+        assert!(wide.len() <= 67);
+    }
+
+    #[::core::prelude::v1::test]
+    fn file_schema_window_is_bounded_and_reaches_the_last_column() {
+        use super::file_schema_window;
+        assert_eq!(file_schema_window(0, 10.), 0..0);
+        assert_eq!(file_schema_window(1024, 0.), 0..6);
+        assert_eq!(file_schema_window(1024, 280.), 9..16);
+        assert_eq!(file_schema_window(1024, f32::MAX), 1018..1024);
+        assert_eq!(file_schema_window(2, 1000.), 0..2);
+        assert_eq!(file_schema_window(1024, f32::NAN), 0..6);
+        assert!(file_schema_window(1024, 1234.).len() <= 8);
+    }
+
+    #[::core::prelude::v1::test]
+    fn table_close_keys_preserve_overwrite_and_busy_guards() {
+        use super::{CloseKeyIntent, Modifiers, TransferBlockers, table_close_key, table_close_key_is_initial};
+        let plain = Modifiers::default();
+        let ctrl = Modifiers { control: true, ..plain };
+        assert!(table_close_key("escape", plain));
+        assert!(table_close_key("w", ctrl));
+        assert!(!table_close_key("w", plain));
+        assert!(!table_close_key("escape", ctrl));
+        assert!(!table_close_key("w", Modifiers { shift: true, ..ctrl }));
+        assert!(table_close_key_is_initial(false, false, true));
+        assert!(!table_close_key_is_initial(true, false, false));
+        assert!(!table_close_key_is_initial(false, true, true));
+        let normal = TransferBlockers::default();
+        assert_eq!(normal.close_key_intent(), CloseKeyIntent::Close);
+        let overwrite = TransferBlockers { overwrite: true, ..normal };
+        assert_eq!(overwrite.close_key_intent(), CloseKeyIntent::CancelOverwrite);
+        for busy in [
+            TransferBlockers { rehosting: true, ..overwrite },
+            TransferBlockers { picking: true, ..overwrite },
+            TransferBlockers { copying: true, ..overwrite },
+            TransferBlockers { saving: true, ..overwrite },
+        ] {
+            assert_eq!(busy.close_key_intent(), CloseKeyIntent::Blocked);
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn table_display_revision_preserves_inline_echo_and_applies_session_replacements() {

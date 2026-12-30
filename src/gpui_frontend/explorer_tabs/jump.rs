@@ -183,25 +183,41 @@ impl Paint {
         focus: FocusHandle,
         cx: &App,
     ) -> AnyElement {
-        let button = button.track_focus(&focus);
-        let Some(panel) = &self.panel else {
-            return button.into_any_element();
+        let button = button
+            .track_focus(&focus)
+            .w_full()
+            .min_w(px(0.))
+            .h(px(PICKER_ROW_HEIGHT))
+            .overflow_hidden();
+        let content = if let Some(panel) = &self.panel {
+            let name = format!("result/{index}");
+            let mut panel = panel.borrow_mut();
+            panel.focus.insert(name.clone(), focus);
+            let button = panel
+                .core
+                .reserve_button_hint(button, panel.maximum, order + 1, cx);
+            panel.core.wrap(
+                button,
+                name,
+                label,
+                TargetKind::Selectable,
+                order + 1,
+                self.draft.clone(),
+                cx,
+            )
+        } else {
+            button.into_any_element()
         };
-        let name = format!("result/{index}");
-        let mut panel = panel.borrow_mut();
-        panel.focus.insert(name.clone(), focus);
-        let button = panel
-            .core
-            .reserve_button_hint(button, panel.maximum, order + 1, cx);
-        panel.core.wrap(
-            button,
-            name,
-            label,
-            TargetKind::Selectable,
-            order + 1,
-            self.draft.clone(),
-            cx,
-        )
+        // Stretch the Jump geometry wrapper across the same row as the button.
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.))
+            .h(px(PICKER_ROW_HEIGHT))
+            .overflow_hidden()
+            .child(content)
+            .into_any_element()
     }
 }
 
@@ -469,16 +485,13 @@ mod tests {
         }
     }
 
-    #[::core::prelude::v1::test]
-    fn jump_scope_retires_on_draft_picker_decision_and_mount_changes() {
-        let mut app = gpui_test::TestAppContext::single();
-        let host = app.open_window(size(px(400.), px(300.)), |_, _| EmptyView);
-        let scope = Scope {
+    fn test_scope(host: WindowId) -> Scope {
+        Scope {
             mount: MountIdentity {
                 generation: 1,
                 session_epoch: 1,
             },
-            host: host.window_id(),
+            host,
             native: None,
             popout: false,
             visibility: 1,
@@ -495,7 +508,81 @@ mod tests {
             busy: false,
             notice: None,
             run: None,
-        };
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn saved_folder_buttons_fill_the_same_fixed_row_with_and_without_jump() {
+        use multi_launcher::settings::{HintAlphabet, JumpModeChord};
+
+        struct Rows;
+        impl Render for Rows {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let core = scoped_jump::ScopedJump::new(
+                    "explorer-tabs",
+                    JumpModeController::new(
+                        true,
+                        JumpModeChord::default(),
+                        HintAlphabet::default(),
+                    ),
+                );
+                let jump = Paint {
+                    draft: core.begin(),
+                    panel: Some(Rc::new(RefCell::new(Panel {
+                        scope: test_scope(window.window_handle().window_id()),
+                        offsets: None,
+                        core,
+                        focus: HashMap::new(),
+                        maximum: 8,
+                    }))),
+                };
+                let mut rows = div().flex().flex_col().w(px(300.));
+                for (mode, paint) in [Paint::default(), jump].into_iter().enumerate() {
+                    for (index, label) in
+                        ["A".to_owned(), "Long".repeat(40)].into_iter().enumerate()
+                    {
+                        let id = mode * 2 + index;
+                        let button = Button::new(("picker", id))
+                            .small()
+                            .label(label.clone())
+                            .debug_selector(move || format!("picker-{id}"));
+                        rows = rows.child(paint.result(
+                            button,
+                            index,
+                            &label,
+                            index as u64 + 3,
+                            cx.focus_handle(),
+                            cx,
+                        ));
+                    }
+                }
+                rows
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(
+                &Default::default(),
+                multi_launcher::gui::theme::SystemAppearance::Dark,
+                cx,
+            );
+        });
+        let host = app.open_window(size(px(400.), px(200.)), |_, _| Rows);
+        let mut visual = gpui_test::VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        for selector in ["picker-0", "picker-1", "picker-2", "picker-3"] {
+            let bounds = visual.debug_bounds(selector).unwrap();
+            assert_eq!(bounds.size, size(px(300.), px(PICKER_ROW_HEIGHT)));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn jump_scope_retires_on_draft_picker_decision_and_mount_changes() {
+        let mut app = gpui_test::TestAppContext::single();
+        let host = app.open_window(size(px(400.), px(300.)), |_, _| EmptyView);
+        let scope = test_scope(host.window_id());
         let mut changed = scope.clone();
         changed.mount.generation += 1;
         assert!(scope != changed);

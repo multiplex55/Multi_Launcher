@@ -6780,7 +6780,7 @@ async fn restore_root_search_focus_after_hash_close(
         if let Some(view) = view {
             let _ = update_kit_window_content(*host, &view, cx, |view, window, cx| {
                 if mount.is_current() && window.is_window_active() && current_foreground_identity() == Some(native.identity)
-                    && window.focused(cx).is_none_or(|focus| focus == view.hash_action_focus(cx)) {
+                    && window.focused(cx).is_none_or(|focus| focus == view.hash_action_focus(receipt, cx)) {
                     view.restore_receipt_focus(receipt, cx.entity_id(), window, cx);
                 }
             });
@@ -6852,7 +6852,7 @@ async fn restore_root_search_focus_after_hash_close(
                         if attached_hash_return_current(host, window.window_handle().window_id(), &mount, &source.mount_receipt())
                             && !source.rehosting && source.is_mounted_in(host, false)
                             && root.file_search_host_current(source, host)
-                            && (may_leave_focus || source.hash_action_is_focused(window))
+                            && (may_leave_focus || source.hash_action_is_focused(&receipt, window))
                         {
                             let restored = view.update(cx, |view, cx| view.restore_receipt_focus(&receipt, cx.entity_id(), window, cx));
                             if restored {
@@ -15004,7 +15004,7 @@ impl RootWindow {
             && !source.rehosting && (source_popup || (self.root_visibility.active.load(Ordering::Acquire)
                 && self.root_visibility.visible.load(Ordering::Acquire)))
             && window.is_window_active() && self.action_sheet.is_none() && self.context_favorite_popup.is_none()
-            && source.hash_action_is_focused(window) && source.eligible_inspection_receipt(&receipt, view.entity_id());
+            && source.hash_action_is_focused(&receipt, window) && source.eligible_inspection_receipt(&receipt, view.entity_id());
         if !current { return; }
         let Some(source_native) = source.host_native() else { return; };
         if !native_window_is_valid(source_native) || current_foreground_identity() != Some(source_native.identity) { return; }
@@ -15016,7 +15016,7 @@ impl RootWindow {
                 mount: source_mount,
                 host: source_host,
                 native: source_native,
-                focus: source.hash_action_focus(cx),
+                focus: source.hash_action_focus(&receipt, cx),
             };
             if let HashWindowState::Docked { view: hash_view, mount_generation } = &self.hash_window {
                 let hash_view = hash_view.clone(); let generation = *mount_generation;
@@ -19188,7 +19188,7 @@ impl RootWindow {
         let view = self.file_search.as_ref().filter(|view| view.entity_id() == receipt.owner)?;
         if !view.read(cx).is_mounted_in(host.window_id(), true) || !view.read(cx).eligible_inspection_receipt(receipt, view.entity_id()) { return None; }
         Some(HashInheritedOrigin { receipt: receipt.clone(), mount: mount.clone(), host: *host, native: *native,
-            focus: view.read(cx).hash_action_focus(cx) })
+            focus: view.read(cx).hash_action_focus(receipt, cx) })
     }
 
     fn start_hash_close(

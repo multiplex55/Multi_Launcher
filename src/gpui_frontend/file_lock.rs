@@ -512,30 +512,31 @@ impl RootWindow {
             || (!popout && !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
             || !self.file_search.as_ref().is_some_and(|view| view.entity_id() == receipt.owner)
             || source.entity_id() != receipt.owner || !state.is_mounted_in(window.window_handle().window_id(), popout)
-            || !state.lock_action_is_focused(window) || !state.eligible_lock_receipt(&receipt, source.entity_id()) { return; }
+            || !state.lock_action_is_focused(&receipt, window) || !state.eligible_lock_receipt(&receipt, source.entity_id()) { return; }
         let Some(native) = state.host_native() else { return; };
         if !native_window_is_valid(native) || current_foreground_identity() != Some(native.identity) { return; }
         if !popout && !json_utility::native_host_current(&self.root_visibility,
             self.root_visibility.request_revision.load(Ordering::Acquire), Some(native), false) { return; }
         if let Err(error) = multi_launcher::file_lock::validate_file_path(&receipt.path) {
-            source.update(cx, |view, cx| view.report_file_lock_error(&error.to_string(), cx)); return;
+            source.update(cx, |view, cx| view.report_file_lock_error(&receipt, &error.to_string(), cx)); return;
         }
         let fresh = self.file_lock_view.as_ref().is_none_or(|view| !view.read(cx).open);
         if fresh && self.file_lock_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid)) {
-            source.update(cx, |view, cx| view.report_file_lock_error("The previous inspector window is closing.", cx)); return;
+            source.update(cx, |view, cx| view.report_file_lock_error(&receipt, "The previous inspector window is closing.", cx)); return;
         }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).host_close_blocked() || (fresh && view.read(cx).busy())) {
-            source.update(cx, |view, cx| view.report_file_lock_error("The inspector is busy.", cx)); return;
+            source.update(cx, |view, cx| view.report_file_lock_error(&receipt, "The inspector is busy.", cx)); return;
         }
+        let focus = state.lock_action_focus(&receipt);
         let origin = FileSearchOrigin { target: HandoffTarget::FileLock(receipt.path.clone()), receipt, mount: state.mount_receipt(),
-            host: window.window_handle(), native, focus: state.lock_action_focus(), popout,
+            host: window.window_handle(), native, focus, popout,
             root_revision: self.root_visibility.request_revision.load(Ordering::Acquire), fresh };
         let Some(permit) = self.restart_admission.admit() else { return; };
         if fresh && self.file_lock_popup.is_some() {
-            source.update(cx, |view, cx| view.report_file_lock_error("The previous inspector window is closing.", cx)); return;
+            source.update(cx, |view, cx| view.report_file_lock_error(&origin.receipt, "The previous inspector window is closing.", cx)); return;
         }
         if self.file_lock_popup.as_ref().is_some_and(|popup| popup.native.is_none_or(|target| !checked_hash_popup_visible(target))) {
-            source.update(cx, |view, cx| view.report_file_lock_error("Restore the inspector window and retry.", cx)); return;
+            source.update(cx, |view, cx| view.report_file_lock_error(&origin.receipt, "Restore the inspector window and retry.", cx)); return;
         }
         let view = if fresh {
             let retained = self.file_lock_view.as_ref().and_then(|view| view.read(cx).selected_file.clone());

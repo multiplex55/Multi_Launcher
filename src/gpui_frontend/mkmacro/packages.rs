@@ -5,13 +5,15 @@ use multi_launcher::mkmacro::{
 };
 use std::collections::BTreeSet;
 
+mod help;
+
 pub(super) enum Page {
     Menu,
     Export(BTreeSet<u64>),
     SaveTemplate { root: u64, name: Entity<InputState>, description: Entity<InputState> },
     Templates { catalog: MkMacroTemplateCatalog, selected: Option<u64>, preview: Option<PackageImportPlan> },
     ImportPreview(PackageImportPlan),
-    Help,
+    Help(ScrollHandle),
 }
 
 pub(super) struct Panel {
@@ -272,7 +274,10 @@ impl Manager {
                                 view.package_page(&token, Page::SaveTemplate { root: item.id, name, description }, window, cx);
                             },
                             4 => view.package_work(token.clone(), Work::LoadTemplates, window, cx),
-                            _ => view.package_page(&token, Page::Help, window, cx),
+                            _ => {
+                                view.package_page(&token, Page::Help(ScrollHandle::new()), window, cx);
+                                view.focus.focus(window, cx);
+                            }
                         }
                     }));
                 }
@@ -341,11 +346,7 @@ impl Manager {
                 }
             }
             Page::ImportPreview(_) => {}
-            Page::Help => {
-                body = body.child(Label::new("Packages include referenced Call Macro dependencies and images. Library exports use the selected roots."))
-                    .child(Label::new("Import previews additions and conflicts before saving. Templates capture independent snapshots and clear copied hotkeys when instantiated."))
-                    .child(Label::new("Call Macro binds typed parameters and outputs using stable IDs. Recursive calls are prohibited."));
-            }
+            Page::Help(scroll) => return self.package_help(token, scroll, cx),
         }
         if let Some(plan) = panel.reviewed_plan() {
             let template = matches!(panel.page, Page::Templates { .. });

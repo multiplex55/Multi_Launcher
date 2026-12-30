@@ -181,6 +181,18 @@ impl SelectionReceipt {
     }
 }
 
+fn receipt_matches_sources(
+    receipt: &SelectionReceipt,
+    selected: Option<&SelectionReceipt>,
+    menu_target: Option<&SelectionReceipt>,
+) -> bool {
+    selected.into_iter().chain(menu_target).any(|live| receipt.matches_current(live))
+}
+
+fn inspection_uses_row_focus(kind: SearchKind, selected: Option<&SelectionReceipt>, receipt: &SelectionReceipt) -> bool {
+    kind == SearchKind::Content || selected.is_none_or(|selected| !selected.matches_current(receipt))
+}
+
 fn preview_reset_mount_current(issued: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt) -> bool {
     issued.is_current() && current.is_current() && issued.matches(current)
 }
@@ -1011,21 +1023,21 @@ impl FileSearchView {
             })))
     }
 
-    // Content inspections originate at a match, not the filename-only toolbar.
-    fn inspection_focus(&self, toolbar: &FocusHandle) -> Option<FocusHandle> {
-        if self.kind == SearchKind::Content {
-            let row = self.content_rows.get(self.selected?)?;
-            self.content_focus.get(&row.key).cloned()
+    // Menu actions on an unselected result retain that row's focus.
+    fn inspection_focus(&self, receipt: &SelectionReceipt, toolbar: &FocusHandle) -> Option<FocusHandle> {
+        if !self.receipt_is_current(receipt, self.owner) { return None; }
+        if inspection_uses_row_focus(self.kind, self.selected_receipt(self.owner).as_ref(), receipt) {
+            self.row_focus(receipt)
         } else {
             Some(toolbar.clone())
         }
     }
 
-    pub(super) fn hash_action_focus(&self, _: &App) -> FocusHandle {
-        self.inspection_focus(&self.calculate_focus).unwrap_or_else(|| self.calculate_focus.clone())
+    pub(super) fn hash_action_focus(&self, receipt: &SelectionReceipt, _: &App) -> FocusHandle {
+        self.inspection_focus(receipt, &self.calculate_focus).unwrap_or_else(|| self.calculate_focus.clone())
     }
-    pub(super) fn hash_action_is_focused(&self, window: &Window) -> bool {
-        self.inspection_focus(&self.calculate_focus).is_some_and(|focus| focus.is_focused(window))
+    pub(super) fn hash_action_is_focused(&self, receipt: &SelectionReceipt, window: &Window) -> bool {
+        self.inspection_focus(receipt, &self.calculate_focus).is_some_and(|focus| focus.is_focused(window))
     }
 
     pub(super) fn retire_explorer(&self) {
@@ -1150,7 +1162,11 @@ impl FileSearchView {
     }
 
     fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.row_menu.revoke_target();
         self.launch_authority.store(false, Ordering::Release);
+        if self.selected == Some(index) && self.preview_source.as_ref().is_some_and(|source| source.index != index) {
+            self.retire_preview(cx);
+        }
         self.set_selection(Some(index), cx);
         cx.notify();
     }
@@ -1208,6 +1224,11 @@ impl FileSearchView {
 
     fn selected_receipt(&self, owner: EntityId) -> Option<SelectionReceipt> {
         let index = self.selected?;
+        self.visible_row_receipt(owner, index)
+    }
+
+    fn visible_row_receipt(&self, owner: EntityId, index: usize) -> Option<SelectionReceipt> {
+        if owner != self.owner { return None; }
         let position = self.refinement.position(index)?;
         let search = self.active?;
         if !current_row(
@@ -1402,12 +1423,26 @@ impl FileSearchView {
         if self.rehosting || self.preview_host_pending || !matches!(receipt.kind, FileKind::File | FileKind::Directory) || !self.receipt_is_current(&receipt, cx.entity_id())
             || !window.is_window_active() || window.has_active_dialog(cx) || !self.owns_focus(window, cx) { return; }
         let Some(return_focus) = window.focused(cx) else { return; };
+        let replacing = self.preview.as_ref().is_some_and(|child| !child.read(cx).receipt().same_result(&receipt));
+        let replacing_popup = replacing && self.preview_popup.is_some();
+        if replacing {
+            if !self.form_gesture_current(&self.mount_receipt, window, cx) { return; }
+            let Some(root) = self.root.upgrade() else { return; };
+            if self.preview.as_ref().is_some_and(|child| child.read(cx).effect_pending())
+                || root.read(cx).external_launch.auxiliary_effect_pending()
+            {
+                self.status = "Wait for the Preview action to finish.".into();
+                cx.notify();
+                return;
+            }
+            self.retire_preview(cx);
+        }
         if self.preview.is_none() { self.preview_return_role = self.preview_role_for_focus(&return_focus); }
         let remembered_popup = self.preview.is_none() && self.root.upgrade().is_some_and(|root| {
             UtilityToolKey::parse("file-preview").ok().is_some_and(|key|
                 preview_prefers_popup(root.read(cx).utility_presentations.preference(key)))
         });
-        if self.preview_popup.is_some() || self.popout || remembered_popup { self.open_popup_preview(receipt, return_focus, window, cx); return; }
+        if replacing_popup || self.preview_popup.is_some() || self.popout || remembered_popup { self.open_popup_preview(receipt, return_focus, window, cx); return; }
         let Some(root) = self.root.upgrade() else { return; };
         let root_state = root.read(cx);
         let host = window.window_handle();
@@ -1475,7 +1510,8 @@ impl FileSearchView {
     ) -> bool {
         if self.rehosting || !mount.matches(&self.mount_receipt)
             || !self.is_mounted_in(host.window_id(), self.popout)
-            || !self.receipt_is_current(receipt, cx.entity_id())
+            || !(self.receipt_is_current(receipt, cx.entity_id())
+                || self.preview.as_ref().is_some_and(|child| self.preview_is_current(child.entity_id(), receipt)))
             || self.admission.is_fenced()
         {
             return false;
@@ -2041,11 +2077,12 @@ impl FileSearchView {
     }
 
     pub(super) fn receipt_is_current(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
-        self.selected_receipt(owner).is_some_and(|current| receipt.matches_current(&current))
+        receipt_matches_sources(receipt, self.selected_receipt(owner).as_ref(), self.row_menu.current_target(self, owner))
     }
 
     fn preview_source_is_selected(&self, source: &SelectionReceipt) -> bool {
         self.selected_receipt(self.owner).is_some_and(|receipt| receipt.same_result(source))
+            || self.row_menu.current_target(self, self.owner).is_some_and(|receipt| receipt.same_result(source))
     }
 
     pub(super) fn restore_receipt_focus(
@@ -2058,7 +2095,7 @@ impl FileSearchView {
         if !self.eligible_inspection_receipt(receipt, owner) {
             return false;
         }
-        let Some(focus) = self.inspection_focus(&self.calculate_focus) else { return false; };
+        let Some(focus) = self.inspection_focus(receipt, &self.calculate_focus) else { return false; };
         if !self.popout {
             self.collapsed = false;
         }
@@ -2077,8 +2114,12 @@ impl FileSearchView {
         cx.notify();
     }
 
-    pub(super) fn folder_action_focus(&self) -> FocusHandle { self.folder_size_focus.clone() }
-    pub(super) fn folder_action_is_focused(&self, window: &Window) -> bool { self.folder_size_focus.is_focused(window) }
+    pub(super) fn folder_action_focus(&self, receipt: &SelectionReceipt) -> FocusHandle {
+        self.inspection_focus(receipt, &self.folder_size_focus).unwrap_or_else(|| self.folder_size_focus.clone())
+    }
+    pub(super) fn folder_action_is_focused(&self, receipt: &SelectionReceipt, window: &Window) -> bool {
+        self.inspection_focus(receipt, &self.folder_size_focus).is_some_and(|focus| focus.is_focused(window))
+    }
     pub(super) fn report_folder_size_error(&mut self, error: &str, cx: &mut Context<Self>) {
         self.status = format!("Could not open Folder Size: {error}"); cx.notify();
     }
@@ -2094,20 +2135,21 @@ impl FileSearchView {
                 root.action_sheet.is_some() || root.context_favorite_popup.is_some()
                     || (!self.popout && !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
             }) { return; }
-        self.folder_size_focus.focus(window, cx);
+        let Some(focus) = self.inspection_focus(&receipt, &self.folder_size_focus) else { return; };
+        focus.focus(window, cx);
         let root = self.root.clone(); let source = cx.entity().downgrade();
         window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| root.open_folder_size_from_file_search(source, receipt, window, cx)); });
     }
 
-    pub(super) fn lock_action_focus(&self) -> FocusHandle {
-        self.inspection_focus(&self.file_lock_focus).unwrap_or_else(|| self.file_lock_focus.clone())
+    pub(super) fn lock_action_focus(&self, receipt: &SelectionReceipt) -> FocusHandle {
+        self.inspection_focus(receipt, &self.file_lock_focus).unwrap_or_else(|| self.file_lock_focus.clone())
     }
-    pub(super) fn lock_action_is_focused(&self, window: &Window) -> bool {
-        self.inspection_focus(&self.file_lock_focus).is_some_and(|focus| focus.is_focused(window))
+    pub(super) fn lock_action_is_focused(&self, receipt: &SelectionReceipt, window: &Window) -> bool {
+        self.inspection_focus(receipt, &self.file_lock_focus).is_some_and(|focus| focus.is_focused(window))
     }
-    pub(super) fn report_file_lock_error(&mut self, error: &str, cx: &mut Context<Self>) {
-        if let Some(receipt) = self.selected_receipt(cx.entity_id()) {
-            self.file_lock_error = Some((receipt, format!("Could not open File Lock Inspector: {error}"))); cx.notify();
+    pub(super) fn report_file_lock_error(&mut self, receipt: &SelectionReceipt, error: &str, cx: &mut Context<Self>) {
+        if self.receipt_is_current(receipt, cx.entity_id()) {
+            self.file_lock_error = Some((receipt.clone(), format!("Could not open File Lock Inspector: {error}"))); cx.notify();
         }
     }
     pub(super) fn clear_file_lock_error(&mut self, receipt: &SelectionReceipt, cx: &mut Context<Self>) {
@@ -2119,7 +2161,8 @@ impl FileSearchView {
         self.eligible_inspection_receipt(receipt, owner)
     }
     pub(super) fn eligible_inspection_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
-        exact_inspection_file(receipt, self.selected_receipt(owner).as_ref())
+        self.receipt_is_current(receipt, owner)
+            && exact_inspection_file(receipt, self.visible_row_receipt(owner, receipt.index).as_ref())
             && match &receipt.content_key {
                 Some(key @ FileSearchResultKey::Content { .. }) => self.kind == SearchKind::Content
                     && self.content_focus.contains_key(key),
@@ -3007,6 +3050,9 @@ impl FileSearchView {
                 .child(layout.render_row(row))
                 .tab_stop(true)
                 .selected(self.selected == Some(index))
+                .when(row.kind == FileKind::Other, |button| button.tooltip(
+                    "File type unavailable. Run Search again to refresh this result before previewing."
+                ))
                 .when_some(row_focus, |button, focus| button.track_focus(&focus))
                 .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, event: &ClickEvent, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
                     if this.refinement.rendered_index_matches(refinement_revision, position, index) && mounted_search_row_current(

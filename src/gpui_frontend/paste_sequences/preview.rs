@@ -383,6 +383,7 @@ impl PasteSequencesView {
                     "Paste target: {}",
                     content.target_label
                 )))
+                .child(Label::new("Template values stay frozen from invocation; the paste target may change between steps.").text_sm())
                 .child(rows.into_any_element())
                 .into_any_element(),
         )
