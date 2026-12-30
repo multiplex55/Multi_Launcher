@@ -76,7 +76,7 @@ pub(super) struct Retirements {
     epoch: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct OpenReceipt(u64);
 
 impl Retirements {

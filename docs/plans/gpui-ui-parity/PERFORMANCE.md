@@ -1,6 +1,17 @@
 # Performance and responsiveness
 
-Status: metric definitions and comparison policy; no migration measurements exist yet.
+Status: exploratory Windows idle samples only. Release comparison and G26 acceptance remain open.
+
+### Diagnostics Dashboard idle sample
+
+On the same Windows desktop, MUX fast-dev, one visible launch per frontend with matching disposable settings and a 2×2 Dashboard (Diagnostics, Quick Tools, Diagram and Inbox Plugin Home). Three consecutive intervals per process without input after startup. CPU is process time, memory and handles are end-of-interval samples. Cache warmth was uncontrolled. See [campaign evidence](VALIDATION_LOG.md#b01-dashboard-accessibility-and-diagram-windows) for executable identities.
+
+| Frontend | Wall ms | CPU ms | Private MiB | Working set MiB | Handles |
+| --- | --- | --- | --- | --- | --- |
+| egui | 5013 / 5004 / 5005 | 1250 / 1187.5 / 1078.12 | 124.8 / 124.8 / 124.7 | 154.2 / 154.2 / 154.1 | 789 / 789 / 789 |
+| GPUI | 5006 / 5008 / 5013 | 406.25 / 484.38 / 546.88 | 116.4 / 116.4 / 116.4 | 132.5 / 132.6 / 132.5 | 791 / 791 / 791 |
+
+The original GPUI build crashed before sampling. Only the corrected build yielded GPUI samples. The two frontends have different refresh behavior and clipboard count availability. These observations cannot establish a general speedup or a regression budget.
 
 ## Baseline and candidate comparison
 

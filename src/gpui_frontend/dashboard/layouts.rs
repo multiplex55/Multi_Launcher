@@ -330,8 +330,9 @@ impl RootWindow {
                 x.identity == *slot && matches!(x.widget, Widget::Layouts { valid: true, .. })));
             if !draft.dirty() || presented { continue; }
             count += 1;
+            let row_id = SharedString::from(format!("layout-recovery-row-{slot:?}"));
             let id = draft.id.clone(); let revision = draft.revision; let slot = slot.clone();
-            panel = panel.child(Label::new(format!("Unsaved layout draft: {} ({})", draft.baseline.name, draft.path.display())))
+            let row = div().id(row_id).flex().flex_col().child(Label::new(format!("Unsaved layout draft: {} ({})", draft.baseline.name, draft.path.display())))
                 .child(Button::new(SharedString::from(format!("layout-recovery-discard-{slot:?}"))).small().label("Discard draft")
                     .disabled(state.write.is_some()).on_click(cx.listener(move |root, _, window, cx| {
                         if window.has_active_dialog(cx) || window.has_active_prompt() || !window.is_window_active()
@@ -345,6 +346,7 @@ impl RootWindow {
                             cx.notify();
                         }
                     })));
+            panel = panel.child(row);
         }
         (count > 0).then(|| panel.into_any_element())
     }
@@ -587,7 +589,7 @@ impl RootWindow {
         }).detach();
     }
     pub(super) fn dashboard_layouts_tile(&self, slot: &Slot, generation: u64, epoch: u64, revision: u64, cx: &Context<Self>) -> AnyElement {
-        let mut tile = div().flex().flex_col().gap_1()
+        let mut tile = div().id(SharedString::from(format!("dashboard-layouts-{:?}", slot.identity))).flex().flex_col().gap_1()
             .child(Label::new(super::slot_heading(&slot.identity))
                 .text_size(px(appearance::current(cx).metrics.heading_text_size)));
         let Widget::Layouts { config, valid } = &slot.widget else { return tile.into_any_element(); };
@@ -697,19 +699,20 @@ impl RootWindow {
         if !p.projection.exists { return tile.child(Label::new("Layouts file not found.")).into_any_element(); }
         if p.projection.rows.is_empty() { return tile.child(Label::new("No layouts saved.")).into_any_element(); }
         for (index, row) in p.projection.rows.iter().enumerate() {
-            tile = tile.child(Label::new(row.name.clone()));
+            let mut entry = div().id(("dashboard-layout-row", index)).flex().flex_col().gap_1()
+                .child(Label::new(row.name.clone()));
             let mut meta = Vec::new();
             if let Some(created) = &row.created { meta.push(format!("Created {created}")); }
             if let Some(notes) = &row.notes { meta.push(notes.clone()); }
             if config.show_health_indicator && let Some((matched, expected)) = row.health { meta.push(format!("{matched}/{expected}")); }
-            if !meta.is_empty() { tile = tile.child(Label::new(meta.join(" · "))); }
+            if !meta.is_empty() { entry = entry.child(Label::new(meta.join(" · "))); }
             if unique_layout(&p.projection.store, &row.name).is_some() {
                 let selected = self.dashboard_ui.layouts.selected.get(&id) == Some(&row.name);
                 let selected_name = row.name.clone();
                 let selected_slot = id.clone();
                 let lease = p.lease.clone();
                 let source_version = p.projection.source_version;
-                tile = tile.child(Button::new(SharedString::from(format!("layouts-select-{id:?}-{index}"))).small()
+                entry = entry.child(Button::new(SharedString::from(format!("layouts-select-{id:?}-{index}"))).small()
                     .label(if selected { "Selected" } else { "Select" }).disabled(selected || !current_version || !lease.load(Ordering::Acquire)
                         || self.dashboard_ui.layouts.write.is_some() || self.dashboard_ui.layouts.drafts.get(&id).is_some_and(|d| d.dirty() || d.composing(cx)))
                     .on_click(cx.listener(move |root, _, window, cx| {
@@ -731,7 +734,7 @@ impl RootWindow {
             }
             if row.restore.is_some() {
                 let origin = Origin::new(self.dashboard_source.clone(), id.clone(), generation, epoch, revision, p, index, Operation::Restore);
-                tile = tile.child(Button::new(SharedString::from(format!("layouts-restore-{id:?}-{index}"))).small().label("Restore")
+                entry = entry.child(Button::new(SharedString::from(format!("layouts-restore-{id:?}-{index}"))).small().label("Restore")
                     .disabled(!current_version || !p.lease.load(Ordering::Acquire) || origin.claimed.load(Ordering::Acquire))
                     .on_click(cx.listener(move |root, _, window, cx| root.request_dashboard_layout(origin.clone(), window, cx))));
             }
@@ -741,10 +744,11 @@ impl RootWindow {
                 let origin = Origin::new(self.dashboard_source.clone(), id.clone(), generation, epoch, revision, p, index, operation);
                 let editing = operation == Operation::Remove && self.dashboard_ui.layouts.drafts.values().any(|d|
                     d.path == p.projection.path && d.baseline.name == row.name && (d.dirty() || d.fields.is_some()));
-                tile = tile.child(Button::new(SharedString::from(format!("layouts-{label}-{id:?}-{index}"))).small().label(label)
+                entry = entry.child(Button::new(SharedString::from(format!("layouts-{label}-{id:?}-{index}"))).small().label(label)
                     .disabled(!current_version || !p.lease.load(Ordering::Acquire) || origin.claimed.load(Ordering::Acquire) || editing)
                     .on_click(cx.listener(move |root, _, window, cx| root.request_dashboard_layout(origin.clone(), window, cx))));
             }
+            tile = tile.child(entry);
         }
         tile.into_any_element()
     }

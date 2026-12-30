@@ -284,7 +284,8 @@ impl RootWindow {
                 button.into_any_element()
             }
         };
-        let mut tile = div().id("dashboard-calendar").flex().flex_col().flex_shrink_0().gap_1()
+        let mut tile = div().id(SharedString::from(format!("dashboard-calendar-{:?}", slot.identity)))
+            .flex().flex_col().flex_shrink_0().gap_1()
             .child(div().flex().flex_wrap().items_center().justify_between().gap_1()
                 .child(Label::new(format!("{caption} • {start} → {end}")))
                 .child(div().flex().gap_1()
@@ -303,7 +304,7 @@ impl RootWindow {
             let cell = || div().flex_1().min_w(px(0.)).flex().justify_center();
             let mut grid = div().flex().flex_col().gap(gap)
                 .child(div().flex().gap(gap).children(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-                    .map(|name| cell().child(Label::new(name)))));
+                    .into_iter().enumerate().map(|(index, name)| cell().id(("calendar-weekday", index)).child(Label::new(name)))));
             let offset = month.weekday().num_days_from_sunday();
             for week in 0..6 {
                 let mut row = div().flex().gap(gap);
@@ -327,7 +328,7 @@ impl RootWindow {
             return tile.child(Label::new("No calendar snapshot data for this range.")).into_any_element();
         };
         for (index, row) in events.into_iter().enumerate() {
-            tile = tile.child(div().flex().flex_col().items_start().min_w(px(0.))
+            tile = tile.child(div().id(("dashboard-calendar-event", index)).flex().flex_col().items_start().min_w(px(0.))
                 .pb(px(if config.compact { 2. } else { 6. }))
                 .child(button(Control::Event { index, identity: row.identity, focus_key: row.focus_key }, row.title))
                 .when_some(row.tags, |item, tags| item.child(Label::new(tags).text_size(px(11.)))));

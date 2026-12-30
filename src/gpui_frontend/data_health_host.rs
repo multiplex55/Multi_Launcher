@@ -1536,6 +1536,8 @@ pub(super) fn render_current_frame(
             &root.app_data_root,
             &root.data_health.startup_diagnostics,
             &state.report.rows,
+            state.report.diagnostic_backup.as_deref(),
+            state.recovery.diagnostic_status(),
             state.report.scan.busy(),
             state.report.error.is_some(),
             &jump,

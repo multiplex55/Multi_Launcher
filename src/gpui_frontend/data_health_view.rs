@@ -26,6 +26,15 @@ const STATUS_WIDTH: f32 = 180.0;
 const OWNERSHIP_WIDTH: f32 = 150.0;
 const BACKUP_WIDTH: f32 = 148.0;
 const ACTIONS_WIDTH: f32 = 128.0;
+
+fn recovery_hint(restore: bool, reset: bool) -> &'static str {
+    match (restore, reset) {
+        (true, true) => "Recovery actions: Restore / Reset",
+        (true, false) => "Recovery actions: Restore",
+        (false, true) => "Recovery actions: Reset",
+        (false, false) => "No automatic recovery actions",
+    }
+}
 const MIN_PATH_WIDTH: f32 = 440.0;
 
 type CellId = (&'static str, usize);
@@ -152,6 +161,7 @@ where
                     let [store, status, ownership, backup, actions, path] =
                         cell_ids(Some(report.id));
                     let targets = store_open_targets(report);
+                    let hint = recovery_hint(report.restore_eligible, report.reset_eligible);
                     let id = report.id;
                     let controls = div()
                         .id(actions)
@@ -240,9 +250,17 @@ where
                                 .px_2()
                                 .py_1()
                                 .child(
-                                    Label::new(report.path.display().to_string())
-                                        .id(path)
-                                        .whitespace_nowrap(),
+                                    div()
+                                        .id(("data-health-recovery-hint", id as usize))
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(hint))
+                                                .into()
+                                        })
+                                        .child(
+                                            Label::new(report.path.display().to_string())
+                                                .id(path)
+                                                .whitespace_nowrap(),
+                                        ),
                                 ),
                         ])
                 })),
@@ -335,10 +353,19 @@ pub(super) fn diagnostics_text(
     lines.join("\n")
 }
 
+fn operation_lines(backup: Option<&str>, recovery: Option<&str>) -> [Option<(&'static str, String)>; 2] {
+    [
+        backup.map(|s| ("data-diagnostics-backup", format!("Backup: {s}"))),
+        recovery.map(|s| ("data-diagnostics-recovery", format!("Recovery: {s}"))),
+    ]
+}
+
 pub(super) fn render_diagnostics(
     root: &AppDataRoot,
     startup: &[SafeStartupDiagnostic],
     rows: &[StoreHealthReport],
+    backup: Option<&str>,
+    recovery: Option<&str>,
     busy: bool,
     failed: bool,
     jump: &Paint,
@@ -431,6 +458,14 @@ pub(super) fn render_diagnostics(
         lines = lines.child(
             Label::new(notice.summary.clone())
                 .id(("data-diagnostics-summary", index))
+                .text_color(appearance::to_hsla(palette.warning))
+                .whitespace_nowrap(),
+        );
+    }
+    for (id, text) in operation_lines(backup, recovery).into_iter().flatten() {
+        lines = lines.child(
+            Label::new(text)
+                .id(id)
                 .text_color(appearance::to_hsla(palette.warning))
                 .whitespace_nowrap(),
         );
@@ -550,6 +585,31 @@ mod tests {
     };
     use gpui_kit::ElementId;
     use std::collections::HashSet;
+
+    #[test]
+    fn storage_path_hints_match_both_recovery_flags() {
+        use super::recovery_hint;
+        assert_eq!(recovery_hint(true, true), "Recovery actions: Restore / Reset");
+        assert_eq!(recovery_hint(true, false), "Recovery actions: Restore");
+        assert_eq!(recovery_hint(false, true), "Recovery actions: Reset");
+        assert_eq!(recovery_hint(false, false), "No automatic recovery actions");
+    }
+
+    #[test]
+    fn visible_diagnostics_keep_optional_operation_summaries_separate() {
+        use super::operation_lines;
+        assert_eq!(operation_lines(None, None), [None, None]);
+        let backup = Some("Backup failed.");
+        let recovery = Some("Recovery staged for the next launch.");
+        let [Some((first, a)), Some((second, b))] = operation_lines(backup, recovery) else {
+            panic!("expected both operation summaries");
+        };
+        assert_ne!(first, second);
+        assert_eq!(a, "Backup: Backup failed.");
+        assert_eq!(b, "Recovery: Recovery staged for the next launch.");
+        assert_eq!(operation_lines(backup, None), [Some((first, a)), None]);
+        assert_eq!(operation_lines(None, recovery), [None, Some((second, b))]);
+    }
 
     #[test]
     fn data_health_copy_diagnostics_projects_only_safe_report_metadata() {

@@ -1665,6 +1665,7 @@ impl RootWindow {
         let system_visible = self.root_visibility.visible.load(Ordering::Acquire)
             && (!self.dashboard_source.reduce_work_when_unfocused() || window.is_window_active());
         self.sample_dashboard_diagnostics(&snapshot, system_visible);
+        self.record_dashboard_diagnostics_render(window, cx);
         if system_visible && diagnostics::configured(&snapshot.slots) { self.dashboard_tick(cx); }
         self.drive_dashboard_system(&snapshot, system_visible);
         self.drive_dashboard_layouts(&snapshot, system_visible, cx);

@@ -26,6 +26,19 @@ fn dialog_provider(name: &str) -> Option<&'static dyn Plugin> {
         "diagram_studio" => &plugins::diagram_studio::DiagramStudioPlugin,
         "table_utility" => &plugins::table_utility::TableUtilityPlugin,
         "csv" => &plugins::csv::CsvPlugin,
+        "notification_inbox" => &plugins::notification_inbox::NotificationInboxPlugin,
+        "hash_generator" => &plugins::hash_generator::HashGeneratorPlugin,
+        "help" => &plugins::help::HelpPlugin,
+        "batch_rename" => &plugins::batch_rename::BatchRenamePlugin,
+        "search_replace" => &plugins::search_replace::SearchReplacePlugin,
+        "duplicate_finder" => &plugins::duplicate_finder::DuplicateFinderPlugin,
+        "folder_size" => &plugins::folder_size::FolderSizePlugin,
+        #[cfg(windows)]
+        "file_operations" => &plugins::file_operations::FileOperationsPlugin,
+        #[cfg(windows)]
+        "file_lock" => &plugins::file_lock::FileLockPlugin,
+        #[cfg(windows)]
+        "zip_extractor" => &plugins::zip_extractor::ZipExtractorPlugin,
         _ => return None,
     })
 }
@@ -142,14 +155,26 @@ enum TileAction {
     Markdown,
     Diagram,
     Table(multi_launcher::table_utility::TableUtilityProfile),
+    Inbox,
+    HashOrHelp(Box<InstalledSearchInvocation>),
+    BatchRename,
+    SearchReplace,
+    DuplicateFinder,
+    FolderSize,
+    #[cfg(windows)]
+    FileOperations,
+    #[cfg(windows)]
+    FileLock,
+    #[cfg(windows)]
+    ZipExtractor,
     Activity,
     ConvertPanel,
 }
 
 impl TileAction {
-    fn settings_label<'a>(&self, action: &'a Action) -> Option<&'a str> {
+    fn dialog_label<'a>(&self, action: &'a Action) -> Option<&'a str> {
         match self {
-            Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) =>
+            Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) | Self::Inbox =>
                 Some(action.label.as_str()),
             _ => None,
         }
@@ -169,6 +194,7 @@ fn search_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&HashS
     caps: Option<&HashMap<String, Vec<String>>>) -> Option<TileAction> {
     use multi_launcher::commands::{JsonUtilityCommand, TableUtilityCommand, XmlToolkitCommand};
     let plugin = dialog_provider(name)?;
+    if name != "settings" && action.args.is_some() { return None; }
     if !search_providers::search_routed([plugin], seed, enabled, caps).into_iter()
         .any(|(provider, row)| provider == name && row == *action)
     { return None; }
@@ -183,6 +209,23 @@ fn search_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&HashS
         ("markdown_studio", Command::Dialog(DialogCommand::MarkdownStudio)) => Some(TileAction::Markdown),
         ("diagram_studio", Command::Dialog(DialogCommand::DiagramStudio)) => Some(TileAction::Diagram),
         ("table_utility" | "csv", Command::TableUtility(TableUtilityCommand::Open { profile })) => Some(TileAction::Table(profile)),
+        ("notification_inbox", Command::Dialog(DialogCommand::NotificationInbox)) => Some(TileAction::Inbox),
+        ("hash_generator", Command::HashGenerator(HashGeneratorCommand::Open))
+        | ("help", Command::Dialog(DialogCommand::Help)) => {
+            let installed = parse_installed_search_invocation(action.clone(), ActivationSource::Dashboard).ok()?;
+            matches!((&installed.route, name), (InstalledSearchRoute::HashOpen, "hash_generator")
+                | (InstalledSearchRoute::Help, "help")).then(|| TileAction::HashOrHelp(Box::new(installed)))
+        }
+        ("batch_rename", Command::BatchRename(multi_launcher::commands::BatchRenameCommand::Open)) => Some(TileAction::BatchRename),
+        ("search_replace", Command::SearchReplace(multi_launcher::commands::SearchReplaceCommand::Open)) => Some(TileAction::SearchReplace),
+        ("duplicate_finder", Command::Dialog(DialogCommand::DuplicateFinder)) => Some(TileAction::DuplicateFinder),
+        ("folder_size", Command::Dialog(DialogCommand::FolderSize)) => Some(TileAction::FolderSize),
+        #[cfg(windows)]
+        ("file_operations", Command::Dialog(DialogCommand::FileOperationsCenter)) => Some(TileAction::FileOperations),
+        #[cfg(windows)]
+        ("file_lock", Command::Dialog(DialogCommand::FileLock { path: None })) => Some(TileAction::FileLock),
+        #[cfg(windows)]
+        ("zip_extractor", Command::ZipExtractor(multi_launcher::commands::ZipExtractorCommand::Open)) => Some(TileAction::ZipExtractor),
         _ => None,
     }
 }
@@ -319,6 +362,7 @@ impl RootWindow {
                 provider: name.clone(), index, action: action.clone(), mode: config.mode,
                 seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)) };
             let painted_query = self.query.read(cx).value();
+            let inbox_receipt = self.notification_inbox_retirements.open_receipt();
             tile = tile.child(Button::new(SharedString::from(format!("plugin-home-command-{index}")))
                 .small().label(action.label.clone()).tab_stop(true).disabled(!supported)
                 .on_click(cx.listener(move |root, _, window, cx| {
@@ -359,22 +403,24 @@ impl RootWindow {
                         &origin.action, enabled.as_deref(), root.enabled_capabilities.as_ref()) else { return; };
                     let Some(permit) = root.restart_admission.admit() else { return; };
                     if !origin.claim() { return; }
-                    if let Some(label) = route.settings_label(&origin.action) {
+                    if matches!(&route, TileAction::Inbox)
+                        && root.notification_inbox_retirements.open_receipt() != inbox_receipt
+                    { return; }
+                    if let Some(label) = route.dialog_label(&origin.action) {
                         if !root.publish_dashboard_dialog_label(painted_query.as_str(), label, origin.revision, window, cx)
                             || !origin.row_current(root)
                         { return; }
                     }
+                    // Retire pending Search completions only after validating the painted command.
+                    let epoch = root.claim_search_command_epoch();
                     match route {
                         TileAction::Settings => {
-                            let epoch = root.claim_search_command_epoch();
                             root.open_settings_from_result(epoch, window, cx);
                         }
                         TileAction::DashboardSettings => {
-                            root.claim_search_command_epoch();
                             root.open_dashboard_editor(window, cx);
                         }
                         TileAction::SettingsSearch(term) => {
-                            let epoch = root.claim_search_command_epoch();
                             let was_open = root.settings_editor.open;
                             if root.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
                                 root.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -393,6 +439,28 @@ impl RootWindow {
                         TileAction::Regex => root.open_regex_tester(window, cx),
                         TileAction::Markdown => root.open_markdown_studio(window, cx),
                         TileAction::Diagram => root.open_diagram_studio(window, cx),
+                        TileAction::Inbox => {
+                            if let Err(error) = root.open_notification_inbox(inbox_receipt, window, cx) {
+                                root.launcher_search_error = Some(error);
+                                cx.notify();
+                            }
+                        }
+                        TileAction::HashOrHelp(installed) => {
+                            if let Err(error) = root.dispatch_search_utility(*installed, permit, window, cx) {
+                                root.launcher_search_error = Some(error);
+                            }
+                            cx.notify();
+                        }
+                        TileAction::BatchRename => root.open_batch_rename_view(window, cx),
+                        TileAction::SearchReplace => root.open_search_replace_view(window, cx),
+                        TileAction::DuplicateFinder => root.open_duplicate_finder(window, cx),
+                        TileAction::FolderSize => root.open_folder_size(window, cx),
+                        #[cfg(windows)]
+                        TileAction::FileOperations => root.open_file_operations_center_view(None, window, cx),
+                        #[cfg(windows)]
+                        TileAction::FileLock => root.open_file_lock(window, cx),
+                        #[cfg(windows)]
+                        TileAction::ZipExtractor => root.open_zip_extractor(window, cx),
                         TileAction::Table(profile) => {
                             if let Err(error) = root.open_table_utility(profile, window, cx) {
                                 root.launcher_search_error = Some(error);
@@ -400,7 +468,6 @@ impl RootWindow {
                             }
                         }
                         TileAction::Theme => {
-                            let epoch = root.claim_search_command_epoch();
                             let was_open = root.settings_editor.open;
                             if root.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
                                 if !was_open {
@@ -424,7 +491,10 @@ impl RootWindow {
                         }
                     }
                 })));
-            if !supported { tile = tile.child(Label::new("This command is unavailable in Plugin Home.")); }
+            if !supported {
+                tile = tile.child(Label::new("This command is unavailable in Plugin Home.")
+                    .id(SharedString::from(format!("plugin-home-unavailable-{index}"))));
+            }
         }
         tile.into_any_element()
     }
@@ -439,17 +509,17 @@ mod tests {
         let rows = multi_launcher::plugins::settings::SettingsPlugin.commands();
         for (row, expected) in rows.iter().zip(["settings", "Dashboard Settings", "Theme settings"]) {
             let route = tile_action(PluginHomeMode::Commands, "settings", None, row, None, None).unwrap();
-            assert_eq!(route.settings_label(row), Some(expected));
+            assert_eq!(route.dialog_label(row), Some(expected));
         }
         let seed = "settings shell";
         let row = multi_launcher::plugins::settings::SettingsPlugin.search(seed).remove(0);
         let route = search_dialog("settings", seed, &row, None, None).unwrap();
-        assert_eq!(route.settings_label(&row), Some("Search Settings"));
+        assert_eq!(route.dialog_label(&row), Some("Search Settings"));
         assert!(matches!(route, TileAction::SettingsSearch(term) if term == "shell"));
         for (name, seed) in [("json_utility", "json format"), ("xml_toolkit", "xml"),
             ("markdown_studio", "markdown studio")] {
             let row = dialog_provider(name).unwrap().search(seed).remove(0);
-            assert!(search_dialog(name, seed, &row, None, None).unwrap().settings_label(&row).is_none());
+            assert!(search_dialog(name, seed, &row, None, None).unwrap().dialog_label(&row).is_none());
         }
     }
 
@@ -476,6 +546,15 @@ mod tests {
             ("xml_toolkit", "xml"), ("regex_tester", "regex"),
             ("markdown_studio", "markdown studio"), ("diagram_studio", "diagram studio"),
             ("table_utility", "table"), ("csv", "csv"),
+            ("notification_inbox", "inbox"), ("hash_generator", "hash"), ("help", "help"),
+            ("batch_rename", "rename"), ("search_replace", "replace"),
+            ("duplicate_finder", "dff"), ("folder_size", "foldersize"),
+            #[cfg(windows)]
+            ("file_operations", "fileops"),
+            #[cfg(windows)]
+            ("file_lock", "filelock"),
+            #[cfg(windows)]
+            ("zip_extractor", "zip"),
         ] {
             let plugin = providers.plugins().find(|plugin| plugin.name() == name).unwrap();
             let mut row = search_rows(&providers, plugin, seed, 1).unwrap().remove(0);
@@ -486,6 +565,13 @@ mod tests {
                 assert!(matches!(selected, Some(TileAction::SettingsSearch(term)) if term == "theme colors"));
             } else if seed == "json minify" {
                 assert!(matches!(selected, Some(TileAction::Json(multi_launcher::commands::JsonUtilityIntent::Minify))));
+            } else if seed == "inbox" {
+                assert_eq!(selected.unwrap().dialog_label(&row), Some("Open Notification Inbox"));
+            } else if matches!(seed, "hash" | "help") {
+                let Some(TileAction::HashOrHelp(installed)) = selected else { panic!("wrong utility route"); };
+                assert!(matches!(installed.invocation.source, ActivationSource::Dashboard));
+                assert!(matches!((seed, installed.route), ("hash", InstalledSearchRoute::HashOpen)
+                    | ("help", InstalledSearchRoute::Help)));
             }
             let filtered = format!("{seed} !id:{}", row.action);
             assert!(search_rows(&providers, plugin, &filtered, 1).unwrap().is_empty());

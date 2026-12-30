@@ -36,6 +36,15 @@ pub(super) use floating::{
 };
 
 const KEY: &str = "diagram-studio";
+
+fn diagram_cold_popout(preference: Option<RememberedPresentation>) -> bool {
+    preference != Some(RememberedPresentation::Docked)
+}
+
+fn diagram_viewer_cold_popout(parent_popout: bool, preference: Option<RememberedPresentation>) -> bool {
+    parent_popout || diagram_cold_popout(preference)
+}
+
 fn gesture_diagram_row_current(results: &LauncherSearchResults, query: &str, expected: &LauncherSearchResult,
     generation: u64, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
     let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
@@ -1520,6 +1529,17 @@ impl Render for DiagramStudio {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagram_cold_presentation_defaults_to_popout_and_honors_preferences() {
+        use super::{diagram_cold_popout, diagram_viewer_cold_popout, RememberedPresentation::*};
+        for (preference, popout) in [(None, true), (Some(Docked), false), (Some(Popout), true)] {
+            assert_eq!(diagram_cold_popout(preference), popout);
+            assert_eq!(diagram_viewer_cold_popout(false, preference), popout);
+            // A viewer opened from the detached parent gets its own window.
+            assert!(diagram_viewer_cold_popout(true, preference));
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn diagram_notices_keep_distinct_ids_for_equal_text() {
         let notices: Vec<_> = super::diagram_notices(Some("Same text".into()), Some("Same text".into())).collect();
@@ -1777,8 +1797,9 @@ impl RootWindow {
             cx.notify();
             return;
         }
-        let popout = multi_launcher::settings::UtilityToolKey::parse(KEY).ok().is_some_and(|key|
-            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
+        let preference = multi_launcher::settings::UtilityToolKey::parse(KEY).ok()
+            .and_then(|key| self.utility_presentations.preference(key));
+        let popout = diagram_cold_popout(preference);
         let root = cx.weak_entity();
         let admission = self.restart_admission.clone();
         let recent_index_path = self.app_data_root.path().join("diagram-recents.json");
@@ -1839,11 +1860,27 @@ impl RootWindow {
             .filter(|view| view.read(cx).open)
         {
             if let Some(popup) = self.diagram_studio_popup.as_ref() {
+                let (Some(source), Some(target)) = (self.raised_file_origin(window, cx), popup.native) else { return; };
                 let host = popup.window;
-                let _ = host.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    view.update(cx, |studio, cx| studio.focus_host(window, cx));
-                });
+                let state = view.read(cx);
+                if state.rehosting || !state.mounted(host.window_id(), true) || state.native != Some(target) { return; }
+                let mount = state.mount.clone();
+                let live_mount = mount.clone();
+                let owner = view.entity_id();
+                self.reveal_hosted_popup_if_with_source::<DiagramStudio>(window, cx, false,
+                    move |root, app| {
+                        root.native_window == Some(source.native)
+                            && json_utility::native_host_current(&root.root_visibility, source.revision, Some(source.native), false)
+                            && root.diagram_studio.as_ref().is_some_and(|view| {
+                                let state = view.read(app);
+                                view.entity_id() == owner && !state.rehosting && state.mounted(host.window_id(), true)
+                                    && state.native == Some(target) && live_mount.matches(&state.mount)
+                            })
+                            && root.diagram_studio_popup.as_ref().is_some_and(|popup| popup.window == host && popup.native == Some(target))
+                    },
+                    move |studio, window, cx| {
+                        if diagram_gesture_popup_current(studio, &mount, target, window, cx) { studio.focus_host(window, cx); }
+                    });
             } else {
                 self.raise_diagram_studio_workspace(window, cx);
             }
@@ -1856,13 +1893,9 @@ impl RootWindow {
         let view = cx.new(|cx| DiagramStudio::new(root, admission, native, recent_index_path, window, cx));
         self.diagram_studio = Some(view.clone());
         self.raise_diagram_studio_workspace(window, cx);
-        let remembered = multi_launcher::settings::UtilityToolKey::parse(KEY)
-            .ok()
-            .is_some_and(|key| {
-                self.utility_presentations.preference(key)
-                    == Some(multi_launcher::settings::RememberedPresentation::Popout)
-            });
-        if remembered {
+        let preference = multi_launcher::settings::UtilityToolKey::parse(KEY).ok()
+            .and_then(|key| self.utility_presentations.preference(key));
+        if diagram_cold_popout(preference) {
             window.defer(cx, move |window, app| {
                 view.update(app, |studio, cx| studio.request_rehost(true, window, cx));
             });

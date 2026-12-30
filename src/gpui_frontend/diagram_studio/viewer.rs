@@ -266,15 +266,15 @@ impl DiagramStudio {
                     return;
                 }
                 if let Some(mount) = child.read(cx).mount() {
-                    let remembered = multi_launcher::settings::UtilityToolKey::parse("diagram-viewer").ok()
-                        .is_some_and(|key| root.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+                    let preference = multi_launcher::settings::UtilityToolKey::parse("diagram-viewer").ok()
+                        .and_then(|key| root.utility_presentations.preference(key));
                     if !parent_popout {
                         root.mount_diagram_frame(VIEWER_KEY, mount);
                         root.raise_floating_workspace_window(VIEWER_KEY, mount, window, cx);
                     } else if !fresh {
                         root.reveal_docked_diagram_viewer(window, cx);
                     }
-                    if fresh && (parent_popout || remembered) {
+                    if fresh && super::diagram_viewer_cold_popout(parent_popout, preference) {
                         let child = child.clone();
                         window.defer(cx, move |window, app| { let _ = child.update(app, |view, cx| view.request_rehost(window, cx)); });
                     }

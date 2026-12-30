@@ -127,11 +127,9 @@ impl Route {
                 return;
             }
         }
+        let epoch = root.claim_search_command_epoch();
         match self {
-            Self::Settings => {
-                let epoch = root.claim_search_command_epoch();
-                root.open_settings_from_result(epoch, window, cx);
-            }
+            Self::Settings => root.open_settings_from_result(epoch, window, cx),
             Self::Help => root.open_command_help(window, cx, CommandHelpOpenOrigin::Search, None),
             Self::Activity => root.open_activity(window.focused(cx), window, cx),
             Self::Markdown => root.open_markdown_studio(window, cx),

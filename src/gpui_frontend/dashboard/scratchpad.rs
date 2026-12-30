@@ -559,11 +559,11 @@ impl RootWindow {
             .filter(|card| card.dirty && card.error.is_some())
             .filter_map(RecoveryReceipt::from_card).collect();
         if failures.is_empty() { return None; }
-        let mut panel = div().flex().flex_col().gap_1().child(Label::new("Scratchpad recovery"));
+        let mut panel = div().id("scratchpad-recovery").flex().flex_col().gap_1().child(Label::new("Scratchpad recovery"));
         for receipt in failures {
             let id = receipt.id;
             let confirming = state.discard_confirm.as_ref() == Some(&receipt);
-            let mut row = div().flex().flex_col().gap_1()
+            let mut row = div().id(("scratchpad-recovery-row", id)).flex().flex_col().gap_1()
                 .child(Label::new(receipt.path.display().to_string())).child(Label::new(receipt.error.clone()));
             if let Some(notice) = state.card(id).and_then(|card| card.notice.clone()) { row = row.child(Label::new(notice)); }
             for (index, label) in ["Retry save", "Copy draft", if confirming { "Confirm discard" } else { "Discard draft" }].into_iter().enumerate() {

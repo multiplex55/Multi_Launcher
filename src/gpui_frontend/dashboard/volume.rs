@@ -391,7 +391,7 @@ impl RootWindow {
         self.prepare_volume_sliders(&id, (generation, epoch, revision), window, cx);
         let card = self.dashboard_ui.volume.slots.get(&id);
         let refresh_id = id.clone();
-        let mut tile = div().flex().flex_col().gap_1()
+        let mut tile = div().id(SharedString::from(widget_id.clone())).flex().flex_col().gap_1()
             .child(Label::new(super::slot_heading(&slot.identity))
                 .text_size(px(appearance::current(cx).metrics.heading_text_size)))
             .child(Button::new(SharedString::from(format!("{widget_id}-refresh"))).small().label("Refresh").disabled(card.is_none_or(|card| card.busy || card.editing()))
@@ -438,10 +438,13 @@ impl RootWindow {
                 root.set_dashboard_session(&active_id, generation, epoch, revision, basis, SessionAction::Mute(true), Some(target), window, cx);
             })));
         tile = tile.child(Label::new("Audio sessions"));
-        for label in process_labels(&card.processes) { tile = tile.child(Label::new(label)); }
+        for (index, label) in process_labels(&card.processes).into_iter().enumerate() {
+            tile = tile.child(Label::new(label).id(("dashboard-volume-process", index)));
+        }
         if let Ok(rows) = &card.processes {
             for (index, row) in rows.rows.iter().enumerate() {
-                let mut controls = div().flex().flex_row().gap_1().child(Label::new(format!("{} (PID {})", row.name, row.pid())));
+                let mut controls = div().id(("dashboard-volume-session", index)).flex().flex_row().gap_1()
+                    .child(Label::new(format!("{} (PID {})", row.name, row.pid())));
                 if let Some(slider) = card.sliders.iter().find(|slider| slider.basis == SliderBasis::Session(row.clone())) {
                     controls = controls.child(render_slider(slider, !card.busy && card.lease.load(Ordering::Acquire), &format!("{} audio session level", row.name), cx))
                         .child(Label::new(format!("{}%", slider.draft.0.unwrap_or(row.value))));
@@ -466,7 +469,7 @@ impl RootWindow {
         self.prepare_volume_sliders(&id, (generation, epoch, revision), window, cx);
         let card = self.dashboard_ui.volume.slots.get(&id);
         let refresh_id = id.clone();
-        let mut tile = div().flex().flex_col().gap_1()
+        let mut tile = div().id(SharedString::from(widget_id.clone())).flex().flex_col().gap_1()
             .child(Label::new(super::slot_heading(&slot.identity))
                 .text_size(px(appearance::current(cx).metrics.heading_text_size)))
             .child(Button::new(SharedString::from(format!("{widget_id}-refresh"))).small().label("Refresh")
