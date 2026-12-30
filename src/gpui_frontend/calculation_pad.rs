@@ -7,7 +7,7 @@ use gpui_kit::base::{
     LogicalStyledExt as _, Slider as BaseSlider, SliderIndicator, SliderThumb, SliderTrack,
 };
 use gpui_kit::base::input::TextDecoration;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::slider::SliderValue;
 #[path = "calculation_pad_dependencies.rs"]
@@ -340,13 +340,18 @@ struct ConfigMenuReceipt {
 struct ConfigMenu {
     bounds: Bounds<Pixels>,
     receipt: ConfigMenuReceipt,
-    menu: Entity<PopupMenu>,
+    rows: Vec<PopupMenuItem>,
     focus: FocusHandle,
+    submenu: Option<usize>,
+    hovered: Option<usize>,
+    row_bounds: Vec<Rc<Cell<Option<Bounds<Pixels>>>>>,
+    popup_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     number_format_focus: Rc<RefCell<Option<FocusHandle>>>,
     precision_enabled: bool,
     selection: Rc<Cell<Option<ConfigMenuAction>>>,
     precision_gesture: Rc<RefCell<PrecisionSliderGesture>>,
-    _dismiss: Subscription,
+    _dismiss: Vec<Subscription>,
     _precision_keys: Subscription,
 }
 
@@ -975,6 +980,11 @@ fn close_command_may_retire(command: &DocumentCommand) -> bool {
         command,
         DocumentCommand::Close | DocumentCommand::Resolve(_) | DocumentCommand::SaveAs(_)
     )
+}
+
+fn document_loan_uses_host_focus(command: &DocumentCommand, surface: DocumentSurface) -> bool {
+    matches!(command, DocumentCommand::Close | DocumentCommand::Resolve(_))
+        || surface != DocumentSurface::Source
 }
 
 fn transition_work_is_clear(
@@ -3028,7 +3038,13 @@ impl CalculationPadView {
             self.result_menu = None;
             self.result_focus.clear();
         }
-        self.editor.focus_handle(cx).focus(window, cx);
+        // The decision and document panels replace the source editor. Keep a
+        // rendered focus owner throughout the loan, including a pending Close.
+        let use_host_focus = document_loan_uses_host_focus(
+            &command, document_surface(self.document_panel, expected_pending),
+        );
+        let loan_focus = if use_host_focus { self.focus.clone() } else { self.editor.focus_handle(cx) };
+        loan_focus.focus(window, cx);
         let Some(mut session) = self.session.take() else { return; };
         self.source_caret = SourceCaretState::default();
         let mut recovery = self.recovery.document_loan(&session, &command);
@@ -3227,12 +3243,13 @@ impl CalculationPadView {
                             && view.document_focus_effect_is_current(&presentation, window, cx)
                             && view.current(window, cx)
                             && !window.has_active_prompt()
-                            && view.editor.focus_handle(cx).is_focused(window)
+                            && loan_focus.is_focused(window)
                         {
                             let pending = view.session.as_ref().and_then(|s| s.pending_transition());
                             if document_surface(view.document_panel, pending) != DocumentSurface::Source {
                                 view.focus_content(window, cx);
-                            } else if returning_from_document {
+                            } else if returning_from_document || use_host_focus {
+                                view.editor.focus_handle(cx).focus(window, cx);
                                 view.request_body_reveal(BodySection::Source, window, cx);
                             }
                         }
@@ -4431,7 +4448,8 @@ impl CalculationPadView {
         } else {
             "Dock"
         };
-        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+        let menu = {
+            let menu = jump::ConfigPopup::new(cx, config_focus.clone());
             let document_selected = selected_in_root.clone();
             let calculation_selected = selected_in_root.clone();
             let source_selected = selected_in_root.clone();
@@ -4463,7 +4481,7 @@ impl CalculationPadView {
                     .disabled(!number_format_enabled || !available)
                     .on_click(move |_, _, _| selected.set(Some(ConfigMenuAction::Format(action))))
             };
-            let mut menu = menu.action_context(config_focus.clone())
+            let mut menu = menu
                 .submenu("Document", window, cx, move |menu, _, _| {
                     menu.item(document("New", ConfigMenuAction::New))
                         .item(document("Open", ConfigMenuAction::Open))
@@ -4744,8 +4762,9 @@ impl CalculationPadView {
                     .on_click(move |_, _, _| copy_selected.set(Some(ConfigMenuAction::CopyAll))))
                 .item(PopupMenuItem::new(host_action_label).disabled(!enabled)
                     .on_click(move |_, _, _| host_selected.set(Some(ConfigMenuAction::ChangePresentation))))
-        });
-        let menu_focus = menu.focus_handle(cx);
+                .order_submenus()
+        };
+        let menu_focus = menu.focus.clone();
         let weak = cx.entity().downgrade();
         let precision_key_weak = weak.clone();
         let precision_key_serial = receipt.serial;
@@ -4771,63 +4790,40 @@ impl CalculationPadView {
                 cx.stop_propagation();
             }
         });
-        let dismiss_receipt = receipt.clone();
-        let dismiss_focus = self.config_focus.clone();
-        let dismiss_menu_focus = menu_focus.clone();
-        let dismiss_selected = selected.clone();
-        let dismiss = window.subscribe(&menu, cx, move |dismissed, _: &DismissEvent, window, cx| {
-            let _ = weak.update(cx, |view, cx| {
-                if !view.config_menu.as_ref().is_some_and(|open| {
-                    open.menu == dismissed && open.receipt.serial == dismiss_receipt.serial
-                }) {
-                    return;
-                }
-                view.config_menu = None;
-                let action = dismiss_selected.take();
-                let receipt = dismiss_receipt.clone();
-                let return_focus = dismiss_focus.clone();
-                let menu_focus = dismiss_menu_focus.clone();
-                let weak = cx.entity().downgrade();
-                window.defer(cx, move |window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        if view.config_menu_serial != receipt.serial
-                            || !view.config_menu_host_is_current(&receipt, window)
-                            || !window.focused(cx).is_none_or(|focus| {
-                                focus == return_focus || menu_focus.contains(&focus, window)
-                            })
-                        {
-                            return;
-                        }
-                        return_focus.focus(window, cx);
-                        if !return_focus.is_focused(window) || !view.config_menu_receipt_matches(&receipt, window) {
-                            return;
-                        }
-                        let Some(action) = action else { return; };
-                        let receipt = receipt.clone();
-                        let return_focus = return_focus.clone();
-                        let weak = cx.entity().downgrade();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                if !return_focus.is_focused(window)
-                                    || !view.config_menu_action_is_current(&receipt, window, cx)
-                                {
-                                    return;
-                                }
-                                view.dispatch_config_action(action, &receipt, window, cx);
-                                cx.notify();
-                            });
-                        });
+        let serial = receipt.serial;
+        let dismiss = menu.rows.iter().enumerate().filter_map(|(index, row)| {
+            let PopupMenuItem::Submenu { menu, .. } = row else { return None; };
+            let owner = weak.clone();
+            Some(window.subscribe(menu, cx, move |_, _: &DismissEvent, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    let Some(open) = view.config_menu.as_mut().filter(|open| {
+                        open.receipt.serial == serial && open.submenu == Some(index)
+                    }) else { return; };
+                    if open.selection.get().is_none() && !window.last_input_was_keyboard()
+                        && open.popup_bounds.get().is_some_and(|bounds| bounds.contains(&window.mouse_position()))
+                    {
+                        // Clicking another root row closes only the child menu.
+                        open.submenu = None;
+                        open.submenu_bounds.set(None);
+                        open.focus.focus(window, cx);
                         cx.notify();
-                    });
+                    } else {
+                        view.dismiss_config_popup(serial, window, cx);
+                    }
                 });
-                cx.notify();
-            });
-        });
+            }))
+        }).collect();
+        let row_bounds = (0..menu.rows.len()).map(|_| Rc::new(Cell::new(None))).collect();
         self.config_menu = Some(ConfigMenu {
             bounds,
             receipt,
-            menu,
+            rows: menu.rows,
             focus: menu_focus.clone(),
+            submenu: None,
+            hovered: None,
+            row_bounds,
+            popup_bounds: Rc::new(Cell::new(None)),
+            submenu_bounds: Rc::new(Cell::new(None)),
             number_format_focus,
             precision_enabled: number_format_enabled && number_format_precision,
             selection: selected,
@@ -4840,10 +4836,292 @@ impl CalculationPadView {
         true
     }
 
+    fn dismiss_config_popup(&mut self, serial: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config_menu.as_ref().is_none_or(|menu| menu.receipt.serial != serial) {
+            return;
+        }
+        let Some(menu) = self.config_menu.take() else { return; };
+        let action = menu.selection.take();
+        let receipt = menu.receipt;
+        let return_focus = self.config_focus.clone();
+        let menu_focus = menu.focus;
+        let row_focuses: Vec<_> = menu.rows.iter().filter_map(|row| {
+            jump::ConfigPopup::label(row).and_then(JumpRole::menu_label)
+                .map(|role| self.jump.button(role).clone())
+        }).collect();
+        let weak = cx.entity().downgrade();
+        // Restore focus after the popup has retired, then recheck the action.
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                if view.config_menu_serial != receipt.serial
+                    || !view.config_menu_host_is_current(&receipt, window)
+                    || !window.focused(cx).is_none_or(|focus| {
+                        focus == return_focus || focus == menu_focus || row_focuses.contains(&focus)
+                            || menu_focus.contains(&focus, window)
+                    })
+                {
+                    return;
+                }
+                return_focus.focus(window, cx);
+                if !return_focus.is_focused(window) || !view.config_menu_receipt_matches(&receipt, window) {
+                    return;
+                }
+                let Some(action) = action else { return; };
+                let receipt = receipt.clone();
+                let return_focus = return_focus.clone();
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if return_focus.is_focused(window)
+                            && view.config_menu_action_is_current(&receipt, window, cx)
+                        {
+                            view.dispatch_config_action(action, &receipt, window, cx);
+                            cx.notify();
+                        }
+                    });
+                });
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
+    fn config_popup_focus_index(&self, window: &Window) -> Option<usize> {
+        let menu = self.config_menu.as_ref()?;
+        menu.rows.iter().position(|row| {
+            jump::ConfigPopup::label(row).and_then(JumpRole::menu_label)
+                .is_some_and(|role| self.jump.button(role).is_focused(window))
+        })
+    }
+
+    fn config_popup_selected_index(&self, window: &Window) -> Option<usize> {
+        self.config_popup_focus_index(window).or_else(|| self.config_menu.as_ref()?.hovered)
+    }
+
+    fn config_popup_owns_key(&self, serial: u64, window: &Window) -> bool {
+        self.config_menu.as_ref().is_some_and(|menu| {
+            menu.receipt.serial == serial
+                && self.config_menu_receipt_matches(&menu.receipt, window)
+                && (menu.focus.is_focused(window) || self.config_popup_focus_index(window).is_some())
+        })
+    }
+
+    fn move_config_popup(&mut self, serial: u64, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config_popup_owns_key(serial, window) { return; }
+        let Some(menu) = self.config_menu.as_ref() else { return; };
+        let enabled: Vec<_> = menu.rows.iter().enumerate().filter_map(|(index, row)| {
+            jump::ConfigPopup::enabled(row).then_some(index)
+        }).collect();
+        if enabled.is_empty() { return; }
+        let current = self.config_popup_selected_index(window).and_then(|index| enabled.iter().position(|i| *i == index));
+        let next = match (current, forward) {
+            (Some(index), true) => (index + 1) % enabled.len(),
+            (Some(index), false) => (index + enabled.len() - 1) % enabled.len(),
+            (None, true) => 0,
+            (None, false) => enabled.len() - 1,
+        };
+        let Some(role) = jump::ConfigPopup::label(&menu.rows[enabled[next]]).and_then(JumpRole::menu_label) else { return; };
+        let focus = self.jump.button(role).clone();
+        let Some(menu) = self.config_menu.as_mut() else { return; };
+        menu.submenu = None;
+        menu.hovered = None;
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn activate_config_popup(&mut self, serial: u64, index: usize, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.config_menu.as_ref().filter(|menu| {
+            menu.receipt.serial == serial && self.config_menu_receipt_matches(&menu.receipt, window)
+        }) else { return; };
+        enum Activation {
+            Submenu(Entity<PopupMenu>),
+            Item(Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>),
+        }
+        let activation = match menu.rows.get(index) {
+            Some(PopupMenuItem::Submenu { menu, disabled: false, .. }) => Activation::Submenu(menu.clone()),
+            Some(PopupMenuItem::Item { handler, disabled: false, .. }) => Activation::Item(handler.clone()),
+            _ => return,
+        };
+        match activation {
+            Activation::Submenu(submenu) => {
+                let focus = submenu.focus_handle(cx);
+                let Some(menu) = self.config_menu.as_mut() else { return; };
+                menu.submenu = Some(index);
+                menu.submenu_bounds.set(None);
+                focus.focus(window, cx);
+                cx.notify();
+            }
+            Activation::Item(handler) => {
+                if let Some(handler) = handler { handler(event, window, cx); }
+                self.dismiss_config_popup(serial, window, cx);
+            }
+        }
+    }
+
+    fn hover_config_popup(&mut self, serial: u64, index: usize, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if window.last_input_was_keyboard() { return; }
+        if !self.config_menu.as_ref().is_some_and(|menu| {
+            menu.receipt.serial == serial && self.config_menu_receipt_matches(&menu.receipt, window)
+        }) { return; }
+        let Some(menu) = self.config_menu.as_mut().filter(|menu| menu.receipt.serial == serial) else { return; };
+        let Some(row) = menu.rows.get(index).filter(|row| jump::ConfigPopup::enabled(row)) else { return; };
+        let submenu = matches!(row, PopupMenuItem::Submenu { .. }).then_some(index);
+        if !hovered {
+            if menu.hovered == Some(index) && submenu.is_none() {
+                menu.hovered = None;
+                cx.notify();
+            }
+            return;
+        }
+        if menu.submenu != submenu || menu.hovered != Some(index) {
+            menu.hovered = Some(index);
+            menu.submenu = submenu;
+            menu.submenu_bounds.set(None);
+            // Hover changes the visible submenu without invoking its command.
+            menu.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn return_from_config_submenu(&mut self, serial: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.config_menu.as_ref().filter(|menu| {
+            menu.receipt.serial == serial && self.config_menu_receipt_matches(&menu.receipt, window)
+        }) else { return false; };
+        let Some(index) = menu.submenu else { return false; };
+        let Some(PopupMenuItem::Submenu { menu: child, .. }) = menu.rows.get(index) else { return false; };
+        if !child.focus_handle(cx).contains_focused(window, cx) && !menu.focus.is_focused(window) {
+            return false;
+        }
+        let Some(role) = jump::ConfigPopup::label(&menu.rows[index]).and_then(JumpRole::menu_label) else { return false; };
+        let focus = self.jump.button(role).clone();
+        let Some(menu) = self.config_menu.as_mut() else { return false; };
+        menu.submenu = None;
+        menu.hovered = None;
+        menu.submenu_bounds.set(None);
+        focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    #[inline(never)]
+    fn config_popup_body(&self, menu: &ConfigMenu, jump_draft: &jump::Draft, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::base::actions::{Cancel, Confirm, SelectDown, SelectLeft, SelectRight, SelectUp};
+        let serial = menu.receipt.serial;
+        let theme = appearance::current(cx);
+        let palette = theme.palette;
+        let mut rows = div().flex().flex_col().gap_y(px(2.)).p(px(4.));
+        for (index, item) in menu.rows.iter().enumerate() {
+            if matches!(item, PopupMenuItem::Separator) {
+                rows = rows.child(div().h(px(1.)).my(px(3.)).bg(appearance::to_hsla(palette.control_border)));
+                continue;
+            }
+            let Some(label) = jump::ConfigPopup::label(item) else { continue; };
+            let Some(role) = JumpRole::menu_label(label) else { continue; };
+            let enabled = jump::ConfigPopup::enabled(item);
+            let submenu = matches!(item, PopupMenuItem::Submenu { .. });
+            let checked = matches!(item, PopupMenuItem::Item { checked: true, .. });
+            let icon = match item {
+                PopupMenuItem::Item { icon, .. } | PopupMenuItem::Submenu { icon, .. } => icon.clone(),
+                _ => None,
+            };
+            let bounds = menu.row_bounds[index].clone();
+            let row = div().id(("calculation-pad-config-row", index)).relative()
+                .flex().items_center().gap_x(px(6.)).h(px(27.)).min_w(px(178.))
+                .px(px(7.)).rounded(px(3.)).border_1().border_color(gpui::transparent_black())
+                .role(gpui_kit::accesskit::Role::MenuItem).aria_label(label.to_owned())
+                .when(submenu, |row| row.aria_expanded(menu.submenu == Some(index)))
+                .when(role == JumpRole::MenuRemember, |row| row.aria_toggled(if checked {
+                    gpui_kit::accesskit::Toggled::True
+                } else {
+                    gpui_kit::accesskit::Toggled::False
+                }))
+                .when(enabled, |row| row.track_focus(self.jump.button(role)))
+                .when(enabled, |row| row.focus(|row| row.border_color(appearance::to_hsla(palette.focus))))
+                .when(enabled, |row| row.hover(|row| row.bg(appearance::to_hsla(palette.control_hover_fill))))
+                .when(!enabled, |row| row.opacity(0.5))
+                .when(menu.submenu == Some(index) || menu.hovered == Some(index), |row| row.bg(appearance::to_hsla(palette.selection_fill)))
+                .child(canvas(move |rect, _, _| bounds.set(Some(rect)), |_, _, _, _| {}).absolute().inset_0())
+                .when_some(icon, |row, icon| row.child(icon.xsmall()))
+                .when(checked && !matches!(item, PopupMenuItem::Item { icon: Some(_), .. }), |row| {
+                    row.child(Icon::new(IconName::Check).xsmall())
+                })
+                .child(div().flex_1().child(label.to_owned()))
+                .when(submenu, |row| row.child(Icon::new(IconName::ChevronRight).xsmall()))
+                .when(enabled, |row| row
+                    .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                        view.hover_config_popup(serial, index, *hovered, window, cx);
+                    }))
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.activate_config_popup(serial, index, event, window, cx);
+                    })));
+            rows = rows.child(if enabled { self.jump.wrap(role, row, jump_draft, cx) } else { row.into_any_element() });
+        }
+        let submenu = menu.submenu.and_then(|index| {
+            let PopupMenuItem::Submenu { menu: child, .. } = menu.rows.get(index)? else { return None; };
+            let bounds = menu.row_bounds.get(index)?.get()?;
+            let child_bounds = menu.submenu_bounds.clone();
+            Some(deferred(anchored().anchor(Anchor::TopLeft).attach(bounds, Anchor::TopRight)
+                .snap_to_window_with_margin(px(8.))
+                .child(div().relative()
+                    .child(canvas(move |rect, _, _| child_bounds.set(Some(rect)), |_, _, _, _| {}).absolute().inset_0())
+                    .child(child.clone())))
+                .with_priority(gpui_kit::base::POPUP_PRIORITY + 1))
+        });
+        let outside_bounds = menu.submenu_bounds.clone();
+        let popup_bounds = menu.popup_bounds.clone();
+        // The popup is deferred. Its rows must be measured before their
+        // publisher finishes the draft in this same deferred subtree.
+        let publisher = self.jump.publish(jump_draft.clone(), jump::PublisherSurface::ConfigPopup, cx);
+        div().id("calculation-pad-config-popup").relative()
+            .key_context("PopupMenu").role(gpui_kit::accesskit::Role::Menu)
+            .bg(appearance::to_hsla(palette.panel_surface)).border_1()
+            .border_color(appearance::to_hsla(palette.control_border)).rounded(px(5.))
+            .child(canvas(move |rect, _, _| popup_bounds.set(Some(rect)), |_, _, _, _| {}).absolute().inset_0())
+            .on_action(cx.listener(move |view, _: &SelectUp, window, cx| {
+                if view.config_popup_owns_key(serial, window) { cx.stop_propagation(); view.move_config_popup(serial, false, window, cx); }
+            }))
+            .on_action(cx.listener(move |view, _: &SelectDown, window, cx| {
+                if view.config_popup_owns_key(serial, window) { cx.stop_propagation(); view.move_config_popup(serial, true, window, cx); }
+            }))
+            .on_action(cx.listener(move |view, _: &Confirm, window, cx| {
+                if view.config_popup_owns_key(serial, window) {
+                    cx.stop_propagation();
+                    if let Some(index) = view.config_popup_selected_index(window) {
+                        view.activate_config_popup(serial, index, &ClickEvent::default(), window, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(move |view, _: &SelectRight, window, cx| {
+                if view.config_popup_owns_key(serial, window)
+                    && let Some(index) = view.config_popup_selected_index(window)
+                    && view.config_menu.as_ref().is_some_and(|menu| matches!(menu.rows.get(index), Some(PopupMenuItem::Submenu { .. })))
+                {
+                    cx.stop_propagation();
+                    view.activate_config_popup(serial, index, &ClickEvent::default(), window, cx);
+                }
+            }))
+            .on_action(cx.listener(move |view, _: &SelectLeft, window, cx| {
+                if view.return_from_config_submenu(serial, window, cx) { cx.stop_propagation(); }
+            }))
+            .on_action(cx.listener(move |view, _: &Cancel, window, cx| {
+                if view.config_popup_owns_key(serial, window) { cx.stop_propagation(); view.dismiss_config_popup(serial, window, cx); }
+            }))
+            .on_mouse_down_out(cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                if !outside_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                    view.dismiss_config_popup(serial, window, cx);
+                }
+            }))
+            .child(div().key_context("CalculationPadConfig").track_focus(&menu.focus)
+                .child(rows).children(submenu))
+            .children(publisher).into_any_element()
+    }
+
     fn render_config_menu(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        jump_draft: &jump::Draft,
     ) -> Option<AnyElement> {
         let receipt = self.config_menu.as_ref()?.receipt.clone();
         if !self.config_menu_receipt_matches(&receipt, window) {
@@ -4853,12 +5131,17 @@ impl CalculationPadView {
                 let weak = cx.entity().downgrade();
                 let return_focus = self.config_focus.clone();
                 let menu_focus = stale.focus;
+                let row_focuses: Vec<_> = stale.rows.iter().filter_map(|row| {
+                    jump::ConfigPopup::label(row).and_then(JumpRole::menu_label)
+                        .map(|role| self.jump.button(role).clone())
+                }).collect();
                 window.defer(cx, move |window, cx| {
                     let _ = weak.update(cx, |view, cx| {
                         if view.config_menu_serial != receipt.serial
                             || !view.config_menu_host_is_current(&receipt, window)
                             || !window.focused(cx).is_none_or(|focus| {
-                                focus == return_focus || menu_focus.contains(&focus, window)
+                                focus == return_focus || focus == menu_focus || row_focuses.contains(&focus)
+                                    || menu_focus.contains(&focus, window)
                             })
                         {
                             return;
@@ -4882,13 +5165,14 @@ impl CalculationPadView {
                 cx.stop_propagation();
             }
         });
+        let body = self.config_popup_body(menu, jump_draft, cx);
         Some(
             deferred(
                 anchored()
                     .anchor(Anchor::TopLeft)
                     .attach(menu.bounds, Anchor::BottomLeft)
                     .snap_to_window_with_margin(px(8.0))
-                    .child(div().capture_key_down(menu_keys).child(menu.menu.clone())),
+                    .child(div().capture_key_down(menu_keys).child(body)),
             )
             .with_priority(gpui_kit::base::POPUP_PRIORITY)
             .into_any_element(),
@@ -7116,8 +7400,8 @@ impl Render for CalculationPadView {
             panel = panel.child(self.format_panel(basis, parent_controls_pending, cx));
         }
         panel = panel.children(self.render_result_menu(window, cx));
-        panel = panel.children(self.render_config_menu(window, cx));
-        panel = panel.children(self.jump.publish(jump_draft, cx));
+        panel = panel.children(self.render_config_menu(window, cx, &jump_draft));
+        panel = panel.children(self.jump.publish(jump_draft, jump::PublisherSurface::Pad, cx));
         panel.into_any_element()
     }
 }
@@ -7784,6 +8068,20 @@ mod tests {
         assert!(!receipt.permits_attached_close_return(&mount, 7, true, false));
     }
 
+    #[::core::prelude::v1::test]
+    fn document_loans_keep_focus_on_the_rendered_surface() {
+        use super::{document_loan_uses_host_focus, DocumentCommand as Command, DocumentSurface as Surface};
+        use calculation_pad::TransitionDecision as Decision;
+
+        assert!(!document_loan_uses_host_focus(&Command::Save, Surface::Source));
+        assert!(document_loan_uses_host_focus(&Command::Close, Surface::Source));
+        for decision in [Decision::Save, Decision::Discard, Decision::Cancel] {
+            assert!(document_loan_uses_host_focus(&Command::Resolve(decision), Surface::Decision));
+        }
+        assert!(document_loan_uses_host_focus(&Command::SaveAs("name".into()), Surface::SaveAs));
+        assert!(document_loan_uses_host_focus(&Command::List, Surface::Chooser));
+    }
+
     fn attached_host_authority(mount: &super::utility_mount::MountReceipt) -> HostAuthorityReceipt {
         HostAuthorityReceipt {
             presentation: super::calculation_pad_host::Presentation::Attached,
@@ -7908,6 +8206,13 @@ mod tests {
             assert!(pad.document_decision_focus[2].is_focused(window));
             assert!(pad.inspector.open && pad.comparison.open);
             assert_eq!(pad.floating_body_scroll.max_offset().y, px(0.));
+            let pad = host.read(cx).0.clone();
+            pad.update(cx, |pad, cx| pad.focus.focus(window, cx));
+            window.draw(cx).clear(cx);
+            let pad = host.read(cx).0.read(cx);
+            assert!(pad.focus.is_focused(window));
+            assert!(super::context_stack_has_primary(&window.context_stack(), "CalculationPad"));
+            assert!(!pad.focus.contains(&pad.editor.focus_handle(cx), window));
         });
         for button in ["pad-decision-save", "pad-decision-discard", "pad-decision-cancel"] {
             let bounds = visual.debug_bounds(button).unwrap();

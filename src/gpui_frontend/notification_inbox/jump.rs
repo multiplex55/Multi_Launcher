@@ -69,6 +69,24 @@ impl Jump {
         self.control(button, name, label, enabled, TargetKind::Button, cx)
     }
 
+    pub(super) fn fixed_button(
+        &self,
+        button: Button,
+        name: &str,
+        label: &str,
+        focus: &FocusHandle,
+        cx: &App,
+    ) -> AnyElement {
+        self.wrap(
+            button.track_focus(focus),
+            name,
+            label,
+            TargetKind::Button,
+            focus.clone(),
+            cx,
+        )
+    }
+
     pub(super) fn choice(
         &self,
         button: Button,

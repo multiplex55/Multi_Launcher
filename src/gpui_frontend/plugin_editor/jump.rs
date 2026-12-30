@@ -13,6 +13,8 @@ struct Scope {
     request: u64,
     catalog: u64,
     filter: SharedString,
+    authoring: bool,
+    reading: bool,
     membership: Option<Arc<PluginMembershipSnapshot>>,
     rows: Vec<EditorRow>,
 }
@@ -41,15 +43,18 @@ fn control_id(name: &str, kind: PluginEditorControlKind) -> String {
 fn eligible_controls(
     row: &EditorRow,
     membership_loaded: bool,
+    authoring: bool,
+    reading: bool,
 ) -> impl Iterator<Item = PluginEditorControlKind> + '_ {
     let (name, _, leaves, member) = row;
-    (membership_loaded && editable_membership(name).is_some())
+    let editable = authoring && !reading;
+    (editable && membership_loaded && editable_membership(name).is_some())
         .then_some(PluginEditorControlKind::Enabled)
         .into_iter()
         .chain(
             leaves
                 .iter()
-                .filter(move |_| capability_editable(*member, false))
+                .filter(move |_| editable && capability_editable(*member, false))
                 .map(|(leaf, _)| PluginEditorControlKind::Capability(*leaf)),
         )
 }
@@ -80,9 +85,10 @@ impl PluginEditorView {
     fn jump_scope(&self, root: &RootWindow, rows: Vec<EditorRow>, cx: &App) -> Option<Scope> {
         if !self.open
             || !self.mount.is_current()
-            || self.native_pending(cx)
+            || self.rehosting
+            || self.membership_review.is_some()
+            || (self.pending && !matches!(self.pending_kind, Some(PendingKind::MembershipRead)))
             || (!self.popout && self.attached_collapsed)
-            || !builtin_authoring_current(root)
             || !root.search_jump_mode.enabled()
         {
             return None;
@@ -101,6 +107,8 @@ impl PluginEditorView {
             request: self.request,
             catalog: root.search_catalog.canonical_revision,
             filter: self.filter.read(cx).value(),
+            authoring: builtin_authoring_current(root),
+            reading: self.pending,
             membership: self.membership.clone(),
             rows,
         })
@@ -159,12 +167,14 @@ impl PluginEditorView {
                     },
                 );
             };
-            bind(
-                "presentation".into(),
-                if self.popout { "Dock" } else { "Pop Out" }.into(),
-                TargetKind::Button,
-                cx.focus_handle(),
-            );
+            if !scope.reading {
+                bind(
+                    "presentation".into(),
+                    if self.popout { "Dock" } else { "Pop Out" }.into(),
+                    TargetKind::Button,
+                    cx.focus_handle(),
+                );
+            }
             bind(
                 "filter".into(),
                 "Filter plugins".into(),
@@ -173,7 +183,7 @@ impl PluginEditorView {
             );
             for row in rows {
                 let name = &row.0;
-                for kind in eligible_controls(row, self.membership.is_some()) {
+                for kind in eligible_controls(row, self.membership.is_some(), scope.authoring, scope.reading) {
                     let id = control_id(name, kind);
                     let Some(focus) = self.control_focus.get(&id).cloned() else {
                         continue;
@@ -186,6 +196,14 @@ impl PluginEditorView {
                     };
                     bind(id, label, TargetKind::Checkbox, focus);
                 }
+            }
+            if !scope.reading {
+                bind(
+                    "reload-membership".into(),
+                    "Reload membership".into(),
+                    TargetKind::Button,
+                    self.reload_focus.clone(),
+                );
             }
             Panel {
                 draft: core.begin()?,
@@ -252,6 +270,18 @@ impl PluginEditorView {
             .core
             .reserve_button_hint(button, panel.bindings.len(), 0, cx);
         self.jump_wrap(button.track_focus(&binding.focus), "presentation", cx)
+    }
+
+    pub(super) fn jump_reload(&self, button: Button, cx: &App) -> AnyElement {
+        let button = button.track_focus(&self.reload_focus);
+        let Some(panel) = &self.jump else {
+            return button.into_any_element();
+        };
+        let Some(binding) = panel.bindings.get("reload-membership") else {
+            return button.into_any_element();
+        };
+        let button = panel.core.reserve_button_hint(button, panel.bindings.len(), binding.order, cx);
+        self.jump_wrap(button, "reload-membership", cx)
     }
 
     pub(super) fn jump_checkbox(
@@ -369,11 +399,13 @@ mod tests {
     fn plugin_editor_jump_disabled_membership_and_capabilities_are_excluded() {
         use PluginEditorControlKind::{Capability, Enabled};
         let search = Capability(PluginCapabilityLeaf::Search);
-        let controls = |member, loaded| eligible_controls(&row(member), loaded).collect::<Vec<_>>();
+        let controls = |member, loaded| eligible_controls(&row(member), loaded, true, false).collect::<Vec<_>>();
         assert_eq!(controls(true, true), [Enabled, search]);
         assert_eq!(controls(false, true), [Enabled]);
         assert_eq!(controls(true, false), [search]);
         assert!(controls(false, false).is_empty());
+        assert!(eligible_controls(&row(true), true, false, false).next().is_none());
+        assert!(eligible_controls(&row(true), true, true, true).next().is_none());
         assert_ne!(
             control_id("calculator", Enabled),
             control_id("calculator", search)
@@ -391,6 +423,8 @@ mod tests {
             request: 8,
             catalog: 14,
             filter: "calc".into(),
+            authoring: true,
+            reading: false,
             membership: None,
             rows: vec![row(true)],
         };
@@ -401,6 +435,14 @@ mod tests {
             },
             Scope {
                 catalog: 15,
+                ..scope.clone()
+            },
+            Scope {
+                authoring: false,
+                ..scope.clone()
+            },
+            Scope {
+                reading: true,
                 ..scope.clone()
             },
             Scope {

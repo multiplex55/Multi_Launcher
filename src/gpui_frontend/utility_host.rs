@@ -2963,6 +2963,9 @@ impl HostedUtility for super::timer_view::TimerView {
     fn set_geometry_error(&mut self, value: Option<String>) { self.feedback = value; }
     fn after_dock(&mut self, _window: &mut Window, _cx: &mut Context<Self>) { }
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deliver_pending_popout_focus(window, cx);
+    }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn outer_scroll(&self) -> Option<ScrollHandle> { Some(self.body_scroll_handle()) }
     fn outer_scroll_in(&self, window: WindowId) -> Option<ScrollHandle> { self.outer_scroll_for_window(window) }
@@ -3455,7 +3458,9 @@ fn clipboard_modify_initial_geometry(
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    if super::is_downloads_kind(kind) || kind == utility_mount::UtilityKind::NotificationInbox { return true; }
+    if super::is_downloads_kind(kind)
+        || matches!(kind, utility_mount::UtilityKind::NotificationInbox | utility_mount::UtilityKind::NoteTemplates)
+    { return true; }
     if matches!(kind, utility_mount::UtilityKind::BatchRename | utility_mount::UtilityKind::SearchReplace | utility_mount::UtilityKind::ImageCompare | utility_mount::UtilityKind::ScreenRecorderSetup | utility_mount::UtilityKind::Diff | utility_mount::UtilityKind::Calendar | utility_mount::UtilityKind::CalendarChild | utility_mount::UtilityKind::TableUtility | utility_mount::UtilityKind::QrGenerator | utility_mount::UtilityKind::PasswordGenerator | utility_mount::UtilityKind::DateTimeStudio | utility_mount::UtilityKind::DiagramViewer) { return true; }
     #[cfg(windows)]
     if kind == utility_mount::UtilityKind::FileOperationsCenter { return true; }
@@ -3861,6 +3866,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::SearchReplace => &mut root.search_replace_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
+        utility_mount::UtilityKind::NoteTemplates => &mut root.note_templates_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
         utility_mount::UtilityKind::CalculationSensitivity |
         utility_mount::UtilityKind::CalculationCharts |
@@ -4038,6 +4044,7 @@ impl RootWindow {
             super::screen_recorder_setup::ScreenRecorderSetup,
             super::image_compare::CompareView, super::mouse_settings::Panel,
             super::table_utility::TableUtilityView, super::unused_note_assets::UnusedAssets,
+            super::note_templates::Templates,
             super::notification_inbox::InboxView,
             super::qr_generator::QrGeneratorView, super::password_generator::PasswordGeneratorPresenter,
             super::gesture_editor::GestureEditor, dashboard_editor::Editor,
@@ -4715,6 +4722,22 @@ impl RootWindow {
         })
         .detach();
     }
+    pub(super) fn start_note_templates_rehost(&mut self, popout: bool, gesture: hash_dock::Gesture, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<note_templates::Templates>(popout, Some(gesture), source, None, None, cx);
+    }
+    pub(super) fn start_note_templates_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<note_templates::Templates>(true, None, source, None, Some(origin), cx);
+    }
+    pub(super) fn reveal_note_templates_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<note_templates::Templates>(window, cx);
+    }
+    pub(super) fn drain_note_templates_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<note_templates::Templates>(cx, detach);
+    }
+    pub(super) fn reattach_note_templates_geometry(&mut self, cx: &mut Context<Self>) {
+        self.reattach_host_geometry::<note_templates::Templates>(cx);
+    }
+
     pub(super) fn start_unused_assets_rehost(&mut self, popout: bool, gesture: hash_dock::Gesture, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<unused_note_assets::UnusedAssets>(popout, Some(gesture), source, None, None, cx);
     }
@@ -6655,7 +6678,7 @@ impl RootWindow {
                             }
                             result
                         });
-                        if T::KIND == utility_mount::UtilityKind::TodoView {
+                        if matches!(T::KIND, utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::NoteTemplates) {
                             dock_transfer_error = committed.as_ref().ok().and_then(|result| result.as_ref().err()).cloned();
                         }
                         matches!(committed, Ok(Ok(())))
@@ -7041,6 +7064,17 @@ mod tests {
         assert!(UtilityToolKey::parse(InboxView::KEY).is_ok());
         assert!(requires_checked_native_host(InboxView::KIND));
         assert_file_popup_geometry::<InboxView>((762., 672.), (572., 190.));
+    }
+
+    #[test]
+    fn note_templates_use_checked_native_host_and_independent_saved_bounds() {
+        use super::super::note_templates::Templates;
+        use super::{HostedUtility, UtilityToolKey, requires_checked_native_host};
+        assert_eq!(Templates::KEY, "note-templates");
+        assert_eq!(Templates::MINIMUM, (320., 220.));
+        assert!(UtilityToolKey::parse(Templates::KEY).is_ok());
+        assert!(requires_checked_native_host(Templates::KIND));
+        assert_file_popup_geometry::<Templates>((522., 392.), (692., 330.));
     }
 
     #[test]

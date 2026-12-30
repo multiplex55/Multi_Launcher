@@ -94,6 +94,7 @@ pub(super) enum FloatingWindowKey {
     TodoList,
     HotFolder,
     UnusedNoteAssets,
+    NoteTemplates,
     DuplicateFinder,
     #[cfg(windows)]
     ZipExtractor,
@@ -1281,6 +1282,25 @@ mod tests {
             generation,
             session_epoch: 12,
         }
+    }
+
+    #[test]
+    fn note_templates_keep_independent_size_and_reject_stale_mounts_after_dock() {
+        let mut workspace = FloatingWorkspace::default();
+        let templates = FloatingWindowKey::NoteTemplates;
+        let assets = FloatingWindowKey::UnusedNoteAssets;
+        let initial = PreferredWindowSize { width: 520., height: 360. };
+        let saved = PreferredWindowSize { width: 740., height: 490. };
+        workspace.mount(assets, mount(1));
+        workspace.mount(templates, mount(1));
+        assert!(workspace.set_preferred_size(templates, saved));
+        assert_eq!(workspace.preferred_size(assets, initial), initial);
+        workspace.unmount(templates);
+        assert!(workspace.is_mounted(assets, mount(1)));
+        workspace.mount_preserving_focus(templates, mount(2));
+        assert_eq!(workspace.preferred_size(templates, initial), saved);
+        assert!(workspace.reserve_capture(templates, mount(1), PointerKind::Resize).is_none());
+        assert!(workspace.reserve_capture(templates, mount(2), PointerKind::Resize).is_some());
     }
 
     #[test]

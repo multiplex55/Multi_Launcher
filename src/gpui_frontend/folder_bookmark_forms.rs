@@ -43,6 +43,7 @@ struct Form {
     _url_change: Option<Subscription>,
     initial_alias: String,
     scroll: ScrollHandle,
+    target_scroll: ScrollHandle,
     owner_focus: FocusHandle,
     pane_focus: FocusHandle,
     close_focus: FocusHandle,
@@ -157,6 +158,7 @@ impl State {
                 _url_change: None,
                 initial_alias,
                 scroll: ScrollHandle::new(),
+                target_scroll: ScrollHandle::new(),
                 owner_focus: cx.focus_handle(),
                 pane_focus: cx.focus_handle(),
                 close_focus: cx.focus_handle(),
@@ -199,6 +201,7 @@ impl State {
                 _url_change: None,
                 initial_alias,
                 scroll: ScrollHandle::new(),
+                target_scroll: ScrollHandle::new(),
                 owner_focus: cx.focus_handle(),
                 pane_focus: cx.focus_handle(),
                 close_focus: cx.focus_handle(),
@@ -471,7 +474,7 @@ impl RootWindow {
         let mut selected = entry.clone();
         if matches!(review, bookmark_authoring::Review::Add) {
             selected.url = form.url.as_ref().map(|url| url.read(cx).value().to_string()).unwrap_or_default();
-            if selected.url.trim().is_empty() {
+            if !bookmark_authoring::url_is_present(&selected.url) {
                 form.focus_default(window, cx);
                 self.bookmark_authoring.require_url();
                 cx.notify();
@@ -492,6 +495,7 @@ impl RootWindow {
         let resize_focus = form.resize_focus.clone();
         let owner_focus = form.owner_focus.clone();
         let scroll = form.scroll.clone();
+        let target_scroll = form.target_scroll.clone();
         let alias = form.alias.clone();
         let url = form.url.clone();
         let folder_entry = match &form.source { FormSource::Folder { entry, .. } => Some(entry.clone()), _ => None };
@@ -555,7 +559,7 @@ impl RootWindow {
         if let Some(entry) = folder_entry {
             content = content
                 .child(Label::new("Folder path"))
-                .child(Label::new(entry.path).whitespace_normal())
+                .child(read_only_target(frame_id, entry.path, &target_scroll))
                 .child(Label::new("Alias"))
                 .child(Input::new(&alias).aria_label("Folder alias"))
                 .child(Label::new("Leave blank to clear the folder alias.").whitespace_normal());
@@ -565,7 +569,7 @@ impl RootWindow {
             } else {
                 content = content
                     .child(Label::new("Bookmark URL"))
-                    .child(Label::new(entry.url).whitespace_normal());
+                    .child(read_only_target(frame_id, entry.url, &target_scroll));
             }
             content = content.child(Label::new("Alias")).child(Input::new(&alias).aria_label("Bookmark alias"));
             if url.is_none() {
@@ -710,6 +714,25 @@ fn ticket_visibility_revision(root: &RootWindow, ticket: FormTicket) -> u64 {
         FormSource::Folder { receipt, .. } => receipt.revision,
         FormSource::Bookmark { receipt, .. } => receipt.revision,
     })
+}
+
+fn read_only_target(frame: u64, value: String, scroll: &ScrollHandle) -> impl IntoElement {
+    let tooltip = value.clone();
+    div()
+        .id(("folder-bookmark-target", frame))
+        .role(Role::Group)
+        .aria_label(value.clone())
+        .flex()
+        .items_start()
+        .w_full()
+        .min_w(px(0.))
+        .max_h(px(72.))
+        .overflow_scroll()
+        .track_scroll(scroll)
+        .tooltip(move |_, cx| {
+            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())).into()
+        })
+        .child(Label::new(value).whitespace_nowrap().flex_shrink_0())
 }
 
 #[cfg(test)]

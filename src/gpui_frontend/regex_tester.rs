@@ -433,6 +433,24 @@ fn standalone_close_key(
                         ..Modifiers::default()
                     })))
 }
+
+fn navigation_key(
+    key: &str,
+    modifiers: Modifiers,
+    widget_owned: bool,
+    independent: bool,
+    viewport_owned: bool,
+) -> Option<bool> {
+    if key != "f3"
+        || modifiers.control
+        || modifiers.alt
+        || modifiers.platform
+        || !(widget_owned || independent && viewport_owned)
+    {
+        return None;
+    }
+    Some(modifiers.shift)
+}
 fn timer_current(open: bool, current: u64, expected: u64) -> bool {
     open && current == expected
 }
@@ -1447,17 +1465,18 @@ impl RegexWorkspace {
             .items_center()
             .gap_2()
             .child(Label::new("Flags"));
-        for (index, flag, label, selected) in [
-            (0, "i", "i · case insensitive", flags.case_insensitive),
-            (1, "m", "m · multi-line", flags.multi_line),
+        for (index, flag, label, hint, selected) in [
+            (0, "i", "i · case insensitive", "Case insensitive", flags.case_insensitive),
+            (1, "m", "m · multi-line", "Multiline: ^ and $ match line boundaries", flags.multi_line),
             (
                 2,
                 "s",
                 "s · dot matches newline",
+                "Dot matches newline",
                 flags.dot_matches_new_line,
             ),
-            (3, "u", "u · Unicode", flags.unicode),
-            (4, "x", "x · ignore whitespace", flags.ignore_whitespace),
+            (3, "u", "u · Unicode", "Unicode character classes and matching", flags.unicode),
+            (4, "x", "x · ignore whitespace", "Ignore pattern whitespace and allow comments", flags.ignore_whitespace),
         ] {
             let owner = cx.entity().downgrade();
             let receipt = render_receipt.clone();
@@ -1472,6 +1491,7 @@ impl RegexWorkspace {
                     .checked(selected)
                     .disabled(self.rehosting || self.admission.is_fenced())
                     .accessibility_label(label)
+                    .tooltip(move |_, cx| cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(hint)).into())
                     .on_change(move |state, _, _, app| {
                         let _ = owner.update(app, |view, cx| {
                             if !receipt.is_current()
@@ -2061,6 +2081,7 @@ impl RegexWorkspace {
                     && view.open
                     && !view.rehosting
                     && child_free
+                    && !window.has_active_prompt()
                     && view.contains_focus(window, cx)
                     && event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
@@ -2119,20 +2140,19 @@ impl RegexWorkspace {
                 }
                 if key_receipt.is_current()
                     && view.open
+                    && !view.rehosting
                     && !view.admission.is_fenced()
-                    && !context_stack_has_primary(&contexts, "PopupMenu")
-                    && !context_stack_has_primary(&contexts, "List")
-                    && !context_stack_has_primary(&contexts, "Dialog")
-                    && !context_stack_has_primary(&contexts, "AlertDialog")
+                    && child_free
+                    && !window.has_active_prompt()
                     && !view.presets.has_confirmation()
-                    && event.keystroke.key == "f3"
-                    && !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.platform
-                    && view.focus.contains_focused(window, cx)
-                    && !window.has_active_dialog(cx)
+                    && window.is_window_active()
+                    && view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                    && let Some(backwards) = navigation_key(
+                        &event.keystroke.key, event.keystroke.modifiers,
+                        view.contains_focus(window, cx), view.popout, window.is_window_active(),
+                    )
                 {
-                    view.navigate(event.keystroke.modifiers.shift, cx);
+                    view.navigate(backwards, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -2566,6 +2586,27 @@ mod tests {
     use multi_launcher::plugins::regex_tester::RegexTesterPlugin;
     use multi_launcher::regex_tester::{CaptureValue, EvaluationResult, RegexSession};
     use std::time::{Duration, Instant};
+    #[test]
+    fn regex_navigation_keys_require_owned_focus_or_active_independent_viewport() {
+        use super::navigation_key;
+        let plain = Modifiers::default();
+        let shift = Modifiers { shift: true, ..plain };
+        assert_eq!(navigation_key("f3", plain, true, false, false), Some(false));
+        assert_eq!(navigation_key("f3", shift, true, false, false), Some(true));
+        assert_eq!(navigation_key("f3", plain, false, true, true), Some(false));
+        assert_eq!(navigation_key("f3", shift, false, true, true), Some(true));
+        assert_eq!(navigation_key("f3", plain, false, false, true), None);
+        assert_eq!(navigation_key("f3", plain, false, true, false), None);
+        for modifiers in [
+            Modifiers { control: true, ..plain },
+            Modifiers { alt: true, ..plain },
+            Modifiers { platform: true, ..plain },
+            Modifiers { control: true, ..shift },
+        ] {
+            assert_eq!(navigation_key("f3", modifiers, true, true, true), None);
+        }
+        assert_eq!(navigation_key("f2", plain, true, true, true), None);
+    }
     #[test]
     fn standalone_close_keys_respect_child_and_exact_modifiers() {
         let ctrl = Modifiers {

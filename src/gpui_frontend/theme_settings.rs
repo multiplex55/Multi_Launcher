@@ -1,7 +1,9 @@
 //! Retained Theme Settings editor and checked preview lifecycle.
 use super::*;
 mod controls;
+mod color_picker;
 use controls::{EditorSlider, preview_panel, swatch};
+use color_picker::{ColorPopupHost as _, NumericChannels, Picker};
 
 fn field_color(draft: &ThemeSettings, scheme: &mut ColorScheme, field: ColorField) -> ThemeColor {
     if field == ColorField::Accent {
@@ -20,7 +22,13 @@ fn set_color(
     color: ThemeColor,
 ) {
     if field == ColorField::Accent {
+        if draft.preferences.accent == Some(color) {
+            return;
+        }
         draft.preferences.accent = Some(color);
+        return;
+    }
+    if *field.color(&mut scheme) == color {
         return;
     }
     *field.color(&mut scheme) = color;
@@ -162,10 +170,7 @@ impl SearchTarget {
     }
 
     fn available(self, current: bool, busy: bool, draft: Option<&ThemeSettings>) -> bool {
-        current
-            && !busy
-            && draft
-                .is_some_and(|draft| self != Self::SavedPalette || !draft.named_presets.is_empty())
+        current && !busy && draft.is_some()
     }
 }
 
@@ -241,7 +246,7 @@ impl ColorField {
             Self::Warning => "Warning",
             Self::Error => "Error",
             Self::Success => "Success",
-            Self::Accent => "Accent",
+            Self::Accent => "Accent color",
         }
     }
 
@@ -285,13 +290,21 @@ fn color_text(c: ThemeColor) -> String {
     format!("#{:02X}{:02X}{:02X}{:02X}", c.r, c.g, c.b, c.a)
 }
 
+fn editable_theme(persisted: &ThemeSettings) -> ThemeSettings {
+    let mut draft = persisted.clone();
+    // Legacy palettes inherit the size in effect when Settings opened.
+    // Keep the persisted value untouched for the checked save.
+    draft.inherit_missing_named_preset_typography_scales();
+    draft
+}
+
 fn preview_draft(
     baseline: Option<&ThemeSettings>,
     draft: Option<&ThemeSettings>,
 ) -> Option<ThemeSettings> {
     baseline
         .zip(draft)
-        .and_then(|(baseline, draft)| (baseline != draft).then(|| draft.clone()))
+        .and_then(|(baseline, draft)| (editable_theme(baseline) != *draft).then(|| draft.clone()))
 }
 
 fn select_curated(draft: &mut ThemeSettings, id: &str) -> bool {
@@ -344,6 +357,53 @@ fn select_curated(draft: &mut ThemeSettings, id: &str) -> bool {
     true
 }
 
+fn save_as_palette(
+    draft: &mut ThemeSettings,
+    requested_name: &str,
+    system: multi_launcher::gui::theme::SystemAppearance,
+) -> Result<(), String> {
+    let name = requested_name.trim();
+    if name.is_empty() {
+        return Err("Enter a name for the new palette.".into());
+    }
+    if draft.named_presets.contains_key(name) {
+        return Err(format!("A saved palette named '{name}' already exists."));
+    }
+    let scheme = effective_color_scheme(draft, system);
+    let scale = draft.preferences.normalized().typography_scale;
+    draft.named_presets.insert(name.to_owned(), scheme.clone());
+    draft.named_preset_typography_scales.insert(name.to_owned(), scale);
+    draft.mode = ThemeMode::Custom;
+    draft.custom_scheme = scheme;
+    draft.preferences.active_preset = Some(name.to_owned());
+    draft.preferences.typography_scale = scale;
+    Ok(())
+}
+
+fn update_palette(
+    draft: &mut ThemeSettings,
+    target: Option<&str>,
+    system: multi_launcher::gui::theme::SystemAppearance,
+) -> Result<bool, String> {
+    let name = target.ok_or("Select a saved palette before updating it.")?;
+    let saved = draft.named_presets.get(name)
+        .ok_or_else(|| format!("The saved palette '{name}' no longer exists."))?;
+    let scheme = effective_color_scheme(draft, system);
+    let scale = draft.preferences.normalized().typography_scale;
+    if saved == &scheme && draft.named_preset_typography_scales.get(name).is_some_and(|existing| {
+        ThemePreferences::normalize_typography_scale(*existing) == scale
+    }) {
+        return Ok(false);
+    }
+    draft.named_presets.insert(name.to_owned(), scheme.clone());
+    draft.named_preset_typography_scales.insert(name.to_owned(), scale);
+    draft.mode = ThemeMode::Custom;
+    draft.custom_scheme = scheme;
+    draft.preferences.active_preset = Some(name.to_owned());
+    draft.preferences.typography_scale = scale;
+    Ok(true)
+}
+
 pub(super) struct ThemeSettingsEditor {
     root: WeakEntity<RootWindow>,
     owner: utility_mount::MountOwner,
@@ -364,6 +424,12 @@ pub(super) struct ThemeSettingsEditor {
     name: Entity<InputState>,
     focus: FocusHandle,
     search: SearchFocus,
+    saved_focus: FocusHandle,
+    family_focus: FocusHandle,
+    picker: Picker,
+    picker_host: WindowId,
+    picker_source: Option<ThemeColor>,
+    popup_channels: Option<NumericChannels>,
     revision: u64,
     painted_inputs: (String, String),
     _subscriptions: Vec<Subscription>,
@@ -406,6 +472,12 @@ impl ThemeSettingsEditor {
                 serial: 0,
                 scroll: ScrollHandle::new(),
             },
+            saved_focus: cx.focus_handle(),
+            family_focus: cx.focus_handle(),
+            picker: Picker::new(window, cx),
+            picker_host: window.window_handle().window_id(),
+            picker_source: None,
+            popup_channels: None,
             revision: 0,
             painted_inputs: (String::new(), String::new()),
             _subscriptions: subscriptions,
@@ -441,6 +513,7 @@ impl ThemeSettingsEditor {
         {
             return false;
         }
+        self.close_color_popup(cx);
         self.revision = self.revision.wrapping_add(1);
         cx.notify();
         true
@@ -453,7 +526,7 @@ impl ThemeSettingsEditor {
         self.baseline
             .as_ref()
             .zip(self.draft.as_ref())
-            .is_some_and(|(a, b)| a != b)
+            .is_some_and(|(a, b)| editable_theme(a) != *b)
     }
     pub(super) fn can_focus(&self) -> bool {
         self.mount.is_current()
@@ -481,7 +554,8 @@ impl ThemeSettingsEditor {
     pub(super) fn editor_focus(&self) -> FocusHandle {
         self.focus.clone()
     }
-    pub(super) fn retire(&mut self, _: &mut Context<Self>) {
+    pub(super) fn retire(&mut self, cx: &mut Context<Self>) {
+        self.close_color_popup(cx);
         self.owner.retire();
     }
 
@@ -489,8 +563,18 @@ impl ThemeSettingsEditor {
         self.focus.is_focused(window)
             || self.focus.contains_focused(window, cx)
             || self.search.handle.is_focused(window)
+            || self.saved_focus.is_focused(window)
+            || self.family_focus.is_focused(window)
+            || self.picker.focus.contains_focused(window, cx)
             || self.hex.focus_handle(cx).is_focused(window)
             || self.name.focus_handle(cx).is_focused(window)
+    }
+
+    pub(super) fn composing(&self, window: &Window, cx: &App) -> bool {
+        [&self.hex, &self.name].into_iter().any(|input| {
+            input.focus_handle(cx).is_focused(window) && input.read(cx).has_active_composition()
+        }) || (self.picker.focused_popup(window, cx)
+            && self.popup_channels.as_ref().is_some_and(|row| row.composing(cx)))
     }
 
     // Called while the root is borrowed by the Settings Escape handler.
@@ -502,21 +586,38 @@ impl ThemeSettingsEditor {
         if !self.mount.is_current() || !window.is_window_active() || !self.owns_focus(window, cx) {
             return false;
         }
-        if [&self.hex, &self.name].into_iter().any(|input| {
-            input.focus_handle(cx).is_focused(window) && input.read(cx).has_active_composition()
-        }) {
+        if self.composing(window, cx) {
+            return true;
+        }
+        if self.picker.focused_popup(window, cx) {
+            self.picker.focus.focus(window, cx);
+            self.close_color_popup(cx);
             return true;
         }
         if !(self.show_saved || self.show_families || self.editing_color) {
             return false;
         }
+        if self.show_saved {
+            self.focus_saved_chooser(window, cx);
+        } else if self.show_families {
+            self.family_focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
         self.show_saved = false;
         self.show_families = false;
         self.editing_color = false;
         self.revision = self.revision.wrapping_add(1);
-        self.focus.focus(window, cx);
         cx.notify();
         true
+    }
+
+    fn focus_saved_chooser(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.target == Some(SearchTarget::SavedPalette) {
+            self.search.handle.focus(window, cx);
+        } else {
+            self.saved_focus.focus(window, cx);
+        }
     }
 
     pub(super) fn transfer_controls(&self, cx: &App) -> Vec<settings_host::InputControl> {
@@ -556,6 +657,7 @@ impl ThemeSettingsEditor {
         controls: &[settings_host::InputControl],
         cx: &mut Context<Self>,
     ) {
+        self.close_color_popup(cx);
         self.hex = controls[0].input.clone();
         self.name = controls[1].input.clone();
         self._subscriptions = Self::subscribe_inputs(&self.hex, &self.name, cx);
@@ -611,6 +713,7 @@ impl ThemeSettingsEditor {
     }
 
     fn load(&mut self, path: String, cx: &mut Context<Self>) {
+        self.close_color_popup(cx);
         self.busy = true;
         self.revision = self.revision.wrapping_add(1);
         self.status = None;
@@ -644,7 +747,7 @@ impl ThemeSettingsEditor {
                                 .update(cx, |root, cx| root.commit_theme(id, theme.clone(), cx));
                         }
                         view.baseline = Some(theme.clone());
-                        view.draft = Some(theme);
+                        view.draft = Some(editable_theme(&theme));
                         view.conflict = false;
                     }
                     Err(e) => {
@@ -660,7 +763,8 @@ impl ThemeSettingsEditor {
     }
 
     pub(super) fn cancel_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft = self.baseline.clone();
+        self.close_color_popup(cx);
+        self.draft = self.baseline.as_ref().map(editable_theme);
         self.update_target = self
             .draft
             .as_ref()
@@ -700,6 +804,7 @@ impl ThemeSettingsEditor {
             return;
         };
         let path = state.settings_path.clone();
+        self.close_color_popup(cx);
         self.busy = true;
         self.revision = self.revision.wrapping_add(1);
         self.status = None;
@@ -723,7 +828,7 @@ impl ThemeSettingsEditor {
                 match result {
                     Ok(theme) => {
                         view.baseline = Some(theme.clone());
-                        view.draft = Some(theme.clone());
+                        view.draft = Some(editable_theme(&theme));
                         view.conflict = false;
                         view.status = Some(
                             if close_preview {
@@ -771,6 +876,9 @@ impl ThemeSettingsEditor {
     }
 
     fn choose_field(&mut self, field: ColorField, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_color_popup(cx);
+        // A swatch painted for the previous field must not open for this one.
+        self.picker.invalidate_controls();
         self.field = field;
         self.editing_color = true;
         self.show_saved = false;
@@ -801,47 +909,59 @@ impl ThemeSettingsEditor {
         let field = self.field;
         let system = appearance::current_system(cx);
         self.edit(window, cx, |draft| {
-            if matches!(field, ColorField::Accent) {
-                draft.preferences.accent = Some(color);
-                return;
-            }
-            let mut scheme = effective_color_scheme(draft, system);
-            *field.color(&mut scheme) = color;
-            draft.mode = ThemeMode::Custom;
-            draft.preferences.active_preset = None;
-            draft.custom_scheme = scheme;
+            let scheme = effective_color_scheme(draft, system);
+            set_color(draft, scheme, field, color);
         });
     }
 
     fn save_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_owned();
-        let Some(draft) = &self.draft else {
+        let Some(mut draft) = self.draft.clone() else {
             return;
         };
-        if name.is_empty() || draft.named_presets.contains_key(&name) {
-            self.status = Some("Enter a unique palette name.".into());
-            cx.notify();
-            return;
-        }
         let system = appearance::current_system(cx);
-        let selected = name.clone();
-        self.edit(window, cx, |draft| {
-            let scheme = effective_color_scheme(draft, system);
-            draft.custom_scheme = scheme.clone();
-            draft.named_presets.insert(name.clone(), scheme);
-            draft.named_preset_typography_scales.insert(
-                name.clone(),
-                draft.preferences.normalized().typography_scale,
-            );
-            draft.mode = ThemeMode::Custom;
-            draft.preferences.active_preset = Some(name);
-        });
-        self.update_target = Some(selected);
+        match save_as_palette(&mut draft, &name, system) {
+            Ok(()) => {
+                self.edit(window, cx, |value| *value = draft);
+                self.update_target = Some(name.clone());
+                self.name.update(cx, |input, cx| input.set_value(name, window, cx));
+            }
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut draft) = self.draft.clone() else {
+            return;
+        };
+        let system = appearance::current_system(cx);
+        match update_palette(&mut draft, self.update_target.as_deref(), system) {
+            Ok(true) => self.edit(window, cx, |value| *value = draft),
+            Ok(false) => {}
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+            }
+        }
     }
 }
 
 impl Render for ThemeSettingsEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = window.window_handle().window_id();
+        if self.picker_host != host {
+            self.close_color_popup(cx);
+            self.picker = Picker::new(window, cx);
+            self.picker_host = host;
+        }
+        if self.picker_source.is_some_and(|source| {
+            self.selected_color(cx).is_none_or(|current| current != source)
+        }) {
+            self.close_color_popup(cx);
+        }
         self.sliders(window, cx);
         let inputs = (
             self.hex.read(cx).value().to_string(),
@@ -853,7 +973,6 @@ impl Render for ThemeSettingsEditor {
         }
         let revision = self.revision;
         let enabled = self.mount.is_current() && !self.busy && self.draft.is_some();
-        let host = window.window_handle().window_id();
         let reveal = self.search.reveal.take() == Some(host)
             && self.search.handle.is_focused(window)
             && enabled;
@@ -1024,32 +1143,28 @@ impl Render for ThemeSettingsEditor {
                 ThemeMode::System => "System palette",
                 ThemeMode::Custom => active.as_deref().unwrap_or("Custom colors"),
             };
-            push(
-                Some(SearchTarget::SavedPalette),
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        self.search
-                            .button(SearchTarget::SavedPalette, Button::new("theme-saved"))
-                            .label(format!("{current} ▾"))
-                            .disabled(!enabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.accept(revision, window, cx) {
-                                    view.editing_color = false;
-                                    view.show_saved = !view.show_saved;
-                                    view.show_families = false;
-                                }
-                            })),
-                    )
-                    .child(Label::new("Saved palette"))
-                    .into_any_element(),
-            );
+            let trigger = self.search
+                .button(SearchTarget::SavedPalette, Button::new("theme-saved").track_focus(&self.saved_focus))
+                .label(format!("{current} ▾"))
+                .disabled(!enabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.accept(revision, window, cx) {
+                        view.editing_color = false;
+                        view.show_saved = !view.show_saved;
+                        view.show_families = false;
+                    }
+                }));
+            let trigger = div().flex().gap_2().items_center().flex_wrap()
+                .child(trigger).child(Label::new("Saved palette")).into_any_element();
+            // Search reveals the trigger, even when the option list is open.
+            let trigger = if self.search.target == Some(SearchTarget::SavedPalette) {
+                measured.track(self.search.handle.clone(), trigger)
+            } else {
+                trigger
+            };
+            let mut saved_menu = div().id("theme-saved-palette-chooser").flex().flex_col().gap_1().child(trigger);
             if self.show_saved {
-                push(
-                    None,
+                saved_menu = saved_menu.child(
                     Button::new("theme-custom")
                         .label("Custom colors")
                         .disabled(!enabled)
@@ -1058,6 +1173,7 @@ impl Render for ThemeSettingsEditor {
                                 view.show_saved = false;
                                 view.editing_color = false;
                                 view.update_target = None;
+                                view.focus_saved_chooser(window, cx);
                                 view.edit(window, cx, |d| {
                                     d.mode = ThemeMode::Custom;
                                     d.preferences.active_preset = None;
@@ -1076,8 +1192,7 @@ impl Render for ThemeSettingsEditor {
                         },
                         name
                     );
-                    push(
-                        None,
+                    saved_menu = saved_menu.child(
                         Button::new(("theme-saved-palette", index))
                             .label(label)
                             .disabled(!enabled)
@@ -1088,6 +1203,7 @@ impl Render for ThemeSettingsEditor {
                                 view.show_saved = false;
                                 view.editing_color = false;
                                 view.update_target = Some(name.clone());
+                                view.focus_saved_chooser(window, cx);
                                 view.edit(window, cx, |draft| {
                                     if draft.named_presets.contains_key(&name) {
                                         draft.mode = ThemeMode::Custom;
@@ -1100,7 +1216,14 @@ impl Render for ThemeSettingsEditor {
                             .into_any_element(),
                     );
                 }
+                saved_menu = saved_menu.on_mouse_down_out(cx.listener(move |view, _, window, cx| {
+                    if view.show_saved && view.current(window, cx) {
+                        view.show_saved = false;
+                        cx.notify();
+                    }
+                }));
             }
+            push(None, saved_menu.into_any_element());
             if let Some(name) = &self.update_target {
                 push(
                     None,
@@ -1118,25 +1241,7 @@ impl Render for ThemeSettingsEditor {
                                     if !view.accept(revision, window, cx) {
                                         return;
                                     }
-                                    let Some(name) = view.update_target.clone() else {
-                                        return;
-                                    };
-                                    let system = appearance::current_system(cx);
-                                    view.edit(window, cx, |draft| {
-                                        let scheme = effective_color_scheme(draft, system);
-                                        if draft.named_presets.contains_key(&name) {
-                                            draft
-                                                .named_presets
-                                                .insert(name.clone(), scheme.clone());
-                                            draft.named_preset_typography_scales.insert(
-                                                name.clone(),
-                                                draft.preferences.normalized().typography_scale,
-                                            );
-                                            draft.mode = ThemeMode::Custom;
-                                            draft.custom_scheme = scheme;
-                                            draft.preferences.active_preset = Some(name);
-                                        }
-                                    });
+                                    view.update_palette(window, cx);
                                 })),
                         )
                         .into_any_element(),
@@ -1169,33 +1274,24 @@ impl Render for ThemeSettingsEditor {
                     )
                     .into_any_element(),
             );
-            push(
-                None,
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("theme-family-menu")
-                            .label(format!("{} ▾", self.family.label()))
-                            .disabled(!enabled)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.accept(revision, window, cx) {
-                                    view.editing_color = false;
-                                    view.show_families = !view.show_families;
-                                    view.show_saved = false;
-                                }
-                            })),
-                    )
-                    .child(Label::new("Curated group"))
-                    .into_any_element(),
-            );
+            let trigger = Button::new("theme-family-menu")
+                .track_focus(&self.family_focus)
+                .label(format!("{} ▾", self.family.label()))
+                .disabled(!enabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.accept(revision, window, cx) {
+                        view.editing_color = false;
+                        view.show_families = !view.show_families;
+                        view.show_saved = false;
+                    }
+                }));
+            let trigger = div().flex().items_center().gap_2().flex_wrap()
+                .child(trigger).child(Label::new("Curated group"));
+            let mut family_menu = div().id("theme-curated-group-chooser").flex().flex_col().gap_1().child(trigger);
             if self.show_families {
                 for (index, family) in PaletteFamily::ALL.into_iter().enumerate() {
                     let selected = self.family == family;
-                    push(
-                        None,
+                    family_menu = family_menu.child(
                         Button::new(("theme-family", index))
                             .label(format!(
                                 "{}{}",
@@ -1209,12 +1305,20 @@ impl Render for ThemeSettingsEditor {
                                 }
                                 view.show_families = false;
                                 view.family = family;
+                                view.family_focus.focus(window, cx);
                                 cx.notify();
                             }))
                             .into_any_element(),
                     );
                 }
+                family_menu = family_menu.on_mouse_down_out(cx.listener(move |view, _, window, cx| {
+                    if view.show_families && view.current(window, cx) {
+                        view.show_families = false;
+                        cx.notify();
+                    }
+                }));
             }
+            push(None, family_menu.into_any_element());
             let presets: Vec<_> = curated_presets()
                 .iter()
                 .filter(|p| p.family == self.family)
@@ -1411,30 +1515,17 @@ impl Render for ThemeSettingsEditor {
                         self.search.button(target, button).into_any_element(),
                     );
                     if self.editing_color && self.field == field {
-                        for (i, (name, value)) in [
-                            ("Red", color.r),
-                            ("Green", color.g),
-                            ("Blue", color.b),
-                            ("Alpha", color.a),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            push(
-                                None,
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2()
-                                    .child(div().w(px(52.)).child(name))
-                                    .child(self.slider(i + 1, name, enabled, window, cx))
-                                    // Label otherwise derives the same accessibility ID from
-                                    // this call site for all four simultaneous channels.
-                                    .child(Label::new(value.to_string()).id(("theme-channel-value", i)))
-                                    .into_any_element(),
-                            );
-                        }
+                        push(
+                            None,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .child("Color picker")
+                                .child(self.swatch(window, cx))
+                                .into_any_element(),
+                        );
                         push(
                             None,
                             div()
@@ -1731,7 +1822,8 @@ mod tests {
     fn theme_search_requires_a_live_ready_control_without_selecting_a_palette() {
         let mut draft = ThemeSettings::default();
         draft.named_presets.clear();
-        assert!(!SearchTarget::SavedPalette.available(true, false, Some(&draft)));
+        // Custom colors remains selectable even without any named palettes.
+        assert!(SearchTarget::SavedPalette.available(true, false, Some(&draft)));
         assert!(SearchTarget::Color(ColorField::Text).available(true, false, Some(&draft)));
         draft
             .named_presets
@@ -1818,6 +1910,30 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn setting_an_unchanged_color_does_not_detach_a_palette() {
+        use multi_launcher::gui::theme::SystemAppearance;
+
+        let system = SystemAppearance::Light;
+        let mut draft = ThemeSettings::default();
+        draft.mode = ThemeMode::Light;
+        let scheme = effective_color_scheme(&draft, system);
+        let original = draft.clone();
+        set_color(&mut draft, scheme.clone(), ColorField::Text, scheme.text);
+        assert_eq!(draft, original);
+
+        save_as_palette(&mut draft, "Paper", system).unwrap();
+        let original = draft.clone();
+        set_color(&mut draft, scheme.clone(), ColorField::Text, scheme.text);
+        assert_eq!(draft, original);
+        let mut changed = scheme.text;
+        changed.a = changed.a.wrapping_add(1);
+        set_color(&mut draft, scheme, ColorField::Text, changed);
+        assert_eq!(draft.preferences.active_preset, None);
+        assert_eq!(draft.custom_scheme.text, changed);
+        assert_eq!(draft.named_presets["Paper"], original.named_presets["Paper"]);
+    }
+
+    #[::core::prelude::v1::test]
     fn curated_selection_keeps_existing_identity_and_avoids_name_collisions() {
         let preset = curated_presets()[0];
         let mut theme = ThemeSettings::default();
@@ -1841,6 +1957,82 @@ mod tests {
         assert_eq!(theme.preferences.active_preset.as_ref(), Some(&selected));
         assert_eq!(theme.preferences.typography_scale, 1.5);
         assert!(!select_curated(&mut theme, "unknown-palette"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn palette_save_as_and_update_preserve_independent_palette_settings() {
+        use multi_launcher::gui::theme::SystemAppearance;
+
+        let system = SystemAppearance::Light;
+        let mut draft = ThemeSettings::default();
+        draft.mode = ThemeMode::Light;
+        draft.preferences.typography_scale = 1.25;
+        let before = draft.clone();
+        assert!(save_as_palette(&mut draft, "  ", system).is_err());
+        assert_eq!(draft, before);
+        save_as_palette(&mut draft, "  Paper  ", system).unwrap();
+        assert_eq!(draft.preferences.active_preset.as_deref(), Some("Paper"));
+        assert_eq!(draft.named_presets["Paper"], ColorScheme::light());
+        assert_eq!(draft.named_preset_typography_scale("Paper"), 1.25);
+        let saved = draft.clone();
+        assert!(save_as_palette(&mut draft, "Paper", system).is_err());
+        assert_eq!(draft, saved);
+
+        // Editing a saved palette detaches the draft while retaining the update target.
+        set_scale(&mut draft, 1.5, system);
+        assert_eq!(draft.preferences.active_preset, None);
+        assert!(update_palette(&mut draft, Some("Paper"), system).unwrap());
+        assert_eq!(draft.preferences.active_preset.as_deref(), Some("Paper"));
+        assert_eq!(draft.named_preset_typography_scale("Paper"), 1.5);
+        assert_eq!(draft.named_presets["Paper"], ColorScheme::light());
+        let updated = draft.clone();
+        assert!(update_palette(&mut draft, None, system).is_err());
+        assert!(update_palette(&mut draft, Some("Missing"), system).is_err());
+        assert_eq!(draft, updated);
+    }
+
+    #[::core::prelude::v1::test]
+    fn unchanged_palette_update_keeps_the_detached_draft() {
+        use multi_launcher::gui::theme::SystemAppearance;
+
+        let system = SystemAppearance::Dark;
+        let mut draft = ThemeSettings::default();
+        save_as_palette(&mut draft, "Original", system).unwrap();
+        let scale = draft.preferences.typography_scale;
+        set_scale(&mut draft, 1.5, system);
+        set_scale(&mut draft, scale, system);
+        assert_eq!(draft.preferences.active_preset, None);
+        let detached = draft.clone();
+        assert!(!update_palette(&mut draft, Some("Original"), system).unwrap());
+        assert_eq!(draft, detached);
+    }
+
+    #[::core::prelude::v1::test]
+    fn legacy_palette_sizes_are_inherited_in_the_draft_without_dirtying_or_changing_the_baseline() {
+        use multi_launcher::gui::theme::SystemAppearance;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let path = path.to_str().unwrap();
+        let mut settings = Settings::default();
+        settings.theme.named_preset_typography_scales.clear();
+        settings.theme.preferences.typography_scale = 1.4;
+        std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let baseline = Settings::read_current(path).unwrap().theme;
+        let mut draft = editable_theme(&baseline);
+        assert!(baseline.named_preset_typography_scales.is_empty());
+        assert_eq!(draft.named_preset_typography_scale("dark"), 1.4);
+        assert_eq!(draft.named_preset_typography_scale("light"), 1.4);
+        assert!(preview_draft(Some(&baseline), Some(&draft)).is_none());
+
+        set_scale(&mut draft, 1.6, SystemAppearance::Light);
+        assert_eq!(draft.named_preset_typography_scale("dark"), 1.4);
+        assert_eq!(draft.named_preset_typography_scale("light"), 1.4);
+        assert!(preview_draft(Some(&baseline), Some(&draft)).is_some());
+        let saved = Settings::save_theme_checked(path, &baseline, &draft).unwrap();
+        assert_eq!(saved.named_preset_typography_scale("dark"), 1.4);
+        assert_eq!(saved.preferences.typography_scale, 1.6);
+        assert!(preview_draft(Some(&saved), Some(&editable_theme(&saved))).is_none());
     }
 
     #[::core::prelude::v1::test]

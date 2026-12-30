@@ -281,13 +281,10 @@ impl BetweenPresenter {
             .map(|s| (s.extra.fields.clone(), s.extra.schedule.clone())) else { return Empty.into_any_element(); };
         let mut body = div().flex().flex_col().gap_2().w_full().min_w_0()
             .child(Label::new("Schedule preview"))
-            .child(Label::new("Preview local-time occurrences without creating events."));
-        for (index, id, label) in [
-            (8, "studio-schedule-date", "First date"), (9, "studio-schedule-time", "First time"),
-            (10, "studio-schedule-zone", "Time zone"), (11, "studio-schedule-count", "Count (1–32)"),
-        ] {
-            body = body.child(input_row(&self.jump, cx, id, label, &self.extra.fields[index]));
-        }
+            .child(Label::new("Preview calendar-date occurrences only. This does not create alarms or recurring events."))
+            .child(self.extra_date_row(Mode::Schedule, 8, "studio-schedule-date", "First date", cx))
+            .child(self.extra_time_row(Mode::Schedule, 9, "studio-schedule-time", "First local time", cx))
+            .child(input_row(&self.jump, cx, "studio-schedule-zone", "Named zone", &self.extra.fields[10]));
         if let Ok(zones) = multi_launcher::date_arithmetic::search_time_zones(&fields[10], 5) {
             for zone in zones {
                 let name = zone.name().to_owned();
@@ -319,6 +316,7 @@ impl BetweenPresenter {
                     }));
                 }), cx));
         }
+        body = body.child(input_row(&self.jump, cx, "studio-schedule-count", "Occurrences (1–32)", &self.extra.fields[11]));
         match draft.occurrences(&fields) {
             Err(error) => body = body.child(Label::new(error).text_color(cx.theme().danger)),
             Ok(rows) => {

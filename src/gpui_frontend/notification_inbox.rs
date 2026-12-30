@@ -242,6 +242,7 @@ pub(super) struct InboxView {
     lifetime: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
     focus: FocusHandle,
+    presentation_focus: FocusHandle,
     jump: jump::Jump,
     _jump_observers: (Subscription, Subscription),
     root: WeakEntity<RootWindow>,
@@ -298,6 +299,7 @@ impl InboxView {
             lifetime,
             receipt,
             focus,
+            presentation_focus: cx.focus_handle(),
             jump: jump::Jump::new(controller),
             _jump_observers: jump_observers,
             root,
@@ -641,11 +643,12 @@ impl Render for InboxView {
                 move |view, _: &gpui_kit::base::input::Escape, window, cx| view.escape_popup(mount,window,cx)
             )))
             .child(div().flex().flex_shrink_0().gap_2()
-                .child(self.jump.button(Button::new("inbox-presentation").small()
+                .child(self.jump.fixed_button(Button::new("inbox-presentation").small()
+                    .debug_selector(|| "inbox-presentation".to_owned())
                     .label(if self.presentation.popout { "Dock" } else { "Pop Out" })
                     .disabled(self.presentation.rehosting || self.composing(cx))
                     .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(mount, window, cx))),
-                    "presentation", if self.presentation.popout { "Dock" } else { "Pop Out" }, !self.composing(cx), cx))
+                    "presentation", if self.presentation.popout { "Dock" } else { "Pop Out" }, &self.presentation_focus, cx))
                 .child(self.jump.button(
                 Button::new("inbox-close").small().label("Close").on_click(
                     move |_, window, app| {

@@ -62,7 +62,7 @@ fn project(query: &str, watched: Option<&dyn Plugin>) -> Vec<Action> {
         .map(|fav| {
             fav.search(query)
                 .into_iter()
-                .filter(|action| if removing { removal_label(action).is_some() } else { is_launchable(action) })
+                .filter(|action| if removing { removal_label(action).is_some() } else { is_supported(action) })
                 .collect()
         })
         .unwrap_or_default()
@@ -80,6 +80,23 @@ pub(super) fn removal_label(action: &Action) -> Option<String> {
 
 pub(super) fn is_launchable(action: &Action) -> bool {
     is_executable(action) || association(action).is_some()
+}
+
+pub(super) fn is_supported(action: &Action) -> bool {
+    is_launchable(action) || query_set(action, ActivationSource::Enter).is_some()
+}
+
+/// A saved Query Set only updates Search. Query Execute is never admitted here.
+pub(super) fn query_set(action: &Action, source: ActivationSource) -> Option<CommandOutcome> {
+    if action.desc != "Fav" || !action.action.starts_with("query:") {
+        return None;
+    }
+    let Command::Query(command @ QueryCommand::Set { .. }) = parse_action(action).ok()? else {
+        return None;
+    };
+    let outcome = handle_query(&command, source);
+    query_set_outcome_text(&outcome)?;
+    Some(outcome)
 }
 
 #[cfg(windows)]
@@ -205,7 +222,6 @@ impl AssociationOrigin {
     }
 }
 
-#[cfg(windows)]
 fn check_membership(action: &Action, path: &str) -> anyhow::Result<()> {
     let entries = multi_launcher::plugins::fav::load_favs(path)?;
     anyhow::ensure!(
@@ -215,6 +231,24 @@ fn check_membership(action: &Action, path: &str) -> anyhow::Result<()> {
         "Favorite changed or no longer exists"
     );
     Ok(())
+}
+
+/// Call off the UI thread with the captured Search origin's current predicate.
+/// The persisted entry and one-shot gate are checked before returning the outcome.
+pub(super) fn claim_query(
+    action: &Action,
+    source: ActivationSource,
+    path: &str,
+    gate: &external_launch::EffectGate,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<CommandOutcome> {
+    anyhow::ensure!(current(), "Favorite is no longer current");
+    let Some(outcome) = query_set(action, source) else {
+        anyhow::bail!("Favorite is not a supported Query Set");
+    };
+    check_membership(action, path)?;
+    anyhow::ensure!(gate.claim(&current) && current(), "Favorite is no longer current");
+    Ok(outcome)
 }
 
 pub(super) fn claim_association(
@@ -267,6 +301,77 @@ pub(super) fn checked_launch_with(
     _: impl FnOnce(&str, Option<&str>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("Favorite executables require Windows")
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::{claim_query, query_set, AssociationOrigin};
+    use super::super::{external_launch::EffectGate, ActivationSource, Action, QueryPolicy};
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+    fn favorite(command: &str, args: Option<&str>) -> Action {
+        Action {
+            label: "Saved".into(),
+            desc: "Fav".into(),
+            action: command.into(),
+            args: args.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn only_single_line_query_set_is_admitted_without_execution() {
+        let row = favorite("query:note search", Some(r#"{"query":"alpha"}"#));
+        let outcome = query_set(&row, ActivationSource::Enter).unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Set("note search alpha".into()));
+        assert!(outcome.activate_first_result.is_none());
+        assert!(query_set(&favorite("queryexec:note", None), ActivationSource::Enter).is_none());
+        assert!(query_set(&favorite("query:note\nother", None), ActivationSource::Enter).is_none());
+        let mut other = row;
+        other.desc = "Other".into();
+        assert!(query_set(&other, ActivationSource::Enter).is_none());
+    }
+
+    #[test]
+    fn query_claim_rechecks_exact_persisted_entry_current_origin_and_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("favorites.json");
+        let path = path.to_str().unwrap();
+        let row = favorite("query:note list", None);
+        let store = serde_json::json!([{ "label": "Saved", "action": "query:note list" }]);
+        std::fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+        let gate = EffectGate::default();
+        assert!(claim_query(&row, ActivationSource::Click, path, &gate, || false).is_err());
+        assert!(!gate.is_entered());
+        let mut changed = row.clone();
+        changed.args = Some("different".into());
+        assert!(claim_query(&changed, ActivationSource::Click, path, &gate, || true).is_err());
+        assert!(!gate.is_entered());
+        assert_eq!(claim_query(&row, ActivationSource::Click, path, &gate, || true).unwrap().query,
+            QueryPolicy::Set("note list".into()));
+        assert!(claim_query(&row, ActivationSource::Click, path, &gate, || true).is_err());
+        std::fs::write(path, "[]").unwrap();
+        assert!(claim_query(&row, ActivationSource::Click, path, &EffectGate::default(), || true).is_err());
+    }
+
+    #[test]
+    fn query_origin_retires_on_search_or_command_generation_change() {
+        let search = Arc::new(AtomicU64::new(5));
+        let command = Arc::new(AtomicU64::new(8));
+        let origin = AssociationOrigin {
+            index: 0,
+            generation: 5,
+            generation_signal: search.clone(),
+            command_epoch: 8,
+            command_signal: command.clone(),
+            favorites_version: multi_launcher::plugins::fav::fav_version(),
+        };
+        assert!(origin.presentation_current());
+        search.store(6, Ordering::Release);
+        assert!(!origin.presentation_current());
+        search.store(5, Ordering::Release);
+        command.store(9, Ordering::Release);
+        assert!(!origin.presentation_current());
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -459,6 +564,24 @@ mod tests {
             "https://example.test/search?q=Mixed%2FCase&next=%2f",
         );
         assert_list_and_filter(amber, cobalt);
+    }
+
+    #[test]
+    fn saved_query_projection_keeps_exact_provider_identity_and_excludes_execute() {
+        let timer = favorite("Parity Timer", "query:timer");
+        let xml = favorite("Parity XML", "query:xml");
+        let provider = Fixture(vec![timer.clone(), xml.clone(), favorite("Unsafe", "queryexec:timer")]);
+        let catalog = completion_catalog(Vec::new(), true, None);
+        for (query, expected) in [("fav list", vec![timer, xml.clone()]), ("fav XML", vec![xml])] {
+            let rows = project(query, Some(&provider)).into_iter()
+                .map(|action| ("favorites".into(), action)).collect();
+            let results = catalog.compose(query, rows, false);
+            assert_eq!(results.len(), expected.len());
+            for action in expected {
+                assert!(results.iter().any(|row| row.action == action
+                    && matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "favorites")));
+            }
+        }
     }
 
     fn assert_list_and_filter(amber: Action, cobalt: Action) {

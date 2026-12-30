@@ -301,6 +301,7 @@ pub(super) struct JsonMount {
     pub(super) jump: super::json_jump::JsonJump,
     pub(super) tree_search: Entity<InputState>,
     pub(super) tree_scroll: gpui_kit::UniformListScrollHandle,
+    pub(super) workspace_scroll: ScrollHandle,
     pub(super) focus: FocusHandle,
     resize: FocusHandle,
     return_focus: Option<FocusHandle>,
@@ -407,7 +408,7 @@ impl JsonMount {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(5, 12)
-                .placeholder("Enter JSON")
+                .placeholder("Paste or type JSON here")
         });
         let focus = cx.focus_handle();
         let tree_search = cx.new(|cx| InputState::new(window, cx).placeholder("Keys or values"));
@@ -446,6 +447,7 @@ impl JsonMount {
         let focus_subscription = cx.on_focus_out(&focus, window, move |this: &mut JsonWorkspace, _, _, cx| { if focus_receipt.is_current() { this.escape_waiting = false; if this.mount.jump.controller.retire() { cx.notify(); } } });
         let jump = super::json_jump::JsonJump::new(jump_controller, cx);
         Self { receipt, root_window, native, input, jump, tree_search, tree_scroll: gpui_kit::UniformListScrollHandle::default(),
+            workspace_scroll: ScrollHandle::new(),
             focus, resize: cx.focus_handle(), return_focus, return_scroll: Some(return_scroll), escape_waiting: false,
             _subscriptions: vec![subscription, focus_subscription, search_subscription] }
     }
@@ -1077,7 +1079,7 @@ impl Drop for JsonWorkspace {
 impl JsonWorkspace {
     #[inline(never)]
     fn render_source(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
-        let editor = Textarea::new(&self.input).aria_label("JSON text").tab_index(0).readonly(self.rehosting);
+        let editor = Textarea::new(&self.input).aria_label("JSON source").tab_index(0).readonly(self.rehosting);
         div()
             .flex()
             .flex_col()
@@ -1229,7 +1231,7 @@ impl Render for JsonWorkspace {
             .w_full()
             .when(self.popout && !self.tree_mode, |body| body.h_full())
             .when(self.popout && self.tree_mode, |body| body.min_h_full())
-            .when(!self.popout, |body| body.flex_1().min_h(px(0.0)).overflow_y_scroll())
+            .when(!self.popout, |body| body.flex_1().min_h(px(0.0)).overflow_y_scroll().track_scroll(&self.workspace_scroll))
             .flex()
             .flex_col()
             .gap_2()

@@ -136,6 +136,34 @@ enum ClipboardIntent {
 fn output_receipt_current(current: u64, expected: u64) -> bool {
     current == expected
 }
+fn format_feedback(mode: XmlFormatMode) -> &'static str {
+    match mode {
+        XmlFormatMode::Pretty => "Formatting current XML…",
+        XmlFormatMode::Minify => "Minifying current XML…",
+    }
+}
+fn format_complete_feedback(mode: XmlFormatMode) -> &'static str {
+    match mode {
+        XmlFormatMode::Pretty => "Formatted XML output is ready.",
+        XmlFormatMode::Minify => "Minified XML output is ready.",
+    }
+}
+fn workspace_feedback(feedback: Option<&str>, snapshot: Option<&XmlSessionSnapshot>) -> Option<String> {
+    if let Some(feedback) = feedback {
+        return Some(feedback.to_owned());
+    }
+    let snapshot = snapshot?;
+    match &snapshot.output {
+        XmlOutputStatus::Empty => None,
+        XmlOutputStatus::Pending(mode) => Some(format_feedback(*mode).into()),
+        XmlOutputStatus::Ready(_) => multi_launcher::xml_source::current_output(snapshot)
+            .map(|output| format_complete_feedback(output.mode).into()),
+        XmlOutputStatus::Failed(error) => Some(format!(
+            "XML output failed: {}",
+            multi_launcher::xml_source::xml_error_message(error)
+        )),
+    }
+}
 fn pump_needed(snapshot_pending: bool, tree_service_due: bool) -> bool {
     snapshot_pending || tree_service_due
 }
@@ -213,7 +241,7 @@ pub(super) struct XmlMount {
     pub(super) xpath_bindings: Vec<XPathBinding>,
     pub(super) xpath_scroll: gpui_kit::UniformListScrollHandle,
     pub(super) tree_scroll: gpui_kit::UniformListScrollHandle,
-    workspace_scroll: gpui_kit::ScrollHandle,
+    pub(super) workspace_scroll: gpui_kit::ScrollHandle,
     pub(super) tree_available: f32,
     pub(super) xpath_available: f32,
     pub(super) root_window: AnyWindowHandle,
@@ -295,7 +323,7 @@ impl XmlMount {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(5, 12)
-                .placeholder("Enter XML source")
+                .placeholder("Paste or type XML here")
         });
         let source_receipt = receipt.clone();
         let subscription = cx.subscribe(
@@ -2158,6 +2186,7 @@ impl XmlWorkspace {
             if let Err(error) = session.format(revision, mode) {
                 self.feedback = Some(format!("Could not format XML: {error:?}"));
             } else {
+                // The current session snapshot owns progress and completion.
                 self.feedback = None;
             }
         }
@@ -2415,6 +2444,22 @@ enum XmlTab {
 }
 
 impl XmlToolbarAction {
+    fn toolbar(source_epoch: u64, output_epoch: u64) -> [(Self, &'static str, &'static str); 10] {
+        use XmlToolbarAction::*;
+        [
+            (Open, "xml-open-file", "Open XML…"),
+            (Paste, "xml-paste", "Paste Clipboard"),
+            (CopySource, "xml-copy", "Copy Source"),
+            (Clear, "xml-clear", "Clear Source"),
+            (CopyOutput(output_epoch), "xml-copy-output", "Copy Output"),
+            (Format(XmlFormatMode::Pretty, source_epoch), "xml-format", "Format"),
+            (Format(XmlFormatMode::Minify, source_epoch), "xml-minify", "Minify"),
+            (ApplyOutput(output_epoch), "xml-apply-output", "Apply Output to Source"),
+            (SaveSource, "xml-save-source", "Save Source As…"),
+            (SaveOutput, "xml-save-output", "Save Output As…"),
+        ]
+    }
+
     fn role(self) -> JumpRole {
         match self {
             Self::Open => JumpRole::Open,
@@ -2447,38 +2492,33 @@ impl XmlWorkspace {
     }
 
     #[inline(never)]
-    fn render_host_controls(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
-        let rehost_mount = self.mount.clone();
-        let close_mount = self.mount.clone();
-        div()
-            .flex()
-            .when(self.schema_tab, |row| row.flex_shrink_0())
-            .gap_2()
-            .child(
-                self.host.jump.wrap_button(Button::new("xml-rehost")
-                    .track_focus(self.jump_button_focus(JumpRole::Host))
-                    .label(if self.popout { "Dock" } else { "Pop Out" })
-                    .disabled(!self.can_offer_rehost())
-                    .tab_stop(self.can_offer_rehost())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if rehost_mount.is_current() {
-                            view.request_inline_rehost(!view.popout, window, cx);
-                        }
-                    })), JumpRole::Host, draft.clone(), cx),
-            )
-            .child(
-                self.host.jump.wrap_button(Button::new("xml-close")
-                    .track_focus(self.jump_button_focus(JumpRole::Close))
-                    .label("Close")
-                    .disabled(self.native_close_blocked())
-                    .tab_stop(!self.native_close_blocked())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if close_mount.is_current() && view.open && !view.admission.is_fenced() {
-                            view.close(window, cx);
-                        }
-                    })), JumpRole::Close, draft.clone(), cx),
-            )
-            .into_any_element()
+    fn render_rehost_button(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount.clone();
+        self.host.jump.wrap_button(Button::new("xml-rehost")
+            .track_focus(self.jump_button_focus(JumpRole::Host))
+            .label(if self.popout { "Dock" } else { "Pop Out" })
+            .disabled(!self.can_offer_rehost())
+            .tab_stop(self.can_offer_rehost())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() {
+                    view.request_inline_rehost(!view.popout, window, cx);
+                }
+            })), JumpRole::Host, draft, cx)
+    }
+
+    #[inline(never)]
+    fn render_close_button(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount.clone();
+        self.host.jump.wrap_button(Button::new("xml-close")
+            .track_focus(self.jump_button_focus(JumpRole::Close))
+            .label("Close")
+            .disabled(self.native_close_blocked())
+            .tab_stop(!self.native_close_blocked())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && view.open && !view.admission.is_fenced() {
+                    view.close(window, cx);
+                }
+            })), JumpRole::Close, draft, cx)
     }
 
     #[inline(never)]
@@ -2488,30 +2528,19 @@ impl XmlWorkspace {
         jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use XmlToolbarAction::*;
-
         let source_epoch = self.epoch.load(Ordering::Acquire);
         let output_epoch = self.output_epoch.load(Ordering::Acquire);
-        let actions = [
-            (Open, "xml-open-file", "Open XML…"),
-            (Paste, "xml-paste", "Paste Clipboard"),
-            (CopySource, "xml-copy", "Copy Source"),
-            (Clear, "xml-clear", "Clear Source"),
-            (CopyOutput(output_epoch), "xml-copy-output", "Copy Output"),
-            (Format(XmlFormatMode::Pretty, source_epoch), "xml-format", "Format"),
-            (Format(XmlFormatMode::Minify, source_epoch), "xml-minify", "Minify"),
-            (ApplyOutput(output_epoch), "xml-apply-output", "Apply Output to Source"),
-            (SaveSource, "xml-save-source", "Save Source As…"),
-            (SaveOutput, "xml-save-output", "Save Output As…"),
-        ];
+        let actions = XmlToolbarAction::toolbar(source_epoch, output_epoch);
         div()
             .flex()
             .flex_wrap()
             .when(self.schema_tab, |row| row.flex_shrink_0())
             .gap_2()
+            .child(self.render_rehost_button(jump_draft.clone(), cx))
             .children(actions.into_iter().map(|(action, id, label)| {
                 self.render_action_button(action, id, label, action.role().allowed(scope), jump_draft.clone(), cx)
             }))
+            .child(self.render_close_button(jump_draft, cx))
             .into_any_element()
     }
 
@@ -2838,7 +2867,7 @@ impl Render for XmlWorkspace {
         });
         let escape_mount = self.mount.clone();
         let snapshot = self.current_snapshot();
-        let host_controls = self.render_host_controls(jump_draft.clone(), cx);
+        let feedback = workspace_feedback(self.feedback.as_deref(), snapshot.as_deref());
         let actions = self.render_actions(scope, jump_draft.clone(), cx);
         let tabs = self.render_tabs(jump_draft.clone(), cx);
         let content = self.render_content(snapshot.as_deref(), jump_draft, cx);
@@ -2917,14 +2946,17 @@ impl Render for XmlWorkspace {
             .flex_col()
             .gap_2()
             .when(!self.popout, |body| {
-                body.flex_1().min_h(px(0.)).overflow_y_scroll().p_2()
+                body.flex_1().min_h(px(0.)).overflow_y_scroll().track_scroll(&self.workspace_scroll).p_2()
             })
-            .when(self.tree_tab || self.xpath_tab, |body| {
+            .when(self.popout && (self.tree_tab || self.xpath_tab), |body| {
                 body.overflow_y_scroll().track_scroll(&self.workspace_scroll)
-                    .when(!self.popout, |body| body.pb(px(8.)))
             })
-            .child(host_controls)
+            .when(!self.popout && (self.tree_tab || self.xpath_tab), |body| body.pb(px(8.)))
             .child(actions)
+            .children(feedback.map(|text| {
+                div().id("xml-feedback").role(Role::Status).aria_label(text.clone())
+                    .min_w(px(0.)).whitespace_normal().text_sm().child(text)
+            }))
             .children(snapshot.as_deref().and_then(multi_launcher::xml_source::current_output)
                 .and_then(|output| output_limit_warning(output.text.len()))
                 .map(|warning| div().id("xml-output-limit").role(Role::Status)
@@ -2947,7 +2979,6 @@ impl Render for XmlWorkspace {
             })
             .children(save_review)
             .children(jump_publisher)
-            .children(self.feedback.as_ref().map(|text| Label::new(text.clone())))
             .children(
                 self.geometry_error
                     .as_ref()
@@ -3179,6 +3210,40 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xml_toolbar_actions_follow_host_and_precede_close_in_jump_order() {
+        use super::{JumpRole, XmlToolbarAction};
+        let actions = XmlToolbarAction::toolbar(12, 34);
+        let roles: Vec<_> = std::iter::once(JumpRole::Host)
+            .chain(actions.into_iter().map(|(action, _, _)| action.role()))
+            .chain(std::iter::once(JumpRole::Close))
+            .map(|role| role as usize)
+            .collect();
+        assert_eq!(roles, (0..=JumpRole::Close as usize).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn xml_format_feedback_follows_completion_and_preserves_newer_messages() {
+        use super::{XmlFormatMode, XmlOutputStatus, XmlSessionSnapshot, format_complete_feedback,
+            format_feedback, workspace_feedback};
+        use multi_launcher::xml_toolkit_engine::XmlEngineError;
+        assert_eq!(format_feedback(XmlFormatMode::Pretty), "Formatting current XML…");
+        assert_eq!(format_feedback(XmlFormatMode::Minify), "Minifying current XML…");
+        assert_eq!(format_complete_feedback(XmlFormatMode::Pretty), "Formatted XML output is ready.");
+        assert_eq!(format_complete_feedback(XmlFormatMode::Minify), "Minified XML output is ready.");
+        let mut snapshot = XmlSessionSnapshot::default();
+        assert_eq!(workspace_feedback(None, Some(&snapshot)), None);
+        snapshot.output = XmlOutputStatus::Pending(XmlFormatMode::Pretty);
+        assert_eq!(workspace_feedback(None, Some(&snapshot)).as_deref(), Some("Formatting current XML…"));
+        assert_eq!(workspace_feedback(Some("Copied current XML output."), Some(&snapshot)).as_deref(),
+            Some("Copied current XML output."));
+        snapshot.output = XmlOutputStatus::Failed(XmlEngineError::XPath("format failed".into()));
+        assert!(workspace_feedback(None, Some(&snapshot)).unwrap().contains("format failed"));
+        assert_eq!(workspace_feedback(Some("Saved XML file."), Some(&snapshot)).as_deref(),
+            Some("Saved XML file."));
+        snapshot.output = XmlOutputStatus::Empty;
+        assert_eq!(workspace_feedback(None, Some(&snapshot)), None);
+    }
     use super::super::utility_mount::MountOwner;
     use super::{
         clipboard_receipt_current, output_receipt_current, provider_is_current, pump_needed,

@@ -12,7 +12,7 @@ pub(super) struct Scope {
     pub blocked: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Target {
     Source,
     Filter,
@@ -74,21 +74,21 @@ impl TableJump {
         order: u64, app: &App,
     ) -> AnyElement {
         let Some(draft) = self.draft.clone() else { return element.into_any_element(); };
-        if self.scope.is_some_and(|scope| !allowed_in_scope(scope, target)) {
+        if self.scope.is_some_and(|scope| !allowed_in_scope(scope, target.clone())) {
             return element.into_any_element();
         }
-        self.targets.borrow_mut().insert(self.core.id(name.clone()), target);
         let kind = match target {
             Target::Source | Target::Filter => TargetKind::TextEntry,
             Target::Delimiter | Target::Width | Target::Close | Target::Action(_) => TargetKind::Button,
         };
+        self.targets.borrow_mut().insert(self.core.id(name.clone()), target);
         self.core.wrap(element, name, label, kind, order, Some(draft), app)
     }
 
     pub fn wrap_source<E: IntoElement>(&self, element: E, app: &App) -> AnyElement {
         let Some(draft) = self.draft.clone() else { return element.into_any_element(); };
         let target = Target::Source;
-        if self.scope.is_some_and(|scope| !allowed_in_scope(scope, target)) {
+        if self.scope.is_some_and(|scope| !allowed_in_scope(scope, target.clone())) {
             return element.into_any_element();
         }
         let name = "source".to_owned();
@@ -98,7 +98,7 @@ impl TableJump {
 
     pub fn target(&self, id: &TargetId) -> Option<Target> {
         if !matches!(id.semantic(), SemanticTargetId::Named(_)) { return None; }
-        self.targets.borrow().get(id).copied()
+        self.targets.borrow().get(id).cloned()
     }
 }
 

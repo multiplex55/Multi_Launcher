@@ -352,6 +352,7 @@ impl PreviewFrame {
             self.title(cx),
             self.body(cx),
         )
+        .key_context("FileSearchPreviewPane")
         .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
         .on_mouse_down(
             MouseButton::Left,

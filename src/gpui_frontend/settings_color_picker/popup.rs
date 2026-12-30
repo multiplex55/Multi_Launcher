@@ -246,6 +246,11 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
         self.color_picker().hsv.a >= 0.
     }
 
+    // Some hosts store straight RGBA and cannot represent additive colors.
+    fn blending_visible(&self) -> bool {
+        true
+    }
+
     fn pick(
         &mut self,
         control: Control,
@@ -391,6 +396,7 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                 )
                 .children(
                     self.numeric_channels()
+                        .filter(|_| self.blending_visible())
                         .map(|row| row.blending_row(side, !self.alpha_visible(), cx)),
                 )
                 .child(self.control(Control::Plane, side, color, cx))

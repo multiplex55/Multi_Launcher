@@ -2,32 +2,6 @@ use super::*;
 use multi_launcher::launcher::jump_mode::TargetKind;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-// Dialog lifetime belongs to Kit. The dispatcher holds only weak, per-window routes.
-#[derive(Default)]
-struct Routes(HashMap<gpui_kit::WindowId, WeakEntity<Templates>>);
-impl gpui_kit::Global for Routes {}
-
-pub(super) fn register(view: &Entity<Templates>, window: &Window, cx: &mut App) {
-    let routes = &mut cx.default_global::<Routes>().0;
-    routes.retain(|_, weak| weak.upgrade().is_some());
-    routes.insert(window.window_handle().window_id(), view.downgrade());
-}
-
-pub(in crate::gpui_frontend) fn dispatch(
-    receipt: PhysicalKeydown,
-    window: &mut Window,
-    app: &mut App,
-) -> bool {
-    let Some(view) = app
-        .try_global::<Routes>()
-        .and_then(|routes| routes.0.get(&window.window_handle().window_id()))
-        .and_then(|weak| weak.upgrade())
-    else {
-        return false;
-    };
-    view.update(app, |view, cx| view.jump_key(receipt, window, cx))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Role {
     New,
@@ -41,6 +15,37 @@ pub(super) enum Role {
     Clear,
     Confirm,
     Cancel,
+}
+
+impl Role {
+    fn row(self) -> Option<usize> {
+        match self {
+            Self::Select(index) | Self::Open(index) | Self::Delete(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn at_row(self, index: usize) -> Option<Self> {
+        match self {
+            Self::Select(_) => Some(Self::Select(index)),
+            Self::Open(_) => Some(Self::Open(index)),
+            Self::Delete(_) => Some(Self::Delete(index)),
+            _ => None,
+        }
+    }
+}
+
+fn row_destination(role: Role, key: &str, rows: usize) -> Option<Role> {
+    let index = role.row()?;
+    if index >= rows { return None; }
+    let next = match key {
+        "up" => index.saturating_sub(1),
+        "down" => index.saturating_add(1).min(rows - 1),
+        "home" => 0,
+        "end" => rows - 1,
+        _ => return None,
+    };
+    role.at_row(next)
 }
 
 fn roles(rows: usize, review: bool) -> Vec<Role> {
@@ -72,12 +77,17 @@ pub(super) struct Jump {
     pub(super) cancel: FocusHandle,
     pub(super) scroll: ScrollHandle,
     handles: HashMap<Role, (u64, FocusHandle)>,
+    row_observers: HashMap<Role, Subscription>,
     scope: Option<Scope>,
     draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
     _blur: Subscription,
 }
 
 impl Jump {
+    pub(super) fn fresh_controller(&self) -> JumpModeController {
+        self.core.controller.fresh()
+    }
+
     pub(super) fn new(
         controller: JumpModeController,
         window: &mut Window,
@@ -95,6 +105,7 @@ impl Jump {
             cancel: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             handles: HashMap::new(),
+            row_observers: HashMap::new(),
             scope: None,
             draft: None,
             _blur: blur,
@@ -136,6 +147,34 @@ impl Jump {
             cx,
         )
     }
+
+    pub(super) fn focus_role(&self, role: Role, window: &mut Window, cx: &mut Context<Templates>) -> bool {
+        let Some((_, focus)) = self.handles.get(&role) else { return false; };
+        if let Some(index) = role.row() {
+            self.scroll.scroll_to_item(index);
+        }
+        focus.focus(window, cx);
+        true
+    }
+
+    pub(super) fn navigate_rows(
+        &self,
+        key: &str,
+        rows: usize,
+        window: &mut Window,
+        cx: &mut Context<Templates>,
+    ) -> bool {
+        let target = self.handles.iter().find_map(|(role, (_, focus))| {
+            focus.is_focused(window).then(|| row_destination(*role, key, rows)).flatten()
+        });
+        target.is_some_and(|role| self.focus_role(role, window, cx))
+    }
+
+    pub(super) fn button_focused(&self, window: &Window) -> bool {
+        self.handles.iter().any(|(role, (_, focus))| {
+            !matches!(role, Role::Name | Role::Content) && focus.is_focused(window)
+        })
+    }
 }
 
 impl Templates {
@@ -164,13 +203,14 @@ impl Templates {
             offset: self.jump.scroll.offset().y,
         })
     }
-    pub(super) fn begin_jump(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn begin_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let scope = self.scope(cx);
         if self.jump.scope != scope {
             self.jump.invalidate();
             self.jump.scope = scope;
         }
         let mut previous = std::mem::take(&mut self.jump.handles);
+        let mut observers = std::mem::take(&mut self.jump.row_observers);
         for (i, role) in roles(self.names.len(), self.review.is_some())
             .into_iter()
             .enumerate()
@@ -184,6 +224,24 @@ impl Templates {
                     .map(|(_, focus)| focus)
                     .unwrap_or_else(|| cx.focus_handle()),
             };
+            if let Some(index) = role.row() {
+                let observer = observers.remove(&role).unwrap_or_else(|| {
+                    cx.on_focus(&focus, window, move |view, _, cx| {
+                        if view.review.is_some() || view.pending { return; }
+                        let scroll = &view.jump.scroll;
+                        if let Some(row) = scroll.bounds_for_item(index) {
+                            let row = row + scroll.offset();
+                            let viewport = scroll.bounds();
+                            if row.top() < viewport.top() || row.bottom() > viewport.bottom() {
+                                scroll.scroll_to_item(index);
+                                view.jump.invalidate();
+                                cx.notify();
+                            }
+                        }
+                    })
+                });
+                self.jump.row_observers.insert(role, observer);
+            }
             self.jump.handles.insert(role, (i as u64, focus));
         }
         self.jump.scope.as_ref()?;
@@ -215,7 +273,7 @@ impl Templates {
                 }),
         )
     }
-    fn jump_key(
+    pub(in crate::gpui_frontend) fn handle_templates_jump(
         &mut self,
         receipt: PhysicalKeydown,
         window: &mut Window,
@@ -230,12 +288,12 @@ impl Templates {
             .request_revision
             .load(Ordering::Acquire);
         if !self.jump.focus.contains_focused(window, cx)
-            || !window.has_active_dialog(cx)
+            || window.has_active_dialog(cx)
             || window.has_active_prompt()
             || context_stack_has_primary(&window.context_stack(), "PopupMenu")
             || !self.origin.current(revision)
             || !scoped_jump::host_matches(
-                Some(self.origin.native),
+                self.origin.native,
                 true,
                 self.origin.popout || self.origin.visibility.visible.load(Ordering::Acquire),
                 window.is_window_active(),
@@ -291,6 +349,26 @@ impl Templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn template_rows_navigate_without_changing_the_focused_action() {
+        use Role::*;
+        for (first, second, last) in [
+            (Select(0), Select(1), Select(2)),
+            (Open(0), Open(1), Open(2)),
+            (Delete(0), Delete(1), Delete(2)),
+        ] {
+            assert_eq!(row_destination(first, "up", 3), Some(first));
+            assert_eq!(row_destination(first, "down", 3), Some(second));
+            assert_eq!(row_destination(second, "end", 3), Some(last));
+            assert_eq!(row_destination(last, "down", 3), Some(last));
+            assert_eq!(row_destination(last, "home", 3), Some(first));
+            assert_eq!(row_destination(first, "down", 0), None);
+        }
+        assert_eq!(row_destination(Name, "up", 3), None);
+        assert_eq!(row_destination(Select(3), "up", 3), None);
+        assert_eq!(row_destination(Select(0), "left", 3), None);
+    }
 
     #[::core::prelude::v1::test]
     fn note_templates_jump_clipped_rows_and_review_focus_only() {

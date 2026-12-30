@@ -99,8 +99,7 @@ impl TimerView {
         let close = self.mount.clone();
         let preview = self.mount.clone();
         let selected_sound = self.sound;
-        let rehost_mount = self.mount.clone();
-        let rehost_click_mount = rehost_mount.clone();
+        let rehost_click_mount = self.mount.clone();
         let rehost_source_popout = self.host_popout;
         let current_text = inputs.duration.read(cx).value().to_string();
         let picker_disabled = disabled || !scope.picker_enabled;
@@ -137,17 +136,6 @@ impl TimerView {
                 "Pop Out"
             })
             .disabled(disabled)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, _, window, cx| {
-                    if rehost_mount.is_current()
-                        && rehost_mount.matches(&view.mount)
-                        && view.host_popout == rehost_source_popout
-                    {
-                        view.requested_focus = Some(view.focus_target(window, cx));
-                    }
-                }),
-            )
             .on_click(cx.listener(move |view, _, window, cx| {
                 if rehost_click_mount.is_current()
                     && rehost_click_mount.matches(&view.mount)

@@ -1276,6 +1276,18 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        // Incremental updates can reference an unchanged node. Never log its
+        // name or value, which may contain private editor contents.
+        if log::log_enabled!(target: "gpui_windows::a11y_focus", log::Level::Trace) {
+            let focused = tree_update.nodes.iter().find(|(id, _)| *id == tree_update.focus);
+            log::trace!(
+                target: "gpui_windows::a11y_focus",
+                "focus={:?} role={:?} bounds={:?}",
+                tree_update.focus,
+                focused.map(|(_, node)| node.role()),
+                focused.and_then(|(_, node)| node.bounds()),
+            );
+        }
         let events = {
             let mut a11y = self.state.a11y.borrow_mut();
             a11y.as_mut()

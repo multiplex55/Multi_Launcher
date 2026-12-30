@@ -7,6 +7,7 @@ use multi_launcher::table_utility::{
     DelimiterChoice, EffectiveSortMode, RowWidthPolicy, TableDelimiter, TableDocumentId,
     TableFileParseOptions, TableJsonShape, TableResourceError, TableResourcePolicy, TableRowId, TableSort,
     TableSortDirection, TableUtilityProfile, TableViewId, TableWarning, bounded_cell_preview,
+    TableFileProjectedPage, TableFileRowId, TableResourceOwned, TABLE_FILE_PAGE_MAX_ROWS,
 };
 use multi_launcher::table_utility_session::{
     TableExportKind, TableExportOperation, TableExportPayload, TableParseState,
@@ -51,6 +52,7 @@ pub(super) struct TableUtilityView {
     active_picker: Option<u64>,
     file_history: Vec<u64>,
     file_history_basis: Option<(TableSourceRevision, TableViewRevision)>,
+    pending_file_navigation: Option<(FilePageMove, u64, u64)>,
     include_headers: bool,
     json_shape: TableJsonShape,
 }
@@ -65,6 +67,8 @@ struct Editors {
     width: Option<Entity<SelectState<Vec<Setting>>>>,
     _subscriptions: Vec<Subscription>,
 }
+
+const SOURCE_PREVIEW_CHARS: usize = 2_048;
 
 #[derive(Clone, Copy, Default)]
 struct TransferBlockers {
@@ -163,7 +167,7 @@ impl Basis {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Action {
     Header(bool),
     Parse,
@@ -171,8 +175,8 @@ pub(super) enum Action {
     Sort(usize),
     Column(usize, bool),
     Row(TableRowId, bool),
-    FilePage(u64),
-    FileRow(multi_launcher::table_utility::TableFileRowId, bool),
+    FilePage(FilePageMove),
+    FileRow(FilePageIdentity, TableFileRowId, bool),
     Paste,
     OpenFile(bool),
     SaveJson,
@@ -181,6 +185,30 @@ pub(super) enum Action {
     CopyPreviousCsv,
     Headers(bool),
     JsonShape(TableJsonShape),
+}
+
+#[derive(Clone)]
+pub(super) struct FilePageIdentity(TableResourceOwned<TableFileProjectedPage>);
+
+impl FilePageIdentity {
+    fn current(&self, snapshot: &TableSessionSnapshot, row: TableFileRowId) -> bool {
+        !snapshot.file_page_pending
+            && snapshot.file_page.as_ref().is_some_and(|page| {
+                self.0.ptr_eq(page)
+                    && snapshot.accepted_source.as_ref().and_then(|source| source.file_source())
+                        .is_some_and(|source| source.id() == page.source_id())
+                    && page.source_id() == row.source()
+                    && page.rows().iter().any(|entry| entry.id() == row)
+            })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilePageMove {
+    First,
+    Previous,
+    Next,
+    Last,
 }
 
 impl TableUtilityView {
@@ -435,6 +463,7 @@ impl TableUtilityView {
             active_picker: None,
             file_history: Vec::new(),
             file_history_basis: None,
+            pending_file_navigation: None,
             include_headers: false,
             json_shape: TableJsonShape::Auto,
         }
@@ -501,8 +530,32 @@ impl TableUtilityView {
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
         {
-            e.source.focus_handle(cx).focus(window, cx);
+            if source_editor_visible(&self.session.snapshot()) {
+                e.source.focus_handle(cx).focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
         }
+    }
+
+    fn handoff_source_focus(
+        &self, presentation: Presentation, replacing_with_large_file: bool,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(editors) = &self.editors else { return; };
+        if !self.current(presentation, window, cx)
+            || self.active_picker.is_some() || self.picker.is_some()
+            || !source_focus_handoff_required(
+                source_editor_visible(&self.session.snapshot()) && !replacing_with_large_file,
+                editors.source.focus_handle(cx).is_focused(window),
+                self.composing(cx),
+            )
+        {
+            return;
+        }
+        // The source can disappear after a file scan or a large text load.
+        // Keep focus in this host so Escape and Jump still reach its frame.
+        self.focus.focus(window, cx);
     }
 
     // Only event delivery may read the root. Opening, focusing and rendering can
@@ -771,17 +824,26 @@ impl TableUtilityView {
             Action::Diagnostics => self.diagnostics = !self.diagnostics,
             Action::Column(index, selected) => self.session.set_column_selected(index, selected),
             Action::Row(id, selected) => self.session.set_row_selected(id, selected),
-            Action::FileRow(id, selected) => self.session.set_file_row_selected(id, selected),
-            Action::FilePage(start) => {
+            Action::FileRow(page, id, selected) => {
+                if page.current(&self.session.snapshot(), id) {
+                    self.session.set_file_row_selected(id, selected);
+                }
+            }
+            Action::FilePage(direction) => {
                 let snapshot = self.session.snapshot();
-                if let Some(page) = snapshot.file_page.as_ref() {
-                    let previous = self.file_history.last().copied();
+                if let Some(page) = snapshot.file_page.as_ref()
+                    && let Some(source) = snapshot.accepted_source.as_ref().and_then(|source| source.file_source())
+                    && !snapshot.file_page_pending
+                    && page.source_id() == source.id()
+                {
                     let current = page.start_row();
-                    if !snapshot.file_page_pending && (start == page.next_row() || previous == Some(start)) {
+                    if let Some(start) = file_page_target(
+                        direction, current, page.next_row(), source.row_count(), &self.file_history,
+                    ) {
                         match self.session.request_file_page(start) {
                             Ok(()) => {
-                                record_file_page_navigation(&mut self.file_history, current, start);
                                 let snapshot = self.session.snapshot();
+                                self.pending_file_navigation = Some((direction, current, start));
                                 self.file_history_basis = Some((snapshot.source_revision, snapshot.view_revision));
                             },
                             Err(message) => self.session.set_message(message),
@@ -825,7 +887,13 @@ impl TableUtilityView {
         let history_basis = (snapshot.source_revision, snapshot.view_revision);
         if self.file_history_basis != Some(history_basis) {
             self.file_history.clear();
+            self.pending_file_navigation = None;
             self.file_history_basis = Some(history_basis);
+        } else if !snapshot.file_page_pending
+            && let Some((direction, current, requested)) = self.pending_file_navigation.take()
+            && snapshot.file_page.as_ref().is_some_and(|page| page.start_row() == requested)
+        {
+            record_file_page_navigation(&mut self.file_history, direction, current, requested);
         }
     }
 
@@ -871,8 +939,10 @@ impl TableUtilityView {
                         view.editors.as_ref().map(|editors| &editors.receipt), view.admission.is_fenced())
                     && let Some(path) = selected {
                     if let Some(large) = large {
-                        if let Err(message) = request_open_file(&mut view.session, view.profile, path, large) {
-                            view.session.set_message(message);
+                        match request_open_file(&mut view.session, view.profile, path, large) {
+                            Ok(()) if large => view.handoff_source_focus(basis.presentation, true, window, cx),
+                            Ok(()) => {}
+                            Err(message) => view.session.set_message(message),
                         }
                     } else if view.json_shape == shape {
                         match view.session.request_export(TableExportKind::Json(shape), false) {
@@ -1000,12 +1070,13 @@ impl TableUtilityView {
         let ready = snapshot.can_export() && self.active_picker.is_none() && self.pending_copy.is_none() && self.pending_save.is_none() && !self.saving && self.pending_overwrite.is_none() && self.picker.is_none();
         let mut controls = div().flex().flex_wrap().items_center().gap_2();
         let button = |id: &'static str, label: &'static str, enabled: bool, action: Action| {
+            let click_action = action.clone();
             let element = Button::new(id)
                 .small()
                 .label(label)
                 .disabled(!enabled || self.admission.is_fenced())
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.apply(basis, action, window, cx);
+                    view.apply(basis, click_action.clone(), window, cx);
                 }));
             if enabled && !self.admission.is_fenced() {
                 self.jump_action(element, id.into(), label, action, cx)
@@ -1119,11 +1190,32 @@ fn accepted_file_details(snapshot: &TableSessionSnapshot) -> Option<(String, Opt
     ))
 }
 
-fn record_file_page_navigation(history: &mut Vec<u64>, current: u64, requested: u64) {
-    if history.last().copied() == Some(requested) {
-        history.pop();
-    } else {
-        history.push(current);
+fn file_page_target(
+    direction: FilePageMove, start: u64, next: u64, total: u64, history: &[u64],
+) -> Option<u64> {
+    let page_rows = TABLE_FILE_PAGE_MAX_ROWS as u64;
+    let last = total.saturating_sub(1) / page_rows * page_rows;
+    match direction {
+        FilePageMove::First if start > 0 => Some(0),
+        FilePageMove::Previous if start > 0 => Some(
+            history.last().copied().filter(|&previous| previous < start)
+                .unwrap_or_else(|| start.saturating_sub(page_rows)),
+        ),
+        FilePageMove::Next if next > start && next < total => Some(next),
+        FilePageMove::Last if next > start && next < total => {
+            Some(if last > start { last } else { total.saturating_sub(1) })
+        }
+        _ => None,
+    }
+}
+
+fn record_file_page_navigation(history: &mut Vec<u64>, direction: FilePageMove, current: u64, requested: u64) {
+    match direction {
+        FilePageMove::Next => history.push(current),
+        FilePageMove::Previous if history.last().copied() == Some(requested) => {
+            history.pop();
+        }
+        FilePageMove::First | FilePageMove::Previous | FilePageMove::Last => history.clear(),
     }
 }
 
@@ -1241,11 +1333,27 @@ fn check(
     checked: bool,
     action: impl Fn(bool) -> Action + 'static,
 ) -> AnyElement {
+    check_enabled(owner, jump, app, basis, id, label, checked, true, action)
+}
+
+fn check_enabled(
+    owner: WeakEntity<TableUtilityView>,
+    jump: &super::table_jump::TableJump,
+    app: &App,
+    basis: Basis,
+    id: String,
+    label: String,
+    checked: bool,
+    enabled: bool,
+    action: impl Fn(bool) -> Action + 'static,
+) -> AnyElement {
     let target = action(!checked);
     let element = Checkbox::new(SharedString::from(id.clone()))
         .checked(checked)
+        .disabled(!enabled)
         .accessibility_label(label.clone())
         .on_change(move |state, _, window, app| {
+            if !enabled { return; }
             let _ = owner.update(app, |view, cx| {
                 view.apply(basis, action(state == CheckboxState::Checked), window, cx);
             });
@@ -1256,9 +1364,12 @@ fn check(
                 .size(px(16.))
                 .border_1()
                 .child(if checked { "✓" } else { "" }),
-        )
-        ;
-    jump.wrap(element, id, &label, super::table_jump::Target::Action(target), 200, app)
+        );
+    if enabled {
+        jump.wrap(element, id, &label, super::table_jump::Target::Action(target), 200, app)
+    } else {
+        element.into_any_element()
+    }
 }
 
 impl TableUtilityView {
@@ -1406,6 +1517,10 @@ impl TableUtilityView {
         if let Some(progress) = &s.file_scan_progress {
             let preview = progress.preview().as_ref();
             return panel.child("Large file source is read-only. Only bounded preview rows and the current result page are retained.")
+                .child(format!(
+                    "Large-file validation: {} records checked; {} columns currently identified. The preview is provisional until validation completes.",
+                    progress.validated_rows(), progress.schema_columns(),
+                ))
                 .children(preview.rows().iter().take(3).map(|row| {
                     let cells = preview.source_columns().iter().map(|&column|
                         row.cell_for_source_column(preview, column).unwrap_or(""));
@@ -1420,7 +1535,14 @@ impl TableUtilityView {
         }
         let panel = panel.child("Source (UTF-8; parsing is explicit)");
         if !s.source_is_editable() {
-            return panel.child(format!("{} bytes retained. Use Paste Text to replace this source.", s.source.len()))
+            return panel.child(format!(
+                "{} bytes retained; inline editing is limited to {} bytes and {} lines. Use Paste Text or Open File to replace it.",
+                s.source.len(), multi_launcher::table_utility_session::TABLE_INLINE_EDIT_MAX_BYTES,
+                multi_launcher::table_utility_session::TABLE_INLINE_EDIT_MAX_LINES,
+            ))
+                .child(div().id("table-large-source-preview").max_h(px(112.)).overflow_scroll()
+                    .font_family("Consolas").whitespace_normal()
+                    .child(bounded_cell_preview(&s.source, SOURCE_PREVIEW_CHARS)))
                 .into_any_element();
         }
         let locked = s.reading_source || self.admission.is_fenced();
@@ -1434,19 +1556,41 @@ impl TableUtilityView {
         if let Some(source) = s.accepted_source.as_ref().and_then(|source| source.file_source()) {
             let mut body = div().flex().flex_col().gap_1();
             let Some(page) = s.file_page.as_ref() else { return body.child("Loading file page…").into_any_element(); };
+            if page.source_id() != source.id() {
+                return body.child("The displayed page belongs to an older source and is being replaced.").into_any_element();
+            }
             let start = page.start_row();
             let next = page.next_row();
-            let previous = self.file_history.last().copied();
-            let previous_button = Button::new("table-file-prev").small().label("Previous").disabled(previous.is_none() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| if let Some(previous) = previous { view.apply(basis, Action::FilePage(previous), window, cx) }));
-            let next_button = Button::new("table-file-next").small().label("Next").disabled(next >= source.row_count() || s.file_page_pending).on_click(cx.listener(move |view, _, window, cx| view.apply(basis, Action::FilePage(next), window, cx)));
-            let navigation = div().flex().gap_2()
-                .child(if let Some(previous) = previous.filter(|_| !s.file_page_pending) {
-                    self.jump_action(previous_button, "file-prev".into(), "Previous page", Action::FilePage(previous), cx)
-                } else { previous_button.into_any_element() })
-                .child(if next < source.row_count() && !s.file_page_pending {
-                    self.jump_action(next_button, "file-next".into(), "Next page", Action::FilePage(next), cx)
-                } else { next_button.into_any_element() });
+            let selected = s.file_row_selection.as_ref().map_or(0, |selection| selection.selected_count());
+            body = body.child(format!(
+                "{} validated rows · {} selected · {} columns · {} bytes",
+                source.row_count(), selected, source.column_count(), source.byte_count(),
+            )).child("File-backed browsing keeps one bounded result page.");
+            let mut navigation = div().flex().gap_2();
+            for (direction, name, label) in [
+                (FilePageMove::First, "file-first", "First"),
+                (FilePageMove::Previous, "file-prev", "Previous page"),
+                (FilePageMove::Next, "file-next", "Next page"),
+                (FilePageMove::Last, "file-last", "Last"),
+            ] {
+                let enabled = !s.file_page_pending
+                    && file_page_target(direction, start, next, source.row_count(), &self.file_history).is_some();
+                let button = Button::new(SharedString::from(name)).small().label(label).disabled(!enabled)
+                    .on_click(cx.listener(move |view, _, window, cx| view.apply(basis, Action::FilePage(direction), window, cx)));
+                navigation = navigation.child(if enabled {
+                    self.jump_action(button, name.into(), label, Action::FilePage(direction), cx)
+                } else { button.into_any_element() });
+            }
             body = body.child(navigation);
+            if s.file_page_pending {
+                body = body.child(format!("Loading page starting at row {}…", s.file_page_start.saturating_add(1)));
+            } else {
+                let first = if page.rows().is_empty() { 0 } else { start.saturating_add(1) };
+                body = body.child(format!("Rows {}-{} of {} · {:?}", first, next, source.row_count(), page.stop()));
+            }
+            body = body.child(format!(
+                "Columns included in result pages ({}/{})", s.selected_columns.len(), source.column_count(),
+            ));
             let mut columns = div().id("table-file-columns").max_h(px(80.)).overflow_scroll().flex().gap_2();
             for column in 0..source.column_count() {
                 let label = source.headers().and_then(|h| h.get(column)).and_then(Option::as_deref).unwrap_or("Column");
@@ -1456,7 +1600,15 @@ impl TableUtilityView {
             let mut rows = div().id("table-file-page").max_h(px(350.)).overflow_scroll();
             for (index, row) in page.rows().iter().enumerate() {
                 let id = row.id();
-                let mut cells = div().flex().gap_2().child(check(cx.entity().downgrade(), &self.jump, cx, basis, format!("table-file-row-{}", start + index as u64), format!("Row {}", start + index as u64 + 1), s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)), move |selected| Action::FileRow(id, selected)));
+                let identity = FilePageIdentity((*page).clone());
+                let mut cells = div().flex().gap_2().child(check_enabled(
+                    cx.entity().downgrade(), &self.jump, cx, basis,
+                    format!("table-file-row-{}", start + index as u64),
+                    format!("Row {}", start + index as u64 + 1),
+                    s.file_row_selection.as_ref().is_some_and(|selection| selection.is_selected(id)),
+                    !s.file_page_pending,
+                    move |selected| Action::FileRow(identity.clone(), id, selected),
+                ));
                 for column in page.source_columns().iter().copied() {
                     if let Some(cell) = row.cell_for_source_column(page, column) {
                         cells = cells.child(div().w(px(160.)).overflow_hidden().child(bounded_cell_preview(cell, 128)));
@@ -1594,6 +1746,16 @@ fn source_display_replacement(editor: &str, source: &str, editable: bool) -> Opt
     (editor != display).then(|| display.to_owned())
 }
 
+fn source_editor_visible(snapshot: &TableSessionSnapshot) -> bool {
+    snapshot.file_scan_progress.is_none()
+        && snapshot.accepted_source.as_ref().and_then(|source| source.file_source()).is_none()
+        && snapshot.source_is_editable()
+}
+
+fn source_focus_handoff_required(visible: bool, focused: bool, composing: bool) -> bool {
+    !visible && focused && !composing
+}
+
 impl Render for TableUtilityView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_file_intents();
@@ -1624,6 +1786,15 @@ impl Render for TableUtilityView {
         let s = self.session.snapshot();
         let lifetime = s.lifetime;
         let receipt = e.receipt.clone();
+        if source_focus_handoff_required(
+            source_editor_visible(&s), e.source.focus_handle(cx).is_focused(window), self.composing(cx),
+        ) {
+            let view = cx.weak_entity();
+            let presentation = Presentation::capture(&receipt);
+            window.defer(cx, move |window, app| {
+                let _ = view.update(app, |view, cx| view.handoff_source_focus(presentation, false, window, cx));
+            });
+        }
         let basis = Basis::capture(&s, &receipt);
         let jump_scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.is_some(), page: s.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
         self.jump.begin(jump_scope);
@@ -2521,15 +2692,95 @@ mod tests {
     }
 
     #[test]
-    fn table_file_previous_navigation_tracks_partial_pages() {
+    fn table_file_navigation_handles_partial_pages_and_direct_jumps() {
+        use super::{FilePageMove::*, file_page_target, record_file_page_navigation};
         let mut history = Vec::new();
-        super::record_file_page_navigation(&mut history, 0, 9);
-        super::record_file_page_navigation(&mut history, 9, 15);
+        assert_eq!(file_page_target(First, 0, 9, 200, &history), None);
+        assert_eq!(file_page_target(Previous, 0, 9, 200, &history), None);
+        assert_eq!(file_page_target(Next, 0, 9, 200, &history), Some(9));
+        record_file_page_navigation(&mut history, Next, 0, 9);
+        record_file_page_navigation(&mut history, Next, 9, 15);
         assert_eq!(history.last(), Some(&9));
-        super::record_file_page_navigation(&mut history, 15, 9);
+        assert_eq!(file_page_target(Previous, 15, 23, 200, &history), Some(9));
+        record_file_page_navigation(&mut history, Previous, 15, 9);
         assert_eq!(history.last(), Some(&0));
-        super::record_file_page_navigation(&mut history, 9, 0);
+        assert_eq!(file_page_target(Last, 9, 15, 200, &history), Some(192));
+        record_file_page_navigation(&mut history, Last, 9, 192);
         assert!(history.is_empty());
+        assert_eq!(file_page_target(Previous, 192, 200, 200, &history), Some(128));
+        assert_eq!(file_page_target(Last, 192, 200, 200, &history), None);
+        // Byte-limited pages can end before the aligned final page is complete.
+        assert_eq!(file_page_target(Last, 192, 196, 200, &history), Some(199));
+        assert_eq!(file_page_target(Last, 0, 5, 10, &history), Some(9));
+        assert_eq!(file_page_target(Next, 0, 0, 10, &history), None);
+        assert_eq!(file_page_target(First, 199, 200, 200, &history), Some(0));
+        record_file_page_navigation(&mut history, First, 199, 0);
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn table_large_source_preview_is_bounded_by_unicode_characters() {
+        let source = "海".repeat(super::SOURCE_PREVIEW_CHARS + 1);
+        let preview = super::bounded_cell_preview(&source, super::SOURCE_PREVIEW_CHARS);
+        assert_eq!(preview.chars().count(), super::SOURCE_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[::core::prelude::v1::test]
+    fn table_hidden_source_hands_focus_to_frame_only_without_composition() {
+        use super::{source_editor_visible, source_focus_handoff_required};
+        let session = TableUtilitySession::new();
+        let mut snapshot = session.snapshot();
+        assert!(source_editor_visible(&snapshot));
+        snapshot.source_is_inline_editable = false;
+        assert!(!source_editor_visible(&snapshot));
+        assert!(source_focus_handoff_required(false, true, false));
+        assert!(!source_focus_handoff_required(true, true, false));
+        assert!(!source_focus_handoff_required(false, false, false));
+        assert!(!source_focus_handoff_required(false, true, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn table_file_row_action_requires_the_exact_completed_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.csv");
+        let mut csv = String::from("name,value\n");
+        for index in 0..130 {
+            csv.push_str(&format!("row{index},{index}\n"));
+        }
+        std::fs::write(&path, csv).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut session = TableUtilitySession::new();
+        session.open_with_wake(Arc::new(move || { let _ = sender.try_send(()); })).unwrap();
+        super::request_open_file(&mut session, TableUtilityProfile::Csv, path, true).unwrap();
+        let initial = loop {
+            let snapshot = session.snapshot();
+            if !snapshot.file_page_pending && snapshot.file_page.is_some() { break snapshot; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        };
+        let first = initial.file_page.as_ref().unwrap();
+        let row = first.rows()[0].id();
+        let identity = super::FilePageIdentity(first.clone());
+        assert!(identity.current(&initial, row));
+        session.request_file_page(first.next_row()).unwrap();
+        let pending = session.snapshot();
+        assert!(pending.file_page_pending);
+        assert!(!identity.current(&pending, row));
+        let completed = loop {
+            let snapshot = session.snapshot();
+            if !snapshot.file_page_pending
+                && snapshot.file_page.as_ref().is_some_and(|page| page.start_row() == first.next_row())
+            { break snapshot; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        };
+        assert_eq!(pending.view_revision, completed.view_revision);
+        assert!(!identity.current(&completed, row));
+        let next = completed.file_page.as_ref().unwrap();
+        let next_row = next.rows()[0].id();
+        assert!(super::FilePageIdentity(next.clone()).current(&completed, next_row));
+        assert!(!super::FilePageIdentity(next.clone()).current(&completed, row));
     }
 
     #[test]

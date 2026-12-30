@@ -974,6 +974,37 @@ impl BetweenPresenter {
 }
 
 impl BetweenPresenter {
+    fn between_time_row(&self, field: Field, cx: &Context<Self>) -> AnyElement {
+        let (id, label, input) = match field {
+            Field::StartTime => (START_TIME_ROW, "Start time", &self.start_time),
+            Field::EndTime => (END_TIME_ROW, "End time", &self.end_time),
+            _ => return Empty.into_any_element(),
+        };
+        let source = input.read(cx).value().to_string();
+        let expected = source.clone();
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        time_row(&self.jump, cx, id, label, input, &source, move |value, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                if !refresh_current(&mount, &view.mount, view.current(window, cx)) || view.composing(cx) { return; }
+                let input = match field {
+                    Field::StartTime => &view.start_time,
+                    Field::EndTime => &view.end_time,
+                    _ => return,
+                };
+                if input.read(cx).value().as_str() != expected.as_str() { return; }
+                let accepted = view.session.lock().ok().is_some_and(|mut session| {
+                    if session.extra.mode != offset_zones::Mode::Between || !session.draft.include_times
+                        || session.draft.field(field).as_str() != expected.as_str() { return false; }
+                    session.edit(field, value.clone(), true);
+                    true
+                });
+                if accepted { input.update(cx, |input, cx| input.set_value(value, window, cx)); }
+                cx.notify();
+            });
+        })
+    }
+
     fn between_picker(&self, endpoint: Endpoint, cx: &mut Context<Self>) -> AnyElement {
         let (id, label, editor) = match endpoint {
             Endpoint::Start => (START_DATE_ROW, "Start date", &self.start_date),
@@ -1106,8 +1137,8 @@ impl BetweenPresenter {
 
         if checked {
             body = body
-                .child(input_row(&self.jump, cx, START_TIME_ROW, "Start time", &self.start_time))
-                .child(input_row(&self.jump, cx, END_TIME_ROW, "End time", &self.end_time));
+                .child(self.between_time_row(Field::StartTime, cx))
+                .child(self.between_time_row(Field::EndTime, cx));
         }
 
         match result {
@@ -1228,6 +1259,55 @@ fn input_row(
         .child(div().w(px(editor_width) + gutter).max_w_full().min_w_0()
             .child(jump.wrap(id, multi_launcher::launcher::jump_mode::TargetKind::TextEntry,
                 input.focus_handle(cx), div().w_full().pr(gutter).child(editor), cx)))
+}
+
+#[derive(Clone, Copy)]
+enum TimePart { Hour, Minute }
+
+// The time controls change one component and retain seconds and fractional seconds.
+fn step_time(text: &str, part: TimePart, increment: bool) -> Option<String> {
+    let time = parse_time(text).ok()?;
+    let step = |value: u32, max: u32| {
+        if increment { value.checked_add(1).filter(|next| *next <= max) }
+        else { value.checked_sub(1) }
+    };
+    let next = match part {
+        TimePart::Hour => time.with_hour(step(time.hour(), 23)?)?,
+        TimePart::Minute => time.with_minute(step(time.minute(), 59)?)?,
+    };
+    Some(format_time(next))
+}
+
+fn time_row(
+    jump: &jump::Jump, cx: &App, id: &'static str, label: &'static str,
+    input: &Entity<InputState>, text: &str,
+    apply: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let mut row = div().flex().flex_col().gap_1().w_full().min_w_0()
+        .child(input_row(jump, cx, id, label, input));
+    if let Ok(time) = parse_time(text) {
+        let mut controls = div().flex().flex_wrap().items_center().gap_1();
+        for (part, name, value) in [(TimePart::Hour, "hour", time.hour()), (TimePart::Minute, "minute", time.minute())] {
+            controls = controls.child(Label::new(format!("{} {value:02}", if name == "hour" { "H" } else { "M" }))
+                .id(format!("{id}-{name}-value")));
+            for (increment, direction, symbol) in [(false, "decrease", "−"), (true, "increase", "+")] {
+                let key = format!("{id}-{name}-{direction}");
+                let next = step_time(text, part, increment);
+                let button = Button::new(key.clone()).small().label(symbol)
+                    .accessibility_label(format!("{label} {direction} {name}"));
+                if let Some(next) = next {
+                    let apply = apply.clone();
+                    controls = controls.child(jump.button(&key, button.on_click(move |_, window, app| {
+                        apply(next.clone(), window, app);
+                    }), cx));
+                } else {
+                    controls = controls.child(button.disabled(true));
+                }
+            }
+        }
+        row = row.child(controls);
+    }
+    row.into_any_element()
 }
 
 fn checkbox_indicator(checked: bool, cx: &App) -> CheckboxIndicator {
@@ -1510,6 +1590,17 @@ mod tests {
     };
     use chrono::{NaiveDate, NaiveTime};
     use std::sync::{Arc, Mutex};
+
+    #[::core::prelude::v1::test]
+    fn time_step_preserves_fractional_seconds_and_respects_component_bounds() {
+        use super::{TimePart, step_time};
+        assert_eq!(step_time("12:34:56.123456789", TimePart::Hour, true).as_deref(), Some("13:34:56.123456789"));
+        assert_eq!(step_time("12:34:56.123456789", TimePart::Minute, false).as_deref(), Some("12:33:56.123456789"));
+        assert_eq!(step_time("23:59", TimePart::Hour, true), None);
+        assert_eq!(step_time("23:59", TimePart::Minute, true), None);
+        assert_eq!(step_time("00:00", TimePart::Hour, false), None);
+        assert_eq!(step_time("invalid", TimePart::Minute, true), None);
+    }
 
     #[::core::prelude::v1::test]
     fn date_studio_time_fields_leave_room_for_fractional_seconds_and_hints() {

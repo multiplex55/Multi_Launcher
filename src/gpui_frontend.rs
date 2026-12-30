@@ -1032,7 +1032,7 @@ impl LauncherSearchCatalog {
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let todo_edit_result = provider == "todo" && action.action.starts_with("todo:edit:");
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
-                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_launchable(&action))
+                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_supported(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
                     multi_launcher::actions::search::score_provider_candidate(
@@ -3505,6 +3505,7 @@ struct RootWindow {
     hotfolder_control_pending: Option<u64>,
     hotfolder_control_notice: Option<(u64, String, String)>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
+    note_templates: Option<Entity<note_templates::Templates>>,
     diff_running: Rc<std::cell::Cell<bool>>,
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
     #[cfg(windows)]
@@ -3588,11 +3589,13 @@ struct RootWindow {
     diagram_studio_retiring: Vec<RetiringHashWindow>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
     unused_assets_popup: Option<utility_mount::UtilityPopup>,
+    note_templates_popup: Option<utility_mount::UtilityPopup>,
     duplicate_finder_popup: Option<utility_mount::UtilityPopup>,
     #[cfg(windows)]
     zip_extractor_popup: Option<utility_mount::UtilityPopup>,
     file_lock_retiring: Vec<RetiringHashWindow>,
     unused_assets_retiring: Vec<RetiringHashWindow>,
+    note_templates_retiring: Vec<RetiringHashWindow>,
     duplicate_finder_retiring: Vec<RetiringHashWindow>,
     #[cfg(windows)]
     zip_extractor_retiring: Vec<RetiringHashWindow>,
@@ -5381,6 +5384,7 @@ const HISTORY_DRAFT_CLOSE: &str = "Save History Settings or cancel Settings befo
 const PREFERENCE_COMMIT_CLOSE_STATUS: &str =
     "A Settings preference is committing; Multi Launcher will close after it finishes.";
 const DIFF_CLOSE_WAIT: &str = "Wait for the Diff operation to finish before closing Multi Launcher.";
+const NOTE_TEMPLATES_WAIT: &str = "Finish the pending Note Templates action or window transfer first.";
 const TOAST_LOG_OPEN_PENDING_STATUS: &str =
     "Wait for the Toast Log open request to finish before closing Multi Launcher.";
 
@@ -5427,6 +5431,7 @@ enum RootCloseBlocker {
     #[cfg(windows)]
     ZipExtractor,
     QuickNotes,
+    NoteTemplates,
     NoteEditor,
     NoteEditorRetiring,
     MultiManager,
@@ -7602,6 +7607,7 @@ impl RootWindow {
                     view.open && view.mount == mount
                 }),
                 unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).mount() == Some(mount)),
+                note_templates::KEY => self.note_templates.as_ref().is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
@@ -8054,6 +8060,7 @@ impl RootWindow {
                 notification_inbox::KEY => { if let Some(view) = &self.notification_inbox_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                note_templates::KEY => { if let Some(view) = &self.note_templates { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -8126,6 +8133,7 @@ impl RootWindow {
                 | notification_inbox::KEY
                 | hotfolder::KEY
                 | unused_note_assets::KEY
+                | note_templates::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
                 | favorites::KEY
@@ -8402,6 +8410,7 @@ impl RootWindow {
             notification_inbox::KEY => { if let Some(view) = &self.notification_inbox_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             hotfolder::KEY => { if let Some(view) = &self.hotfolder_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            note_templates::KEY => { if let Some(view) = &self.note_templates { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -8841,6 +8850,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            note_templates::KEY => {
+                if let Some(view) = &self.note_templates {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -9259,6 +9273,11 @@ impl RootWindow {
                 unused_note_assets::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, unused_note_assets::DEFAULT_SIZE),
             )),
+            note_templates::KEY => Some((
+                note_templates::MIN_SIZE,
+                note_templates::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, note_templates::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => Some((
                 gesture_settings::FLOATING_MIN_SIZE,
                 gesture_settings::FLOATING_MAX_SIZE,
@@ -9523,6 +9542,7 @@ impl RootWindow {
             notification_inbox::KEY => self.notification_inbox_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             hotfolder::KEY => self.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            note_templates::KEY => self.note_templates.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
@@ -9763,6 +9783,7 @@ impl RootWindow {
             | notification_inbox::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
+            | note_templates::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | favorites::KEY
@@ -10095,6 +10116,11 @@ impl RootWindow {
             Some(calendar_view::child::KEY) => self.focus_calendar_child(false, window, cx),
             Some(unused_note_assets::KEY) => {
                 if let Some(view) = &self.unused_note_assets {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(note_templates::KEY) => {
+                if let Some(view) = &self.note_templates {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -10946,6 +10972,7 @@ impl RootWindow {
         #[cfg(windows)]
         if self.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(zip_extractor::WAIT.into()); }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(quick_notes::WAIT.into()); }
+        if self.note_templates_block_close(cx) { return Err(NOTE_TEMPLATES_WAIT.into()); }
         if self.markdown_studio_blocks_close(cx) { return Err(markdown_studio::CLOSE_REQUIRED.into()); }
         if self.diagram_studio_blocks_close(cx) { return Err(diagram_studio::CLOSE_REQUIRED.into()); }
         if self.note_editors.blocks_close(cx) { return Err(note_editor::WAIT.into()); }
@@ -11092,6 +11119,7 @@ impl RootWindow {
         self.drain_note_form_geometry(cx);
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
+        self.drain_note_templates_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
         self.drain_gesture_children_geometry(cx, false);
         self.drain_calculation_pad_children_geometry(cx, false);
@@ -11456,6 +11484,13 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Quick Notes window has no checked native handle.".to_owned()); }
+        }
+        self.note_templates_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if self.note_templates_block_close(cx) { return Err(NOTE_TEMPLATES_WAIT.into()); }
+        if let Some(popup) = &self.note_templates_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Note Templates window has no checked native handle.".into()); }
         }
 
         if self.timer_view.as_ref().is_some_and(|view| {
@@ -12086,6 +12121,7 @@ impl RootWindow {
         self.drain_note_print_geometry(cx, true);
         self.drain_settings_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
+        self.drain_note_templates_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_children_geometry(cx, true);
         self.drain_calculation_pad_children_geometry(cx, true);
@@ -12172,6 +12208,7 @@ impl RootWindow {
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
         <notification_inbox::InboxView as utility_host::HostedUtility>::retire(self, cx);
+        <note_templates::Templates as utility_host::HostedUtility>::retire(self, cx);
         <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(self, cx);
         self.shutdown_password_generator();
         self.screen_recorder.retire();
@@ -13186,6 +13223,7 @@ impl RootWindow {
             });
         }
         if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).popup_composing(window, cx))
+            || self.settings_theme.as_ref().is_some_and(|view| view.read(cx).composing(window, cx))
             || self.settings_stopwatch.as_ref().is_some_and(|view| view.read(cx).composing(window, cx))
             || self.settings_navigation.as_ref().is_some_and(|view| view.read(cx).filter_composing(window, cx))
         {
@@ -13965,7 +14003,7 @@ impl RootWindow {
                                 self.search_catalog.providers.snippets_owner().as_deref(), self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         })
                 } else if provider == "favorites" {
-                    favorite_search::is_launchable(action) || favorite_search::removal_label(action).is_some()
+                    favorite_search::is_supported(action) || favorite_search::removal_label(action).is_some()
                         || is_supported_launcher_search_action(action)
                 } else if provider == "bookmarks" && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::BookmarkDialog | StorageCommand::BookmarkAdd(_) | StorageCommand::BookmarkRemove(_)))) {
                     self.search_catalog.providers.bookmark_row_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
@@ -15866,6 +15904,58 @@ impl RootWindow {
         cx.notify();
     }
 
+    fn restore_favorite_query(
+        &mut self, index: usize, action: Action, source: ActivationSource,
+        origin: LauncherResultActivationOrigin, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !ordinary_result_activation_is_supported(origin, source)
+            || !self.favorite_search_available() || window.has_active_dialog(cx) || window.has_active_prompt()
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.claim_search_command_epoch();
+        let receipt = favorite_search::AssociationOrigin::capture(
+            &self.launcher_results, index, self.search_command_epoch_signal.clone(),
+        );
+        let focus = window.focused(cx);
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let check = receipt.clone();
+        let task = cx.background_executor().spawn(async move {
+            let outcome = favorite_search::claim_query(
+                &action, source, multi_launcher::plugins::fav::FAV_FILE,
+                &external_launch::EffectGate::default(), || check.current(),
+            );
+            (action, outcome)
+        });
+        let host = window.window_handle();
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (action, outcome) = task.await;
+            let Some(root) = root.upgrade() else { return; };
+            let _ = host.update(cx, |_, window, app| {
+                root.update(app, |root, cx| {
+                    let query = root.query.read(cx).value().to_string();
+                    if !receipt.matches(&root.launcher_results, &query, &action)
+                        || root.root_visibility.request_revision.load(Ordering::Acquire) != revision
+                        || window.focused(cx) != focus || root.root_menu_or_dialog_open(&window.context_stack())
+                        || !root.favorite_search_available() || root.restart_admission.is_fenced()
+                        || root.dashboard_body_owned(cx) || window.has_active_dialog(cx) || window.has_active_prompt()
+                        || !root.launcher_result_activation_is_live(origin, window, cx)
+                    {
+                        return;
+                    }
+                    if let Err(error) = outcome.map_err(|error| error.to_string())
+                        .and_then(|outcome| root.apply_query_set_outcome(outcome, permit, window, cx))
+                    {
+                        root.launcher_search_error = Some(error);
+                    }
+                    cx.notify();
+                });
+            });
+        }).detach();
+    }
+
     fn activate_launcher_result(
         &mut self,
         generation: u64,
@@ -16409,7 +16499,7 @@ impl RootWindow {
         }
         if let LauncherResultOrigin::FavoriteRemove(target) = &result.origin {
             if ordinary_result_activation_is_supported(origin, source)
-                && self.favorite_removal_available()
+                && self.favorite_search_available()
                 && let Some(label) = favorite_search::removal_label(&result.action)
                 && self.search_catalog.providers.favorite_removal_targets(
                     &multi_launcher::common::query::split_action_filters(&query).0,
@@ -16420,8 +16510,12 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "favorites")
-            && favorite_search::is_launchable(&result.action)
+            && favorite_search::is_supported(&result.action)
         {
+            if favorite_search::query_set(&result.action, source).is_some() {
+                self.restore_favorite_query(index, result.action, source, origin, window, cx);
+                return;
+            }
             if self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("favorites"))
                 && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "favorites")
             {
@@ -19666,6 +19760,7 @@ impl RootWindow {
             #[cfg(windows)]
             Some(RootCloseBlocker::ZipExtractor) => { self.restart_status = Some(zip_extractor::WAIT.to_owned()); }
             Some(RootCloseBlocker::QuickNotes) => { self.restart_status = Some(quick_notes::WAIT.to_owned()); }
+            Some(RootCloseBlocker::NoteTemplates) => { self.restart_status = Some(NOTE_TEMPLATES_WAIT.into()); }
             Some(RootCloseBlocker::NoteEditor) => { self.restart_status = Some(note_editor::WAIT.to_owned()); }
             Some(RootCloseBlocker::NoteEditorRetiring) => { self.restart_status = Some("Wait for the Note Editor native window to finish closing before quitting Multi Launcher.".to_owned()); }
             Some(RootCloseBlocker::MultiManager) => {
@@ -19796,10 +19891,12 @@ impl RootWindow {
             || self.operations_has_native_windows()
             || self.todo_popup.is_some()
             || self.unused_assets_popup.is_some()
+            || self.note_templates_popup.is_some()
             || self.duplicate_finder_popup.is_some()
             || !self.file_lock_retiring.is_empty()
             || !self.todo_retiring.is_empty()
             || !self.unused_assets_retiring.is_empty()
+            || !self.note_templates_retiring.is_empty()
             || !self.note_image_viewer_retiring.is_empty()
             || !self.note_print_retiring.is_empty()
             || self.note_image_viewers.values().any(|session| session.native.is_some())
@@ -19841,6 +19938,11 @@ impl RootWindow {
     }
 
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
+        if self.note_templates_block_close(cx) {
+            self.restart_status = Some(NOTE_TEMPLATES_WAIT.into());
+            cx.notify();
+            return;
+        }
         if self.calendar_blocks_root_close(cx) {
             self.restart_status = Some("Close the Calendar editor or details and wait for pending work.".into());
             cx.notify();
@@ -19970,6 +20072,8 @@ impl RootWindow {
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.table_utility_view.take() { view.update(cx, |view, _| view.shutdown()); }
         <notification_inbox::InboxView as utility_host::HostedUtility>::retire(self, cx);
+        self.drain_note_templates_geometry(cx, true);
+        <note_templates::Templates as utility_host::HostedUtility>::retire(self, cx);
         <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(self, cx);
         self.shutdown_password_generator();
         self.screen_recorder.retire();
@@ -20089,6 +20193,7 @@ impl RootWindow {
         retiring_search.append(&mut self.file_operations_retiring);
         retiring_search.extend(std::mem::take(&mut self.todo_retiring));
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
+        retiring_search.append(&mut self.note_templates_retiring);
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
         self.drain_note_editor_geometry(cx, true);
@@ -20124,6 +20229,7 @@ impl RootWindow {
         if let Some(popup) = self.file_operations_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.todo_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.unused_assets_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        if let Some(popup) = self.note_templates_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         #[cfg(windows)]
         if let Some(popup) = self.zip_extractor_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -20171,6 +20277,11 @@ impl RootWindow {
         }).detach();
     }
 
+    fn note_templates_block_close(&self, cx: &App) -> bool {
+        self.note_templates.as_ref().is_some_and(|view| utility_host::HostedUtility::close_blocked(view.read(cx), cx))
+            || self.note_templates_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
+    }
+
     fn password_host_busy(&self, cx: &App) -> bool {
         self.password_generator.view.as_ref().is_some_and(|view| {
             let view = view.read(cx);
@@ -20196,6 +20307,7 @@ impl RootWindow {
     ) -> Option<RootCloseBlocker> {
         if self.diff_blocks_root_close(cx) { return Some(RootCloseBlocker::Diff); }
         if self.calendar_blocks_root_close(cx) { return Some(RootCloseBlocker::Calendar); }
+        if self.note_templates_block_close(cx) { return Some(RootCloseBlocker::NoteTemplates); }
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
         if self.screen_recorder.blocks_close(cx) { return Some(RootCloseBlocker::ScreenRecorderSetup); }
@@ -21116,6 +21228,7 @@ impl Render for RootWindow {
         });
         let mut floating_hotfolder_frame = hotfolder::render_frame(self, cx, metrics, palette);
         let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
+        let mut floating_note_templates_frame = note_templates::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
         let floating_qr_frame = floating_qr.as_ref().and_then(|(view, mount)| {
@@ -21622,6 +21735,7 @@ impl Render for RootWindow {
             || floating_notification_inbox_frame.is_some()
             || floating_hotfolder_frame.is_some()
             || floating_unused_assets_frame.is_some()
+            || floating_note_templates_frame.is_some()
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
             || floating_favorites_frame.is_some()
@@ -22021,6 +22135,8 @@ impl Render for RootWindow {
             } else if key == hotfolder::KEY && let Some(frame) = floating_hotfolder_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == unused_note_assets::KEY && let Some(frame) = floating_unused_assets_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == note_templates::KEY && let Some(frame) = floating_note_templates_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == gesture_settings::FLOATING_KEY
                 && let Some(frame) = floating_gesture_settings_frame.take()
@@ -23572,6 +23688,9 @@ impl RootWindow {
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
             }),
+            utility_mount::UtilityKind::NoteTemplates => self.note_templates.as_ref().is_some_and(|view| {
+                view.read(cx).destination_current(window, receipt)
+            }),
             utility_mount::UtilityKind::TodoView => self.todo_view.as_ref().is_some_and(|view| {
                 view.read(cx).note_destination_current(window, receipt, cx)
             }),
@@ -24951,6 +25070,12 @@ pub(crate) fn run_foundation_window(
                     root.date_time_studio.retire();
                     table_windows.append(&mut root.date_time_studio.retiring);
                     <notification_inbox::InboxView as utility_host::HostedUtility>::retire(root, cx);
+                    root.drain_note_templates_geometry(cx, true);
+                    <note_templates::Templates as utility_host::HostedUtility>::retire(root, cx);
+                    table_windows.append(&mut root.note_templates_retiring);
+                    if let Some(popup) = root.note_templates_popup.take() {
+                        table_windows.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+                    }
                     <qr_generator::QrGeneratorView as utility_host::HostedUtility>::retire(root, cx);
                     root.shutdown_password_generator();
                     table_windows.append(&mut root.notification_inbox_retiring);
@@ -25502,6 +25627,7 @@ pub(crate) fn run_foundation_window(
                 hotfolder_control_pending: None,
                 hotfolder_control_notice: None,
                 unused_note_assets: None,
+                note_templates: None,
                 diff_running: Rc::default(),
                 duplicate_finder_view: None,
                 #[cfg(windows)]
@@ -25586,11 +25712,13 @@ pub(crate) fn run_foundation_window(
                 diagram_studio_retiring: Vec::new(),
                 file_lock_popup: None,
                 unused_assets_popup: None,
+                note_templates_popup: None,
                 duplicate_finder_popup: None,
                 #[cfg(windows)]
                 zip_extractor_popup: None,
                 file_lock_retiring: Vec::new(),
                 unused_assets_retiring: Vec::new(),
+                note_templates_retiring: Vec::new(),
                 duplicate_finder_retiring: Vec::new(),
                 #[cfg(windows)]
                 zip_extractor_retiring: Vec::new(),
@@ -26304,6 +26432,7 @@ pub(crate) fn run_foundation_window(
                     #[cfg(windows)]
                     Some(RootCloseBlocker::ZipExtractor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(zip_extractor::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::QuickNotes) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(quick_notes::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::NoteTemplates) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(NOTE_TEMPLATES_WAIT.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::NoteEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(note_editor::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::NoteEditorRetiring) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Note Editor native window to finish closing before closing Multi Launcher.".to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::MultiManager) => {
@@ -26429,6 +26558,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_hash_native_geometry(cx, true);
                         root.drain_settings_native_geometry(cx, true);
                         root.drain_quick_notes_geometry(cx, true);
+                        root.drain_note_templates_geometry(cx, true);
                         root.drain_timer_geometry(cx, true);
                         root.drain_gesture_children_geometry(cx, true);
                         root.drain_calculation_pad_children_geometry(cx, true);
@@ -26461,6 +26591,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_note_form_geometry(cx);
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
+                        root.drain_note_templates_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);
                         root.drain_gesture_children_geometry(cx, false);
                         root.drain_calculation_pad_children_geometry(cx, false);
@@ -27425,6 +27556,7 @@ pub(crate) fn run_foundation_window(
                                 let todo_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TodoView).map(|(receipt, _)| receipt.clone());
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
+                                let note_templates_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteTemplates).and_then(|_| root.note_templates.as_ref()).cloned();
                                 let zip_extractor_requested = utility.is_some_and(|(_, kind)| is_zip_extractor_kind(*kind));
                                 #[cfg(windows)]
                                 let operations_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::FileOperationsCenter);
@@ -27692,6 +27824,8 @@ pub(crate) fn run_foundation_window(
                                     }
                                 } else if let Some(view) = unused_assets_view {
                                     utility_focus_delivered = unused_note_assets::focus_dock_destination(root, &view, window, cx);
+                                } else if let Some(view) = note_templates_view {
+                                    utility_focus_delivered = note_templates::focus_dock_destination(root, &view, window, cx);
                                 } else if let Some(receipt) = todo_receipt {
                                     utility_focus_delivered = dock_reveal.as_ref().is_some_and(|(gesture, _, _)| {
                                         root.focus_todo_reveal_destination(&receipt, gesture.source, window, cx)
@@ -28326,6 +28460,10 @@ pub(crate) fn run_foundation_window(
                                         && root.utility_destination_current(*kind, &reveal.mount, window.window_handle().window_id(), app)
                                         && (*kind != utility_mount::UtilityKind::TodoView
                                             || root.todo_reveal_focus_is_current(&reveal.mount, reveal.gesture.source, window, app))
+                                        && (*kind != utility_mount::UtilityKind::NoteTemplates
+                                            || root.note_templates.as_ref().is_some_and(|view| {
+                                                view.read(app).dock_anchor_is_focused(window)
+                                            }))
                                         && (*kind != utility_mount::UtilityKind::Json
                                             || root.json_view.as_ref().is_some_and(|view| {
                                                 view.read(app).focus.is_focused(window)

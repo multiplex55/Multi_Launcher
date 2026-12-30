@@ -12,15 +12,7 @@ pub(super) struct EditorSlider {
 impl ThemeSettingsEditor {
     pub(super) fn sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = &self.draft else { return };
-        let mut scheme = effective_color_scheme(draft, appearance::current_system(cx));
-        let color = field_color(draft, &mut scheme, self.field);
-        let values = [
-            (draft.preferences.normalized().typography_scale * 100.).round(),
-            color.r as f32,
-            color.g as f32,
-            color.b as f32,
-            color.a as f32,
-        ];
+        let values = [(draft.preferences.normalized().typography_scale * 100.).round()];
         let host = window.window_handle().window_id();
         if self.sliders.first().is_some_and(|s| s.host != host) {
             self.sliders.clear();
@@ -35,15 +27,11 @@ impl ThemeSettingsEditor {
                 }
                 continue;
             }
-            let (min, max, step) = if index == 0 {
-                (
-                    ThemePreferences::MIN_TYPOGRAPHY_SCALE * 100.,
-                    ThemePreferences::MAX_TYPOGRAPHY_SCALE * 100.,
-                    5.,
-                )
-            } else {
-                (0., 255., 1.)
-            };
+            let (min, max, step) = (
+                ThemePreferences::MIN_TYPOGRAPHY_SCALE * 100.,
+                ThemePreferences::MAX_TYPOGRAPHY_SCALE * 100.,
+                5.,
+            );
             let state = cx.new(|_| {
                 SliderState::new()
                     .min(min)
@@ -69,25 +57,8 @@ impl ThemeSettingsEditor {
                         return;
                     }
                     let system = appearance::current_system(cx);
-                    let field = view.field;
                     view.revision = view.revision.wrapping_add(1);
-                    if index == 0 {
-                        view.edit(window, cx, |draft| set_scale(draft, *value / 100., system));
-                    } else if view.editing_color {
-                        view.edit(window, cx, |draft| {
-                            let mut scheme = effective_color_scheme(draft, system);
-                            let mut color = field_color(draft, &mut scheme, field);
-                            let channel = value.round() as u8;
-                            match index {
-                                1 => color.r = channel,
-                                2 => color.g = channel,
-                                3 => color.b = channel,
-                                _ => color.a = channel,
-                            }
-                            set_color(draft, scheme, field, color);
-                        });
-                        view.choose_field(field, window, cx);
-                    }
+                    view.edit(window, cx, |draft| set_scale(draft, *value / 100., system));
                 },
             );
             self.sliders.push(EditorSlider {

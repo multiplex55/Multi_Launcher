@@ -131,6 +131,42 @@ struct PreviewOutputViewport {
     content_width: Pixels,
 }
 
+/// A rejected preview has no preview token. Retain its report to distinguish
+/// separate attempts with identical contents and retire old controls.
+struct PreviewIssuesViewport {
+    report: Option<Arc<multi_launcher::archive::PlanReport>>,
+    expanded: bool,
+    generation: u64,
+    focus: FocusHandle,
+    toggle_focus: FocusHandle,
+    scroll: ScrollHandle,
+}
+
+impl PreviewIssuesViewport {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            report: None, expanded: false, generation: 0,
+            focus: cx.focus_handle(), toggle_focus: cx.focus_handle(), scroll: ScrollHandle::new(),
+        }
+    }
+
+    fn matches(&self, report: Option<&Arc<multi_launcher::archive::PlanReport>>) -> bool {
+        match (self.report.as_ref(), report) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn sync(&mut self, report: Option<&Arc<multi_launcher::archive::PlanReport>>, cx: &mut App) {
+        if self.matches(report) { return; }
+        let generation = self.generation.wrapping_add(1);
+        *self = Self::new(cx);
+        self.generation = generation;
+        self.report = report.cloned();
+    }
+}
+
 impl PreviewOutputViewport {
     fn sync(&mut self, preview: Option<&ExtractPreview>) {
         let preview_id = preview.map(|preview| preview.id);
@@ -186,6 +222,7 @@ pub(super) struct ZipExtractorView {
     body_scroll: ScrollHandle,
     output_focus: FocusHandle,
     output_viewport: PreviewOutputViewport,
+    issue_viewport: PreviewIssuesViewport,
     message: Option<String>,
 }
 
@@ -207,7 +244,7 @@ impl ZipExtractorView {
             resize_focus: cx.focus_handle(), picker: None, picker_attempt: 0, sort_by_name: false,
             rows: CatalogRows::default(), selected_rows: None, catalog_scroll: Default::default(),
             body_scroll: ScrollHandle::new(), output_focus: cx.focus_handle(),
-            output_viewport: PreviewOutputViewport::default(), message: None,
+            output_viewport: PreviewOutputViewport::default(), issue_viewport: PreviewIssuesViewport::new(cx), message: None,
         };
         view.subscribe_inputs(cx);
         view
@@ -257,6 +294,8 @@ impl ZipExtractorView {
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         self.output_focus = cx.focus_handle();
+        self.issue_viewport.focus = cx.focus_handle();
+        self.issue_viewport.toggle_focus = cx.focus_handle();
     }
     pub(super) fn prepare_editor_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let inputs = new_inputs(window, cx, self.inputs.filter.read(cx).value(), self.inputs.destination.read(cx).value());
@@ -293,6 +332,8 @@ impl ZipExtractorView {
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open && (self.focus.contains_focused(window, cx)
             || self.output_focus.contains_focused(window, cx)
+            || self.issue_viewport.focus.is_focused(window)
+            || self.issue_viewport.toggle_focus.is_focused(window)
             || (!self.popout && self.resize_focus.is_focused(window)))
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -739,6 +780,62 @@ mod tests {
         }
         zip.finish().unwrap();
         (fixture, source)
+    }
+
+    #[::core::prelude::v1::test]
+    fn zip_issue_disclosure_retires_each_rejected_preview_and_its_scroll() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("collisions.zip");
+        let destination = fixture.path().join("existing");
+        fs::create_dir(&destination).unwrap();
+        let mut zip = ZipWriter::new(fs::File::create(&source).unwrap());
+        for index in 0..140 {
+            let name = format!("entry-{index:03}.txt");
+            zip.start_file(&name, SimpleFileOptions::default()).unwrap();
+            fs::write(destination.join(name), b"existing").unwrap();
+        }
+        zip.finish().unwrap();
+        let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        session.open(source).unwrap();
+        session.set_destination(Some(destination)).unwrap();
+        settle(&mut session);
+        let catalog = session.snapshot();
+        session.select_all(catalog.revision).unwrap();
+        let revision = session.snapshot().revision;
+        session.preview(revision).unwrap();
+        settle(&mut session);
+        let first = session.snapshot().plan_issues.expect("occupied outputs rejected");
+        assert_eq!(first.issues().len(), 128);
+        assert_eq!(first.omitted_issues(), 12);
+        assert!(first.issues().iter().all(|issue| {
+            issue.reason == multi_launcher::archive::PlanIssueReason::ExistingFileAtOutput
+        }));
+        session.preview(revision).unwrap();
+        settle(&mut session);
+        let second = session.snapshot().plan_issues.expect("repeated rejection");
+        assert_eq!(first, second);
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+
+        let app = gpui_test::TestAppContext::single();
+        app.update(|cx| {
+            let mut viewport = super::PreviewIssuesViewport::new(cx);
+            viewport.sync(Some(&first), cx);
+            viewport.expanded = true;
+            viewport.scroll.set_offset(point(px(0.0), px(-42.0)));
+            let generation = viewport.generation;
+            viewport.sync(Some(&first), cx);
+            assert!(viewport.expanded);
+            assert_eq!(viewport.scroll.offset(), point(px(0.0), px(-42.0)));
+            assert_eq!(viewport.generation, generation);
+            viewport.sync(Some(&second), cx);
+            assert!(!viewport.expanded);
+            assert_eq!(viewport.scroll.offset(), point(px(0.0), px(0.0)));
+            assert_ne!(viewport.generation, generation);
+            viewport.sync(None, cx);
+            assert!(viewport.matches(None));
+        });
+        session.close();
     }
 
     #[::core::prelude::v1::test]

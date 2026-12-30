@@ -14,6 +14,8 @@ struct Scope {
     extract: ExtractRevision,
     create: CreateRevision,
     preview: Option<ExtractPreviewId>,
+    issues_generation: u64,
+    issues_expanded: bool,
     reviewed: bool,
     busy: bool,
     filter: SharedString,
@@ -27,7 +29,7 @@ pub(super) fn entry_name(id: ArchiveEntryId) -> String {
 
 struct Panel {
     scope: Scope,
-    offsets: Option<(Pixels, Pixels)>,
+    offsets: Option<(Pixels, Pixels, Pixels)>,
     core: scoped_jump::ScopedJump,
     focus: HashMap<String, FocusHandle>,
 }
@@ -114,10 +116,10 @@ impl Paint {
         };
         let mut panel = panel.borrow_mut();
         panel.focus.insert(name.clone(), handle);
-        let kind = if name == "output" {
-            TargetKind::Selectable
-        } else {
-            TargetKind::TextEntry
+        let kind = match name.as_str() {
+            "output" | "issues" => TargetKind::Selectable,
+            "issues-toggle" => TargetKind::Button,
+            _ => TargetKind::TextEntry,
         };
         panel
             .core
@@ -125,13 +127,17 @@ impl Paint {
     }
 }
 impl ZipExtractorView {
-    fn jump_offsets(&self) -> (Pixels, Pixels) {
+    fn jump_offsets(&self) -> (Pixels, Pixels, Pixels) {
         match self.mode {
             Mode::Extract => (
                 self.body_scroll.offset().y,
                 self.catalog_scroll.0.borrow().base_handle.offset().y,
+                self.issue_viewport.scroll.offset().y,
             ),
-            Mode::Create => self.create_draft.scroll_offsets(),
+            Mode::Create => {
+                let (body, rows) = self.create_draft.scroll_offsets();
+                (body, rows, px(0.0))
+            }
         }
     }
 
@@ -152,6 +158,9 @@ impl ZipExtractorView {
             return None;
         }
         let extract = self.session.snapshot();
+        if !self.issue_viewport.matches(extract.plan_issues.as_ref()) {
+            return None;
+        }
         let preview = extract.preview.as_ref().map(|p| p.id);
         Some(Scope {
             mount: self.mount.generation(),
@@ -163,6 +172,8 @@ impl ZipExtractorView {
             extract: extract.revision,
             create: self.creation.snapshot().revision,
             preview,
+            issues_generation: self.issue_viewport.generation,
+            issues_expanded: self.issue_viewport.expanded,
             reviewed: preview
                 .is_some_and(|id| self.acknowledged.is_some_and(|ack| ack.matches(id))),
             busy: self.operation_busy(),
@@ -335,6 +346,8 @@ mod tests {
             extract: revision,
             create: ArchiveCreateSession::default().snapshot().revision,
             preview: Some(session.snapshot().preview.unwrap().id),
+            issues_generation: 0,
+            issues_expanded: false,
             reviewed: false,
             busy: false,
             filter: "".into(),

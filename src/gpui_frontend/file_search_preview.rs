@@ -2,10 +2,12 @@
 use super::*;
 use multi_launcher::file_search::preview::{preview_file, PreviewLoadOutcome, PreviewLoadStateMachine, PreviewLoadingState, PreviewRequest, PreviewLine, PreviewCoverage};
 mod floating;
+mod jump;
 pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE as FLOATING_DEFAULT_SIZE,
     MAX_SIZE as FLOATING_MAX_SIZE, MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame};
 
 pub(super) const WAIT: &str = "Wait for the File Search preview action to finish.";
+const MISSING_MATCH: &str = "No matching-line text is available to copy.";
 const MAX_LINES: usize = 12;
 const MAX_LINE_CHARS: usize = 240;
 
@@ -118,6 +120,8 @@ pub(super) struct FileSearchPreview {
     popup: bool,
     focus: FocusHandle,
     document_focus: FocusHandle,
+    presentation_focus: FocusHandle,
+    close_focus: FocusHandle,
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
     outer_scroll: ScrollHandle,
@@ -145,6 +149,7 @@ pub(super) struct FileSearchPreview {
     column_offset: usize,
     max_column: usize,
     scroll: ScrollHandle,
+    jump: Option<jump::Jump>,
 }
 
 impl FileSearchPreview {
@@ -158,6 +163,7 @@ impl FileSearchPreview {
         let host_mount = host_owner.attach();
         Self { parent, root, receipt, owner, mount, action_owner, action_mount, host_owner, host_mount, dock_source: None,
             parent_mount, popup, focus: cx.focus_handle(), document_focus: cx.focus_handle(), explorer_focus: cx.focus_handle(),
+            presentation_focus: cx.focus_handle(), close_focus: cx.focus_handle(), jump: None,
             title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(), outer_scroll: ScrollHandle::new(), collapsed: false,
             copy_path_focus: cx.focus_handle(), copy_line_focus: cx.focus_handle(), pending: false,
             effect_lease: None, focus_guard: None, activation_guard: None, feedback: None,
@@ -174,6 +180,7 @@ impl FileSearchPreview {
         self.host = host; self.native = Some(native); self.popup = true; self.parent_mount = parent_mount;
         if let Some(focus) = return_focus { self.retarget_return(focus); }
         self.focus = cx.focus_handle(); self.document_focus = cx.focus_handle(); self.explorer_focus = cx.focus_handle();
+        self.presentation_focus = cx.focus_handle(); self.close_focus = cx.focus_handle();
         self.copy_path_focus = cx.focus_handle(); self.copy_line_focus = cx.focus_handle();
         self.action_mount = self.action_owner.attach();
         self.host_mount = self.host_owner.attach();
@@ -312,7 +319,7 @@ impl FileSearchPreview {
             let Some(revision) = self.current_root_revision() else { return };
             Some(revision)
         };
-        if (action == PreviewAction::CopyLine && self.found.is_none()) || self.pending || !self.scope_current()
+        if self.pending || !self.scope_current()
             || self.host.window_id() != window.window_handle().window_id() || !window.is_window_active()
             || window.has_active_dialog(cx) || current_foreground_identity() != Some(native.identity) { return; }
         let Some(parent) = self.parent.upgrade() else { return; };
@@ -328,6 +335,11 @@ impl FileSearchPreview {
         let focus = match action { PreviewAction::Explorer => &self.explorer_focus, PreviewAction::CopyPath => &self.copy_path_focus, PreviewAction::CopyLine => &self.copy_line_focus }.clone();
         focus.focus(window, cx);
         if !focus.is_focused(window) { return; }
+        if action == PreviewAction::CopyLine && self.found.is_none() {
+            self.feedback = Some(MISSING_MATCH.into());
+            cx.notify();
+            return;
+        }
         let Some(permit) = self.admission.admit() else { return; };
         let lease = Arc::new(AtomicBool::new(true));
         let admitted = root.update(cx, |root, cx| {
@@ -385,7 +397,10 @@ impl FileSearchPreview {
                     #[cfg(not(windows))]
                     { let _ = (path, current, directory); Err("Explorer requires Windows.".into()) }
                 }
-                PreviewAction::CopyPath | PreviewAction::CopyLine => copy_if_current(&multi_launcher::clipboard_modify::ArboardClipboardBackend, payload.as_deref().unwrap_or_default(), &current),
+                PreviewAction::CopyPath | PreviewAction::CopyLine => match payload.as_deref() {
+                    Some(text) => copy_if_current(&multi_launcher::clipboard_modify::ArboardClipboardBackend, text, &current),
+                    None => Err(MISSING_MATCH.into()),
+                },
             }
         });
         let root = self.root.clone();
@@ -510,6 +525,7 @@ impl FileSearchPreview {
             .role(Role::Document)
             .aria_label("File Search Preview document")
             .track_focus(&self.document_focus)
+            .tab_index(0)
             .flex().flex_col().gap_2()
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers == Modifiers::default() && view.document_focus.is_focused(window)
@@ -560,7 +576,10 @@ impl FileSearchPreview {
                 pane.child(Label::new(message.clone()).id("file-search-preview-action-feedback"))
             })
             .when_some(line_count, |pane, line_count| {
-                pane.child(self.render_lines(line_count, cx))
+                pane.when(line_count > 0, |pane| pane.child(self.jump_target(
+                    Label::new("Preview text · Page Up / Page Down").id("file-search-preview-text-heading"),
+                    "content", "Preview text", &self.document_focus, true, cx)))
+                    .child(self.render_lines(line_count, cx))
                     .when(line_count > 0, |pane| pane.child(self.render_navigation(line_count, cx)))
             })
             .into_any_element()
@@ -618,11 +637,13 @@ impl FileSearchPreview {
         [
             Button::new("preview-prev")
                 .label("Previous lines")
+                .tab_stop(true)
                 .disabled(self.line_offset == 0)
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("pageup", cx); }))
                 .into_any_element(),
             Button::new("preview-next")
                 .label("Next lines")
+                .tab_stop(true)
                 .disabled(self.line_offset + MAX_LINES >= line_count)
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("pagedown", cx); }))
                 .into_any_element(),
@@ -634,11 +655,13 @@ impl FileSearchPreview {
         [
             Button::new("preview-left")
                 .label("Previous columns")
+                .tab_stop(true)
                 .disabled(self.column_offset == 0)
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("left", cx); }))
                 .into_any_element(),
             Button::new("preview-right")
                 .label("Next columns")
+                .tab_stop(true)
                 .disabled(column_navigation(self.column_offset, self.max_column, "right") == Some(self.column_offset))
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("right", cx); }))
                 .into_any_element(),
@@ -652,7 +675,7 @@ impl FileSearchPreview {
             .flex_wrap()
             .gap_2()
             .children(self.render_path_actions(cx))
-            .children(self.render_copy_match_action(cx))
+            .child(self.render_copy_match_action(cx))
             .into_any_element()
     }
 
@@ -661,42 +684,36 @@ impl FileSearchPreview {
         let explorer_receipt = self.action_mount.clone();
         let path_receipt = self.action_mount.clone();
         [
-            Button::new("file-search-preview-explorer")
+            self.jump_button("open", "Open in Explorer", Button::new("file-search-preview-explorer")
                 .label("Open in Explorer")
                 .tab_stop(true)
                 .track_focus(&self.explorer_focus)
                 .disabled(self.pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.start_action(PreviewAction::Explorer, &explorer_receipt, window, cx);
-                }))
-                .into_any_element(),
-            Button::new("file-search-preview-copy-path")
+                })), &self.explorer_focus, !self.pending, cx),
+            self.jump_button("copy-path", "Copy full path", Button::new("file-search-preview-copy-path")
                 .label("Copy Full Path")
                 .tab_stop(true)
                 .track_focus(&self.copy_path_focus)
                 .disabled(self.pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.start_action(PreviewAction::CopyPath, &path_receipt, window, cx);
-                }))
-                .into_any_element(),
+                })), &self.copy_path_focus, !self.pending, cx),
         ]
     }
 
     #[inline(never)]
-    fn render_copy_match_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.found.as_ref()?;
+    fn render_copy_match_action(&self, cx: &mut Context<Self>) -> AnyElement {
         let receipt = self.action_mount.clone();
-        Some(
-            Button::new("file-search-preview-copy-line")
-                .label("Copy Matching Line")
-                .tab_stop(true)
-                .track_focus(&self.copy_line_focus)
-                .disabled(self.pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.start_action(PreviewAction::CopyLine, &receipt, window, cx);
-                }))
-                .into_any_element(),
-        )
+        self.jump_button("copy-line", "Copy matching line", Button::new("file-search-preview-copy-line")
+            .label("Copy Matching Line")
+            .tab_stop(true)
+            .track_focus(&self.copy_line_focus)
+            .disabled(self.pending)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.start_action(PreviewAction::CopyLine, &receipt, window, cx);
+            })), &self.copy_line_focus, !self.pending, cx)
     }
 
     #[inline(never)]
@@ -704,9 +721,10 @@ impl FileSearchPreview {
         let parent = self.parent.clone();
         let owner = cx.entity_id();
         let return_receipt = self.action_mount.clone();
-        Button::new("file-search-preview-return")
+        self.jump_button("close", "Close preview", Button::new("file-search-preview-return")
             .label("Return to Search")
             .tab_stop(true)
+            .track_focus(&self.close_focus)
             .on_click(cx.listener(move |_, _, window, cx| {
                 let parent = parent.clone();
                 let receipt = return_receipt.clone();
@@ -715,8 +733,7 @@ impl FileSearchPreview {
                         parent.close_preview_if_action(owner, &receipt, false, window, cx);
                     });
                 });
-            }))
-            .into_any_element()
+            })), &self.close_focus, true, cx)
     }
 
     #[inline(never)]
@@ -724,9 +741,10 @@ impl FileSearchPreview {
         let parent = self.parent.clone();
         let id = cx.entity_id();
         let receipt = self.action_mount.clone();
-        div().flex().child(Button::new("file-preview-rehost")
+        div().flex().child(self.jump_button("presentation", "Dock or pop out", Button::new("file-preview-rehost")
             .label(if self.popup { "Dock" } else { "Pop Out" })
             .tab_stop(true)
+            .track_focus(&self.presentation_focus)
             .disabled(self.pending || self.dock_source.is_some())
             .on_click(cx.listener(move |_, _, window, cx| {
                 let parent = parent.clone();
@@ -734,14 +752,15 @@ impl FileSearchPreview {
                 window.defer(cx, move |window, app| {
                     let _ = parent.update(app, |parent, cx| parent.request_child_rehost(id, &receipt, window, cx));
                 });
-            }))).into_any_element()
+            })), &self.presentation_focus, !self.pending && self.dock_source.is_none(), cx)).into_any_element()
     }
 }
 
 impl Render for FileSearchPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let parent_escape = self.parent.clone(); let escape_receipt = self.action_mount.clone(); let child_id = cx.entity_id();
-        div().id("file-search-preview").track_focus(&self.focus).flex().flex_col().gap_2().p_3()
+        let publisher = self.begin_jump(window, cx);
+        div().id("file-search-preview").key_context("FileSearchPreviewPane").track_focus(&self.focus).flex().flex_col().gap_2().p_3()
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if view.scope_current() && view.action_is_current(&escape_receipt) && event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default() && view.owns_focus(window, cx) {
@@ -751,15 +770,24 @@ impl Render for FileSearchPreview {
                             parent.close_preview_if_action(child_id, &receipt, true, window, cx)); }); }
                 }
             }))
-            .child(self.render_host_action(cx))
+            .child(div().flex().gap_2().child(self.render_host_action(cx)).child(self.render_return_action(cx)))
             .child(self.render_document(cx))
-            .child(div().flex().child(self.render_return_action(cx)))
+            .children(publisher)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{copy_if_current, line_segments, line_navigation, PreviewAction, MAX_LINE_CHARS, MAX_LINES};
+
+    #[test]
+    fn preview_copy_distinguishes_missing_and_empty_matching_lines() {
+        let path = std::path::Path::new("example.txt");
+        assert_eq!(PreviewAction::CopyPath.payload(path, None).as_deref(), Some("example.txt"));
+        assert_eq!(PreviewAction::CopyLine.payload(path, None), None);
+        assert_eq!(PreviewAction::CopyLine.payload(path, Some("")).as_deref(), Some(""));
+        assert_eq!(PreviewAction::CopyLine.payload(path, Some("match")).as_deref(), Some("match"));
+    }
     use multi_launcher::file_search::{model::ContentMatch, preview::{preview_file, PreviewRequest}};
 
     #[test]

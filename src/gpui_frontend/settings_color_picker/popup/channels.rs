@@ -240,7 +240,8 @@ impl NumericChannels {
             .child(Radio::new(normal_id).small().label("Normal"))
             .child(Radio::new(additive_id).small().label("Additive"))
             .on_change(cx.listener(move |view, selected: &usize, window, cx| {
-                if !view.channel_current(0, &token, window, cx)
+                if !view.blending_visible()
+                    || !view.channel_current(0, &token, window, cx)
                     || view.numeric_channels().is_none_or(|row| row.composing(cx))
                 {
                     return;

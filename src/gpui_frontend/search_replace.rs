@@ -11,12 +11,14 @@ use multi_launcher::{
     },
     plugins::search_replace::SearchReplacePlugin,
     search_replace::{
-        MatchId, ReplacementCandidate, ReplacementCandidateReadiness, ReplacementMode, ReplacementRevision, ReplacementSpec,
+        MatchId, ReplacementCandidate, ReplacementCandidateReadiness, ReplacementFileCandidate, ReplacementFileReadiness,
+        ReplacementMode, ReplacementRevision, ReplacementSpec,
         SearchCoordinator, SearchFilterSpec, SearchGeneration, SearchLimits, SearchPattern,
         SearchPatternMode, SearchRevision, SearchStatus, SearchTicket, TextSearchRequest,
         TextSearchResult,
     },
 };
+mod jump;
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::SearchReplace;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 560.,
@@ -51,6 +53,12 @@ pub(super) fn provider_is_current(
 }
 
 const EXTENSIONS: &str = "rs, txt, md, toml, json";
+
+fn confirmation_files(candidate: &ReplacementCandidate) -> impl Iterator<Item = &ReplacementFileCandidate> {
+    candidate.files().iter().filter(|file| {
+        !file.selected_match_ids().is_empty() && file.readiness() == ReplacementFileReadiness::Ready
+    })
+}
 
 fn check_indicator(
     checked: bool,
@@ -329,6 +337,27 @@ enum Confirmation {
     Restore { mount: MountIdentity, id: String, status: ReplaceTransactionStatus, recovery: bool },
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ApplyBasis {
+    revision: u64,
+    search_revision: SearchRevision,
+    generation: SearchGeneration,
+    replacement_revision: ReplacementRevision,
+    selected: Vec<MatchId>,
+}
+
+impl ApplyBasis {
+    fn capture(revision: u64, candidate: &ReplacementCandidate) -> Self {
+        Self {
+            revision,
+            search_revision: candidate.search_revision(),
+            generation: candidate.search_generation(),
+            replacement_revision: candidate.replacement_revision(),
+            selected: candidate.selected_match_ids().to_vec(),
+        }
+    }
+}
+
 pub(super) struct SearchReplaceView {
     pub(super) open: bool,
     pub(super) mount: MountIdentity,
@@ -347,6 +376,7 @@ pub(super) struct SearchReplaceView {
     runtime: ReplaceSlot,
     confirmation: Option<Confirmation>,
     confirmation_revision: u64,
+    confirmation_cancel_focus: FocusHandle,
     confirming: bool,
     scope: Scope,
     query: Entity<InputState>,
@@ -369,12 +399,19 @@ pub(super) struct SearchReplaceView {
     preview_running: bool,
     files_scroll: UniformListScrollHandle,
     matches_scroll: UniformListScrollHandle,
+    body_scroll: ScrollHandle,
+    jump: jump::Paint,
 }
 
 impl SearchReplaceView {
+    fn apply_basis(&self) -> Option<ApplyBasis> {
+        self.review.as_ref()?.candidate.as_ref().map(|candidate| ApplyBasis::capture(self.revision, candidate))
+    }
+
     fn begin_apply(&mut self, mount: MountIdentity, cx: &mut Context<Self>) {
         let runtime = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.current(mount) || runtime.busy || runtime.error.is_some() || runtime.worker.is_none()
+        if !self.current(mount) || self.confirmation.is_some() || self.confirming || self.picker.is_some()
+            || runtime.busy || runtime.error.is_some() || runtime.worker.is_none()
             || runtime.blocks_apply()
         { return; }
         let Some(candidate) = self.review.as_ref().and_then(|r| r.candidate.as_ref())
@@ -387,7 +424,8 @@ impl SearchReplaceView {
 
     fn begin_restore(&mut self, mount: MountIdentity, id: &str, recovery: bool, cx: &mut Context<Self>) {
         let runtime = self.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.current(mount) || runtime.busy || runtime.error.is_some() { return; }
+        if !self.current(mount) || self.confirmation.is_some() || self.confirming || self.picker.is_some()
+            || runtime.busy || runtime.error.is_some() { return; }
         let Some(receipt) = runtime.receipts.iter().find(|r| r.id() == id) else { return; };
         let status = receipt.status();
         if if recovery { !status.blocks_new_apply() } else {
@@ -508,9 +546,15 @@ impl SearchReplaceView {
             && !runtime.blocks_apply()
             && self.review.as_ref().and_then(|r| r.candidate.as_ref())
                 .is_some_and(|c| c.readiness() == ReplacementCandidateReadiness::Ready && !c.selected_match_ids().is_empty());
+        let painted_basis = self.apply_basis();
+        let apply = Button::new("replace-review-apply").label("Review Apply…").disabled(!can_apply)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if painted_basis.is_none() || view.apply_basis() != painted_basis { return; }
+                view.begin_apply(mount, cx);
+                if view.confirmation.is_some() { view.confirmation_cancel_focus.focus(window, cx); }
+            }));
         let mut panel = div().flex().flex_col().gap_2()
-            .child(Button::new("replace-review-apply").label("Review Apply…").disabled(!can_apply)
-                .on_click(cx.listener(move |view, _, _, cx| view.begin_apply(mount, cx))));
+            .child(self.jump.button(apply, "review-apply", "Review Apply", 9000, can_apply, cx));
         if let Some(error) = &runtime.error {
             panel = panel.child(Label::new(format!("Recovery journal unavailable: {error}")));
         }
@@ -518,56 +562,104 @@ impl SearchReplaceView {
             let progress = runtime.worker.as_ref().and_then(|worker| worker.snapshot().progress);
             panel = panel.child(Label::new(progress.map(|p| format!("{} — {}/{}", p.message, p.completed, p.total))
                 .unwrap_or_else(|| "Replacement operation running…".into())));
-            panel = panel.child(Button::new("replace-cancel-operation").label("Cancel operation")
+            panel = panel.child(self.jump.button(Button::new("replace-cancel-operation").label("Cancel operation")
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if view.current(mount) && let Some(worker) = view.runtime.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worker.as_ref() {
                         worker.cancel_active();
                     }
                     cx.notify();
-                })));
+                })), "cancel-operation", "Cancel operation", 9001, true, cx));
         }
         for (index, receipt) in runtime.receipts.iter().enumerate() {
             let id = receipt.id().to_owned();
             let recovery = receipt.status().blocks_new_apply();
             let eligible = recovery || matches!(receipt.status(), ReplaceTransactionStatus::Applied | ReplaceTransactionStatus::Partial);
-            let mut row = div().flex().flex_col()
-                .child(Label::new(format!("{} — {:?} — {}", receipt.id(), receipt.status(), receipt.message())));
-            for entry in receipt.entries() {
-                row = row.child(Label::new(format!("{} — {:?}", entry.path().display(), entry.outcome())));
+            let mut row = div().id(("replace-receipt", index)).flex().flex_col()
+                .child(Label::new(format!("{} — {:?} — {}", receipt.id(), receipt.status(), receipt.message())).id("summary"));
+            for (entry_index, entry) in receipt.entries().iter().enumerate() {
+                row = row.child(Label::new(format!("{} — {:?}", entry.path().display(), entry.outcome()))
+                    .id(("replace-receipt-entry", entry_index)));
             }
             if eligible {
-                row = row.child(Button::new(("replace-receipt-action", index))
+                row = row.child(self.jump.button(Button::new(("replace-receipt-action", index))
                     .label(if recovery { "Recover…" } else { "Restore…" }).disabled(runtime.busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.begin_restore(mount, &id, recovery, cx))));
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.begin_restore(mount, &id, recovery, cx);
+                        if view.confirmation.is_some() { view.confirmation_cancel_focus.focus(window, cx); }
+                    })), format!("receipt/{index}/action"), if recovery { "Recover receipt" } else { "Restore receipt" },
+                    9100 + index as u64, !runtime.busy, cx));
             }
             panel = panel.child(row);
         }
-        if let Some(confirmation) = &self.confirmation {
-            let confirmation_revision = self.confirmation_revision;
-            let mut dialog = div().flex().flex_col().gap_2();
-            match confirmation {
-                Confirmation::Apply { candidate, .. } => {
-                    dialog = dialog.child(Label::new(format!("Confirm Search and Replace — {} files, {} approved matches",
-                        candidate.summary().affected_files(), candidate.summary().approved_matches())));
-                    for file in candidate.files() {
-                        dialog = dialog.child(Label::new(file.original_snapshot().path().display().to_string()));
-                    }
-                }
-                Confirmation::Restore { id, recovery, .. } => {
-                    dialog = dialog.child(Label::new(format!("Confirm {} for transaction {id}?", if *recovery { "Recovery" } else { "Restore" })));
-                }
-            }
-            dialog = dialog.child(Button::new("replace-confirm").label("Confirm")
-                .on_click(cx.listener(move |view, _, _, cx| view.confirm_operation(mount, confirmation_revision, cx))))
-                .child(Button::new("replace-cancel-confirm").label("Cancel")
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.current(mount) && view.confirmation_revision == confirmation_revision { view.confirmation = None; cx.notify(); }
-                    })));
-            panel = panel.child(dialog);
-        } else if self.confirming {
+        if self.confirming {
             panel = panel.child(Label::new("Validating confirmed replacement…"));
         }
         panel.into_any_element()
+    }
+
+    fn confirmation_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(confirmation) = &self.confirmation else { return div().into_any_element(); };
+        let mount = self.mount;
+        let revision = self.confirmation_revision;
+        let mut details = div().flex().flex_col().gap_2();
+        let confirm_label = match confirmation {
+            Confirmation::Apply { candidate, .. } => {
+                let summary = candidate.summary();
+                details = details
+                    .child(Label::new("This confirmation freezes the exact candidate bytes and approved matches."))
+                    .child(Label::new(format!("Files: {} · approved matches: {} · estimated changed bytes: {} · search generation: {} · replacement revision: {}",
+                        summary.affected_files(), summary.approved_matches(), summary.estimated_changed_bytes(),
+                        candidate.search_generation().0, candidate.replacement_revision().0)))
+                    .child(Label::new("Apply rechecks source identities and bytes. Stale files are skipped. Recovery copies and durable receipts are recorded before changes. Cancellation and failures can leave a partial batch."));
+                let mut roots = HashSet::new();
+                for (index, file) in confirmation_files(candidate).enumerate() {
+                    let original = file.original_snapshot();
+                    if roots.insert(original.root()) {
+                        details = details.child(Label::new(format!("Root: {}", original.root().display()))
+                            .id(("replace-confirm-root", index)));
+                    }
+                    let selected: HashSet<_> = file.selected_match_ids().iter().collect();
+                    let lines: Vec<_> = original.matches().iter()
+                        .filter(|span| selected.contains(span.id()))
+                        .map(|span| span.first_line().to_string()).collect();
+                    details = details.child(div().id(("replace-confirm-file", index)).flex().flex_col()
+                        .child(Label::new(original.path().display().to_string()).id("path"))
+                        .child(Label::new(format!("{} approved matches · lines {} · source {} bytes · proposed {} bytes",
+                            file.selected_match_ids().len(), lines.join(", "), original.length(), file.output_bytes().len())).id("summary"))
+                        .child(Label::new(format!("Source SHA-256 {:02x?} · proposed SHA-256 {:02x?}",
+                            original.content_sha256(), file.output_sha256())).id("hashes")));
+                }
+                "Confirm and Apply"
+            }
+            Confirmation::Restore { id, recovery, .. } => {
+                details = details
+                    .child(Label::new(format!("Receipt: {id}")))
+                    .child(Label::new(if *recovery {
+                        "Recovery reconciles only recorded staging names and identities. Conflicting occupants are retained and reported."
+                    } else {
+                        "Restore checks recorded post-write identities and restores only matching files. Edited or replaced files are refused."
+                    }))
+                    .child(Label::new("Per-file outcomes and partial results remain in the receipt."));
+                if *recovery { "Confirm Recovery" } else { "Confirm Restore" }
+            }
+        };
+        let confirm = self.jump.button(Button::new("replace-confirm").label(confirm_label)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.confirm_operation(mount, revision, cx);
+                if view.confirmation.is_none() { view.focus.focus(window, cx); }
+            })), "confirmation/confirm", confirm_label, 0, true, cx);
+        let cancel = self.jump.fixed_button(Button::new("replace-cancel-confirm").label("Cancel")
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.current(mount) && view.confirmation_revision == revision {
+                    view.confirmation = None;
+                    view.focus.focus(window, cx);
+                    cx.notify();
+                }
+            })), "confirmation/cancel", "Cancel", 1, &self.confirmation_cancel_focus, cx);
+        div().flex().flex_col().gap_2().min_h(px(0.)).flex_1()
+            .child(Label::new("Confirm Search and Replace"))
+            .child(div().id("replace-confirmation-details").flex_1().min_h(px(0.)).overflow_y_scroll().child(details))
+            .child(div().flex().gap_2().child(confirm).child(cancel)).into_any_element()
     }
 
     fn new(
@@ -614,6 +706,7 @@ impl SearchReplaceView {
             runtime,
             confirmation: None,
             confirmation_revision: 0,
+            confirmation_cancel_focus: cx.focus_handle(),
             confirming: false,
             resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
@@ -638,6 +731,8 @@ impl SearchReplaceView {
             preview_running: false,
             files_scroll: Default::default(),
             matches_scroll: Default::default(),
+            body_scroll: ScrollHandle::new(),
+            jump: Default::default(),
         }
     }
 
@@ -815,6 +910,7 @@ impl SearchReplaceView {
     }
 
     pub(super) fn retire(&mut self) {
+        self.jump = Default::default();
         self.owner.retire();
         self.arrival_focus = None;
         self.open = false;
@@ -1109,7 +1205,7 @@ impl SearchReplaceView {
             .flex_shrink_0()
             .flex_wrap()
             .gap_2()
-            .child(
+            .child(self.jump.button(
                 Button::new("replace-root")
                     .label("Choose root folder…")
                     .disabled(picking)
@@ -1118,8 +1214,9 @@ impl SearchReplaceView {
                             view.choose_root(window, cx)
                         }
                     })),
-            )
-            .child(
+                "root", "Choose root folder", 0, !picking, cx,
+            ))
+            .child(self.jump.button(
                 Button::new("replace-search")
                     .label("Search / Refresh")
                     .disabled(
@@ -1132,9 +1229,11 @@ impl SearchReplaceView {
                             view.search(cx)
                         }
                     })),
-            )
+                "search", "Search / Refresh", 1,
+                !picking && self.scope.root.is_some() && !self.query.read(cx).value().is_empty(), cx,
+            ))
             .child(Label::new(path).id("replace-root-path").truncate())
-            .child(
+            .child(self.jump.checkbox(
                 Checkbox::new("replace-recursive")
                     .checked(self.scope.recursive)
                     .disabled(picking)
@@ -1161,7 +1260,8 @@ impl SearchReplaceView {
                             }
                         });
                     }),
-            )
+                "recursive".into(), "Include subfolders", 2, !picking, cx,
+            ))
             .into_any_element()
     }
 
@@ -1180,12 +1280,50 @@ impl SearchReplaceView {
         let owner = cx.weak_entity();
         let result = review.result.clone();
         let row_indices = visible.clone();
-        let file_list = gpui_kit::uniform_list("replace-files", visible.len(), move |range, _, _| {
+        let file_paint = self.jump.clone();
+        let file_approved = review.approved.clone();
+        let file_list = gpui_kit::uniform_list("replace-files", visible.len(), move |range, _, app| {
             range
                 .filter_map(|visible_index| {
                     let i = *row_indices.get(visible_index)?;
                     let file = result.matched_files().get(i)?;
                     let weak = owner.clone();
+                    let approve = owner.clone();
+                    let checked = !file.matches().is_empty() && file.matches().iter().all(|span| file_approved.contains(span.id()));
+                    let checkbox = Checkbox::new(("replace-file-approve", i)).checked(checked)
+                        .accessibility_label("Approve file matches")
+                        .child(check_indicator(checked, appearance::current(app).palette))
+                        .on_change(move |state, _, _, app| {
+                            let _ = approve.update(app, |view, cx| {
+                                if view.current(mount) && view.file_view_revision == view_revision
+                                    && view.review.as_mut().is_some_and(|r| r.approve_visible(
+                                        generation, &[i], state == CheckboxState::Checked))
+                                { view.request_preview(cx); }
+                            });
+                        });
+                    let checkbox = file_paint.checkbox(checkbox, format!("file/{generation:?}/{i}/approve"),
+                        "Approve file matches", 100 + visible_index as u64 * 2, true, app);
+                    let button = Button::new(("replace-file", i))
+                        .label(format!(
+                            "{}{} · {} matches",
+                            if i == file_index { "› " } else { "" },
+                            file.display_path(), file.matches().len()
+                        ))
+                        .on_click(move |_, _, app| {
+                            let _ = weak.update(app, |view, cx| {
+                                if view.current(mount) && view.file_view_revision == view_revision
+                                    && let Some(review) = &mut view.review
+                                    && review.result.generation() == generation && review.file != i
+                                {
+                                    review.file = i;
+                                    review.inspected = None;
+                                    view.matches_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    let button = file_paint.button(button, format!("file/{generation:?}/{i}/inspect"),
+                        "Inspect file result", 101 + visible_index as u64 * 2, true, app);
                     Some(
                         div()
                             .id(SharedString::from(format!(
@@ -1195,30 +1333,7 @@ impl SearchReplaceView {
                             .flex()
                             .items_center()
                             .h(px(34.))
-                            .child(
-                                Button::new(("replace-file", i))
-                                    .label(format!(
-                                        "{}{} · {} matches",
-                                        if i == file_index { "› " } else { "" },
-                                        file.display_path(),
-                                        file.matches().len()
-                                    ))
-                                    .on_click(move |_, _, app| {
-                                        let _ = weak.update(app, |view, cx| {
-                                            if view.current(mount)
-                                                && let Some(review) = &mut view.review
-                                                && review.result.generation() == generation
-                                                && review.file != i
-                                            {
-                                                review.file = i;
-                                                review.inspected = None;
-                                                view.matches_scroll
-                                                    .scroll_to_item(0, ScrollStrategy::Top);
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            )
+                            .child(checkbox).child(button)
                             .into_any_element(),
                     )
                 })
@@ -1232,10 +1347,11 @@ impl SearchReplaceView {
         let approved = review.approved.clone();
         let inspected = review.inspected;
         let palette = appearance::current(cx).palette;
+        let match_paint = self.jump.clone();
         let matches = gpui_kit::uniform_list(
             "replace-matches",
             file.matches().len(),
-            move |range, _, _| {
+            move |range, _, app| {
                 range
                     .filter_map(|i| {
                         let span = result.matched_files().get(file_index)?.matches().get(i)?;
@@ -1254,6 +1370,33 @@ impl SearchReplaceView {
                             span.after_context()
                         )
                         .replace(['\r', '\n'], " ");
+                        let checkbox = Checkbox::new(("replace-approve", i))
+                            .checked(checked).size(px(26.)).flex_shrink_0().items_center().justify_center()
+                            .accessibility_label(format!("Approve match {}", id.ordinal() + 1))
+                            .child(check_indicator(checked, palette))
+                            .on_change(move |state, _, _, app| {
+                                let _ = weak.update(app, |view, cx| {
+                                    if view.current(mount) && view.review.as_mut().is_some_and(|r| {
+                                        r.result.generation() == generation
+                                            && r.approve(file_index, i, &id, state == CheckboxState::Checked)
+                                    }) { view.request_preview(cx); }
+                                });
+                            });
+                        let checkbox = match_paint.checkbox(checkbox, format!("match/{generation:?}/{file_index}/{i}/approve"),
+                            "Approve match", 5000 + i as u64 * 2, true, app);
+                        let inspect_button = Button::new(("replace-inspect", i)).label(text).on_click(
+                            move |_, _, app| {
+                                let _ = inspect.update(app, |view, cx| {
+                                    if view.current(mount) && let Some(review) = &mut view.review
+                                        && review.result.generation() == generation && review.file == file_index
+                                    {
+                                        review.inspected = Some(i);
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        let inspect_button = match_paint.button(inspect_button, format!("match/{generation:?}/{file_index}/{i}/inspect"),
+                            "Inspect match", 5001 + i as u64 * 2, true, app);
                         Some(
                             div()
                                 .id(SharedString::from(format!(
@@ -1264,49 +1407,7 @@ impl SearchReplaceView {
                                 .items_center()
                                 .h(px(34.))
                                 .gap_2()
-                                .child(
-                                    Checkbox::new(("replace-approve", i))
-                                        .checked(checked)
-                                        .size(px(26.))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .justify_center()
-                                        .accessibility_label(format!(
-                                            "Approve match {}",
-                                            id.ordinal() + 1
-                                        ))
-                                        .child(check_indicator(checked, palette))
-                                        .on_change(move |state, _, _, app| {
-                                            let _ = weak.update(app, |view, cx| {
-                                                if view.current(mount)
-                                                    && view.review.as_mut().is_some_and(|r| {
-                                                        r.approve(
-                                                            file_index,
-                                                            i,
-                                                            &id,
-                                                            state == CheckboxState::Checked,
-                                                        )
-                                                    })
-                                                {
-                                                    view.request_preview(cx);
-                                                }
-                                            });
-                                        }),
-                                )
-                                .child(Button::new(("replace-inspect", i)).label(text).on_click(
-                                    move |_, _, app| {
-                                        let _ = inspect.update(app, |view, cx| {
-                                            if view.current(mount)
-                                                && let Some(review) = &mut view.review
-                                                && review.result.generation() == generation
-                                                && review.file == file_index
-                                            {
-                                                review.inspected = Some(i);
-                                                cx.notify();
-                                            }
-                                        });
-                                    },
-                                ))
+                                .child(checkbox).child(inspect_button)
                                 .into_any_element(),
                         )
                     })
@@ -1333,8 +1434,9 @@ impl SearchReplaceView {
                 files.len(),
                 review.approved.len()
             )))
-            .child(div().max_w(px(520.)).child(Input::new(&self.file_filter).aria_label("Filter files by path")))
-            .child(Button::new("replace-file-sort").label(match self.file_sort {
+            .child(div().max_w(px(520.)).child(self.jump.field(Input::new(&self.file_filter).aria_label("Filter files by path"),
+                "file-filter", "Filter files", 20, self.file_filter.read(cx).focus_handle(cx), cx)))
+            .child(self.jump.button(Button::new("replace-file-sort").label(match self.file_sort {
                 FileSort::Path => "Sort: Path order",
                 FileSort::MatchCount => "Sort: Match count",
             }).on_click(cx.listener(|view, _, _, cx| {
@@ -1345,11 +1447,11 @@ impl SearchReplaceView {
                 view.file_view_revision = view.file_view_revision.wrapping_add(1);
                 view.files_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
-            })))
+            })), "file-sort", "Sort files", 21, true, cx))
             .child(div().flex().gap_2().children([true, false].into_iter().map(|checked| {
                 let indices = visible.clone();
                 let owner = cx.weak_entity();
-                Button::new(if checked { "replace-select-visible" } else { "replace-clear-visible" })
+                let button = Button::new(if checked { "replace-select-visible" } else { "replace-clear-visible" })
                     .label(if checked { "Select visible matches" } else { "Clear visible matches" })
                     .on_click(move |_, _, app| {
                         let _ = owner.update(app, |view, cx| {
@@ -1359,7 +1461,10 @@ impl SearchReplaceView {
                                 view.request_preview(cx);
                             }
                         });
-                    })
+                    });
+                self.jump.button(button, if checked { "select-visible" } else { "clear-visible" },
+                    if checked { "Select visible matches" } else { "Clear visible matches" },
+                    if checked { 22 } else { 23 }, true, cx)
             })))
             .child(file_list)
             .child(Label::new(format!(
@@ -1477,6 +1582,13 @@ fn preview_columns(
 
 impl Render for SearchReplaceView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let publisher = self.prepare_jump(cx);
+        if self.confirmation.is_some() {
+            return div().id("replace-pane").role(Role::Group).aria_label("Search and Replace")
+                .key_context("SearchReplacePane").track_focus(&self.focus)
+                .size_full().flex().flex_col().min_h(px(0.)).min_w(px(0.)).gap_2().p_2()
+                .child(self.confirmation_panel(cx)).children(publisher).into_any_element();
+        }
         let mount = self.mount;
         let root = self.root.clone();
         let status = self
@@ -1502,48 +1614,54 @@ impl Render for SearchReplaceView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .child(Label::new(intro))
-            .child(Button::new("replace-advanced").label(if self.advanced { "Hide Advanced Filters" } else { "Advanced Filters" }).on_click(cx.listener(|view, _, _, cx| {
+            .child(self.jump.button(Button::new("replace-advanced").label(if self.advanced { "Hide Advanced Filters" } else { "Advanced Filters" }).on_click(cx.listener(|view, _, _, cx| {
                 view.advanced = !view.advanced;
                 cx.notify();
-            })))
+            })), "advanced", "Advanced filters", 3, true, cx))
             .child(Label::new("Search for"))
             .child(
                 div()
                     .max_w(px(520.))
                     .flex_shrink_0()
-                    .child(Input::new(&self.query).aria_label("Search pattern")),
+                    .child(self.jump.field(Input::new(&self.query).aria_label("Search pattern"),
+                        "pattern", "Search pattern", 4, self.query.read(cx).focus_handle(cx), cx)),
             )
-            .child(Button::new("replace-pattern-mode").label(if self.scope.regex { "Search mode: Rust regex" } else { "Search mode: Literal" }).on_click(cx.listener(|view, _, _, cx| {
+            .child(self.jump.button(Button::new("replace-pattern-mode").label(if self.scope.regex { "Search mode: Rust regex" } else { "Search mode: Literal" }).on_click(cx.listener(|view, _, _, cx| {
                 view.scope.regex = !view.scope.regex;
                 view.invalidate("Search mode changed. Run Search to refresh.");
                 cx.notify();
-            })))
-            .child(Button::new("replace-case").label(if self.scope.case_sensitive { "Case sensitive: On" } else { "Case sensitive: Off" }).on_click(cx.listener(|view, _, _, cx| {
+            })), "pattern-mode", "Search pattern mode", 5, true, cx))
+            .child(self.jump.button(Button::new("replace-case").label(if self.scope.case_sensitive { "Case sensitive: On" } else { "Case sensitive: Off" }).on_click(cx.listener(|view, _, _, cx| {
                 view.scope.case_sensitive = !view.scope.case_sensitive;
                 view.invalidate("Case sensitivity changed. Run Search to refresh.");
                 cx.notify();
-            })))
+            })), "case-sensitive", "Case sensitive", 6, true, cx))
             .child(Label::new("Replace with"))
             .child(
                 div()
                     .max_w(px(520.))
                     .flex_shrink_0()
-                    .child(Input::new(&self.replacement).aria_label("Replacement text")),
+                    .child(self.jump.field(Input::new(&self.replacement).aria_label("Replacement text"),
+                        "replacement", "Replacement text", 7, self.replacement.read(cx).focus_handle(cx), cx)),
             )
-            .child(Button::new("replace-replacement-mode").label(if self.replacement_captures { "Rust capture substitution" } else { "Literal replacement" }).on_click(cx.listener(|view, _, _, cx| {
+            .child(self.jump.button(Button::new("replace-replacement-mode").label(if self.replacement_captures { "Rust capture substitution" } else { "Literal replacement" }).on_click(cx.listener(|view, _, _, cx| {
                 view.replacement_captures = !view.replacement_captures;
                 view.request_preview(cx);
-            })))
+            })), "replacement-mode", "Replacement mode", 8, true, cx))
             .when(self.replacement_captures, |body| body.child(Label::new("Capture syntax: $1, ${name}, $$")))
             .when(self.advanced, |mut body| {
-                for (input, label, hint) in [
+                for (index, (input, label, hint)) in [
                     (&self.filter_inputs[0], "Extensions", "Comma separated; empty means all supported text extensions"),
                     (&self.filter_inputs[1], "Include globs", "One root-relative path glob per line"),
                     (&self.filter_inputs[2], "Exclude paths", "Root-relative file or folder paths, one per line"),
                     (&self.filter_inputs[3], "Exclude globs", "One root-relative path glob per line"),
-                ] {
-                    body = body.child(Label::new(label)).child(Textarea::new(input).aria_label(label)).child(Label::new(hint));
+                ].into_iter().enumerate() {
+                    body = body.child(Label::new(label).id(("replace-filter-label", index)))
+                        .child(self.jump.field(Textarea::new(input).aria_label(label),
+                        &format!("filter/{index}"), label, 9 + index as u64, input.read(cx).focus_handle(cx), cx))
+                        .child(Label::new(hint).id(("replace-filter-hint", index)));
                 }
                 body
             })
@@ -1557,7 +1675,7 @@ impl Render for SearchReplaceView {
                 generation: ticket.generation(),
             };
             body = body.child(
-                Button::new("replace-cancel")
+                self.jump.button(Button::new("replace-cancel")
                     .label("Cancel Search")
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let pending = view.pending.as_ref().map(|ticket| ticket.generation());
@@ -1567,7 +1685,7 @@ impl Render for SearchReplaceView {
                             view.invalidate("Search canceled. No files were changed.");
                             cx.notify();
                         }
-                    })),
+                    })), "cancel-search", "Cancel search", 13, true, cx),
             );
         }
         if let Some(review) = &self.review {
@@ -1597,10 +1715,10 @@ impl Render for SearchReplaceView {
                     .justify_between()
                     .items_center()
                     .pr_5()
-                    .when(self.popout, |row| row.child(Button::new("replace-dock").label("Dock").disabled(self.rehosting || self.picker.is_some()).on_click(cx.listener(move |view, _, window, cx| {
+                    .when(self.popout, |row| row.child(self.jump.button(Button::new("replace-dock").label("Dock").disabled(self.rehosting || self.picker.is_some()).on_click(cx.listener(move |view, _, window, cx| {
                         if view.current(mount) && view.is_mounted_in(window.window_handle().window_id(), true) { view.request_rehost(false, cx); }
-                    }))))
-                    .child(Button::new("replace-close").label("Close").on_click(
+                    })), "dock", "Dock", 10000, !self.rehosting && self.picker.is_none(), cx)))
+                    .child(self.jump.button(Button::new("replace-close").label("Close").on_click(
                         move |_, window, app| {
                             let root = root.clone();
                             window.defer(app, move |window, app| {
@@ -1609,9 +1727,11 @@ impl Render for SearchReplaceView {
                                 });
                             });
                         },
-                    ))
+                    ), "close", "Close", 10001, true, cx))
                     .child(Label::new("Apply requires confirmation. Recovery receipts retain backups.")),
             )
+            .children(publisher)
+            .into_any_element()
     }
 }
 
@@ -1756,7 +1876,11 @@ impl RootWindow {
             self.pane_escape_latched = true;
             if confirming {
                 if let Some(entity) = &self.search_replace_view {
-                    entity.update(cx, |view, cx| { view.confirmation = None; cx.notify(); });
+                    entity.update(cx, |view, cx| {
+                        view.confirmation = None;
+                        view.focus.focus(window, cx);
+                        cx.notify();
+                    });
                 }
             } else {
                 self.close_search_replace_view(mount, window, cx);
@@ -2344,6 +2468,12 @@ mod tests {
             candidate.files()[0].output_bytes().as_ref(),
             b"start Needle end\r\nsecond $1 here\r\n"
         );
+        let painted = super::ApplyBasis::capture(1, &candidate);
+        assert!(painted == super::ApplyBasis::capture(1, &candidate));
+        assert!(painted != super::ApplyBasis::capture(2, &candidate));
+        let mut changed_selection = painted.clone();
+        changed_selection.selected.clear();
+        assert!(painted != changed_selection);
         review.candidate = Some(candidate);
         assert!(review.approve(0, 1, &second, false));
         assert!(review.candidate.is_none() && review.approved.is_empty());
@@ -2386,6 +2516,15 @@ mod tests {
         assert_eq!(review.approved.len(), 1);
         assert_eq!(review.file, path_order[0]);
         assert_eq!(review.inspected, Some(0));
+        let candidate = super::preview(&review.result, &review.approved, "changed".into(),
+            super::ReplacementMode::Literal, 1).unwrap();
+        assert_eq!(candidate.files().len(), 3);
+        let files: Vec<_> = super::confirmation_files(&candidate).collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].original_snapshot().relative_path(), std::path::Path::new("a.txt"));
+        let noop = super::preview(&review.result, &review.approved, "needle".into(),
+            super::ReplacementMode::Literal, 2).unwrap();
+        assert_eq!(super::confirmation_files(&noop).count(), 0);
         for (name, contents) in [("a.txt", "needle"), ("b.txt", "needle needle"), ("c.txt", "needle")] {
             assert_eq!(std::fs::read_to_string(temp.path().join(name)).unwrap(), contents);
         }

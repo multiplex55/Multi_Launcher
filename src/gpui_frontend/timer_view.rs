@@ -471,6 +471,11 @@ impl TimerView {
             seconds: self.picker_seconds.clone(),
         }
     }
+
+    fn settled_readonly(&self, cx: &App) -> [bool; 5] {
+        let picker_readonly = !self.jump_scope(cx).picker_enabled;
+        [false, false, picker_readonly, picker_readonly, picker_readonly]
+    }
     fn sync_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.duration.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) { return; }
         let text = self.duration.read(cx).value().to_string();
@@ -685,8 +690,9 @@ impl TimerView {
         let id = self.transition_generation;
         self.accepted_dock_visibility_revision = None;
         let inputs = self.inputs();
-        let ordered = inputs.ordered();
-        let readonly = ordered.each_ref().map(|input| input.read(cx).presentation().is_readonly());
+        // The rendered inputs are read-only while rehosting. Transfer the
+        // settled form's editability rather than that transient state.
+        let readonly = self.settled_readonly(cx);
         let focus = self.requested_focus.take().unwrap_or(timer_host::FocusTarget::Duration);
         let source_host = self.host_receipt(self.visibility.request_revision.load(Ordering::Acquire));
         self.transfer_ticket = Some(timer_host::TransferTicket {
@@ -1000,6 +1006,10 @@ impl TimerView {
         if !window.is_window_active() || self.host_native.is_none_or(|native| {
             !native_window_is_valid(native) || current_foreground_identity() != Some(native.identity)
         }) { return; }
+        if !staged && self.host_popout {
+            self.deliver_pending_popout_focus(window, cx);
+            return;
+        }
         let target = if staged {
             self.transfer_ticket.as_ref().map(|ticket| ticket.focus)
                 .unwrap_or(timer_host::FocusTarget::Duration)
@@ -1013,6 +1023,32 @@ impl TimerView {
         }
     }
 
+    pub(super) fn deliver_pending_popout_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.requested_focus else { return; };
+        let contexts = window.context_stack();
+        if !self.host_popout || self.rehosting || self.busy.load(Ordering::Acquire)
+            || self.lost_recovery_pending || self.native_close_requested
+            || !window.is_window_active() || window.has_active_dialog(cx) || window.has_active_prompt()
+            || context_stack_has_primary(&contexts, "PopupMenu")
+            || context_stack_has_primary(&contexts, "Dialog")
+            || context_stack_has_primary(&contexts, "AlertDialog")
+            || !self.host_current(window, cx, true)
+            || !self.root.upgrade().is_some_and(|root| !root.read(cx).restart_admission.is_fenced())
+        {
+            return;
+        }
+        let focus = self.focus_handle_for(target, &self.inputs(), cx);
+        if !timer_host::pending_focus_available(window.focused(cx).as_ref(), &focus, &self.focus) {
+            // A newer control has already acquired focus in this window.
+            self.requested_focus = None;
+            return;
+        }
+        focus.focus(window, cx);
+        if focus.is_focused(window) {
+            self.requested_focus = None;
+        }
+    }
+
     fn focus_input_target(
         &self,
         target: timer_host::FocusTarget,
@@ -1020,21 +1056,30 @@ impl TimerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_handle_for(target, inputs, cx).focus(window, cx);
+    }
+
+    fn focus_handle_for(
+        &self,
+        target: timer_host::FocusTarget,
+        inputs: &timer_host::Inputs,
+        cx: &App,
+    ) -> FocusHandle {
         let target = if self.host_popout { target.in_popout() } else { target };
         match target {
-            timer_host::FocusTarget::Duration => inputs.duration.read(cx).focus_handle(cx).focus(window, cx),
-            timer_host::FocusTarget::Label => inputs.label.read(cx).focus_handle(cx).focus(window, cx),
-            timer_host::FocusTarget::Hours => inputs.hours.read(cx).focus_handle(cx).focus(window, cx),
-            timer_host::FocusTarget::Minutes => inputs.minutes.read(cx).focus_handle(cx).focus(window, cx),
-            timer_host::FocusTarget::Seconds => inputs.seconds.read(cx).focus_handle(cx).focus(window, cx),
-            timer_host::FocusTarget::Host => self.jump.host.focus(window, cx),
-            timer_host::FocusTarget::Sound => self.jump.sound.focus(window, cx),
-            timer_host::FocusTarget::Play => self.jump.play.focus(window, cx),
-            timer_host::FocusTarget::Start => self.jump.start.focus(window, cx),
-            timer_host::FocusTarget::Cancel => self.jump.cancel.focus(window, cx),
-            timer_host::FocusTarget::Panel => self.focus.focus(window, cx),
-            timer_host::FocusTarget::Title => self.title_focus.focus(window, cx),
-            timer_host::FocusTarget::Resize => self.resize_focus.focus(window, cx),
+            timer_host::FocusTarget::Duration => inputs.duration.read(cx).focus_handle(cx),
+            timer_host::FocusTarget::Label => inputs.label.read(cx).focus_handle(cx),
+            timer_host::FocusTarget::Hours => inputs.hours.read(cx).focus_handle(cx),
+            timer_host::FocusTarget::Minutes => inputs.minutes.read(cx).focus_handle(cx),
+            timer_host::FocusTarget::Seconds => inputs.seconds.read(cx).focus_handle(cx),
+            timer_host::FocusTarget::Host => self.jump.host.clone(),
+            timer_host::FocusTarget::Sound => self.jump.sound.clone(),
+            timer_host::FocusTarget::Play => self.jump.play.clone(),
+            timer_host::FocusTarget::Start => self.jump.start.clone(),
+            timer_host::FocusTarget::Cancel => self.jump.cancel.clone(),
+            timer_host::FocusTarget::Panel => self.focus.clone(),
+            timer_host::FocusTarget::Title => self.title_focus.clone(),
+            timer_host::FocusTarget::Resize => self.resize_focus.clone(),
         }
     }
 
@@ -1096,7 +1141,7 @@ impl TimerView {
         let id = self.transition_generation;
         self.accepted_dock_visibility_revision = None;
         let inputs = self.inputs();
-        let readonly = inputs.ordered().each_ref().map(|input| input.read(cx).presentation().is_readonly());
+        let readonly = self.settled_readonly(cx);
         self.transfer_ticket = Some(timer_host::TransferTicket {
             id, source: receipt.clone(), target_popout: false,
             focus: timer_host::FocusTarget::Duration, inputs, readonly,
@@ -1146,7 +1191,7 @@ impl TimerView {
             visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
         };
         let source = self.mount.clone();
-        self.requested_focus = Some(self.requested_focus.take().unwrap_or_else(|| self.focus_target(window, cx)));
+        self.requested_focus = Some(self.focus_target(window, cx));
         self.rehosting = true;
         self.feedback = None;
         let root = self.root.clone();

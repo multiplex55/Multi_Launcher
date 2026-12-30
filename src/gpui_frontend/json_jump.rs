@@ -165,6 +165,7 @@ impl Control {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Scope {
     revision: u64,
+    workspace_offset: u32,
     matches_ready: bool,
     minify_first: bool,
     popout: bool,
@@ -178,6 +179,7 @@ pub(super) struct Scope {
 impl Scope {
     pub fn new(view: &JsonWorkspace) -> Self {
         Self {
+            workspace_offset: view.workspace_scroll.offset().y.as_f32().to_bits(),
             matches_ready: view.tree_mode && {
                 let (_, active, pending) = view.session.tree_search_status();
                 active.is_some() && !pending
@@ -497,6 +499,7 @@ mod tests {
 
     const TEXT: Scope = Scope {
         revision: 3,
+        workspace_offset: 0,
         matches_ready: false,
         minify_first: false,
         popout: false,
@@ -538,7 +541,13 @@ mod tests {
         let busy = Scope { clipboard_active: true, can_rehost: false, ..TEXT };
         let checking = Scope { checking: true, ..busy };
         let transfer = Scope { rehosting: true, ..TEXT };
-        for stale in [busy, checking, transfer, Scope { revision: 4, ..TEXT }] {
+        for stale in [
+            busy,
+            checking,
+            transfer,
+            Scope { revision: 4, ..TEXT },
+            Scope { workspace_offset: (-32.0_f32).to_bits(), ..TEXT },
+        ] {
             assert!(!scope_allows(TEXT, stale));
         }
         let eligible = |scope| Control::ALL.into_iter()

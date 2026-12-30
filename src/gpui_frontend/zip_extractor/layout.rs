@@ -7,6 +7,16 @@ const ASCII_OUTPUT_CHARACTER_WIDTH: f32 = 14.0;
 const NON_ASCII_OUTPUT_CHARACTER_WIDTH: f32 = 26.0;
 const OUTPUT_ROW_PADDING_WIDTH: f32 = 16.0;
 
+fn issue_scroll_offset(key: &str, offset: Pixels, limit: Pixels) -> Option<Pixels> {
+    let y = match key {
+        "down" => offset - px(24.0), "up" => offset + px(24.0),
+        "pagedown" => offset - px(140.0), "pageup" => offset + px(140.0),
+        "home" => px(0.0), "end" => -limit,
+        _ => return None,
+    };
+    Some(y.clamp(-limit, px(0.0)))
+}
+
 pub(super) fn planned_output_label(output: &multi_launcher::archive::PlannedOutput) -> String {
     let suffix = if output.kind() == EntryKind::Directory {
         "/"
@@ -221,14 +231,76 @@ impl ZipExtractorView {
                 .id("zip-extract-progress"));
         }
         if let Some(issues) = &snapshot.plan_issues {
-            let mut details = div().id("zip-preview-issues").flex().flex_col().flex_shrink_0().max_h(px(160.0)).overflow_y_scroll()
-                .child(Label::new(format!("Preview found {} issues", issues.issues().len() + issues.omitted_issues())));
-            for (index, issue) in issues.issues().iter().enumerate() {
-                let target = issue.entry.map_or_else(|| "Selection".to_owned(), |entry| format!("Entry {}", entry.ordinal()));
-                details = details.child(Label::new(format!("{target}: {}", plan_issue_label(issue.reason))).id(("zip-preview-issue", index)));
-            }
-            if issues.is_truncated() {
-                details = details.child(Label::new(format!("{} additional issues omitted", issues.omitted_issues())));
+            let label = format!("Preview found {} issues", issues.issues().len().saturating_add(issues.omitted_issues()));
+            let title = format!("{} {label}", if self.issue_viewport.expanded { "▾" } else { "▸" });
+            let mount = self.mount.clone();
+            let report = issues.clone();
+            let generation = self.issue_viewport.generation;
+            let epoch = self.mode_epoch;
+            let toggle = Button::new("zip-preview-issue-toggle").label(title).small()
+                .track_focus(&self.issue_viewport.toggle_focus).tab_stop(true).disabled(locked)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount) || view.mode != Mode::Extract
+                        || view.mode_epoch != epoch || view.issue_viewport.generation != generation
+                        || !view.issue_viewport.matches(view.session.snapshot().plan_issues.as_ref())
+                        || !view.issue_viewport.report.as_ref().is_some_and(|current| Arc::ptr_eq(&report, current))
+                        || !view.current(window, cx)
+                    { return; }
+                    if view.issue_viewport.expanded && view.issue_viewport.focus.is_focused(window) {
+                        view.issue_viewport.toggle_focus.focus(window, cx);
+                    }
+                    view.issue_viewport.expanded = !view.issue_viewport.expanded;
+                    view.issue_viewport.scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }));
+            let mut details = div().id("zip-preview-issues").flex().flex_col().flex_shrink_0()
+                .child(self.jump.field(toggle, "issues-toggle".into(), &label, 17,
+                    self.issue_viewport.toggle_focus.clone(), locked, cx));
+            if self.issue_viewport.expanded {
+                let pointer_mount = self.mount.clone();
+                let keyboard_mount = self.mount.clone();
+                let focus = self.issue_viewport.focus.clone();
+                let scroll = self.issue_viewport.scroll.clone();
+                let pointer_report = issues.clone();
+                let keyboard_report = issues.clone();
+                let mut rows = div().id("zip-preview-issue-list").key_context("ZipPreviewIssues")
+                    .aria_label("ZIP preview issues").tab_stop(true).track_focus(&self.issue_viewport.focus)
+                    .flex().flex_col().w_full().min_h(px(20.0)).max_h(px(160.0)).overflow_y_scroll()
+                    .track_scroll(&self.issue_viewport.scroll)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                        if pointer_mount.is_current() && pointer_mount.matches(&view.mount)
+                            && view.issue_viewport.generation == generation && view.issue_viewport.expanded
+                            && view.issue_viewport.matches(view.session.snapshot().plan_issues.as_ref())
+                            && view.issue_viewport.report.as_ref().is_some_and(|report| Arc::ptr_eq(report, &pointer_report))
+                            && view.current(window, cx)
+                        { view.issue_viewport.focus.focus(window, cx); }
+                    }))
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        if window.default_prevented() || !keyboard_mount.is_current() || !keyboard_mount.matches(&view.mount)
+                            || view.mode != Mode::Extract || view.mode_epoch != epoch
+                            || view.issue_viewport.generation != generation || !view.issue_viewport.expanded
+                            || !view.issue_viewport.matches(view.session.snapshot().plan_issues.as_ref())
+                            || !view.issue_viewport.report.as_ref().is_some_and(|report| Arc::ptr_eq(report, &keyboard_report))
+                            || !focus.is_focused(window) || !view.current(window, cx)
+                            || event.keystroke.modifiers != Modifiers::default()
+                        { return; }
+                        let offset = scroll.offset();
+                        let limit = scroll.max_offset();
+                        let Some(y) = issue_scroll_offset(event.keystroke.key.as_str(), offset.y, limit.y) else { return; };
+                        scroll.set_offset(point(offset.x, y));
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }));
+                for (index, issue) in issues.issues().iter().enumerate() {
+                    let target = issue.entry.map_or_else(|| "Selection".to_owned(), |entry| format!("Entry {}", entry.ordinal()));
+                    rows = rows.child(Label::new(format!("{target}: {}", plan_issue_label(issue.reason))).id(("zip-preview-issue", index)));
+                }
+                if issues.is_truncated() {
+                    rows = rows.child(Label::new(format!("{} additional issues omitted", issues.omitted_issues())));
+                }
+                details = details.child(self.jump.field(rows, "issues".into(), "ZIP preview issues", 18,
+                    self.issue_viewport.focus.clone(), false, cx));
             }
             body = body.child(details);
         }
@@ -362,6 +434,21 @@ impl ZipExtractorView {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn zip_issue_scroll_reaches_both_ends_and_ignores_other_keys() {
+        assert_eq!(issue_scroll_offset("end", px(-10.0), px(1000.0)), Some(px(-1000.0)));
+        assert_eq!(issue_scroll_offset("home", px(-10.0), px(1000.0)), Some(px(0.0)));
+        assert_eq!(issue_scroll_offset("pagedown", px(-950.0), px(1000.0)), Some(px(-1000.0)));
+        assert_eq!(issue_scroll_offset("up", px(-5.0), px(1000.0)), Some(px(0.0)));
+        assert_eq!(issue_scroll_offset("down", px(0.0), px(1000.0)), Some(px(-24.0)));
+        assert_eq!(issue_scroll_offset("enter", px(0.0), px(1000.0)), None);
+    }
+}
+
 // Build the active mode after the outer window has finished constructing its controls.
 #[derive(IntoElement)]
 struct ModeBody {
@@ -385,6 +472,7 @@ impl RenderOnce for ModeBody {
 impl Render for ZipExtractorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.rehosting || self.picker.is_some();
+        self.issue_viewport.sync(self.session.snapshot().plan_issues.as_ref(), cx);
         let publisher = self.prepare_jump(cx);
         let mode_locked = locked || self.operation_busy();
         let extract_tab = self.control("zip-mode-extract", "Extract", mode_locked, cx, |view, _, cx| view.set_mode(Mode::Extract, cx));

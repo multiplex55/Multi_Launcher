@@ -13,6 +13,7 @@ pub(super) struct Scope {
     xpath_results: (bool, bool),
     schema_revision: Option<multi_launcher::xml_toolkit_session::XmlSchemaRevision>,
     revisions: (u64, u64),
+    workspace_offset: u32,
     tree: bool,
     tree_epoch: u64,
     revision: Option<XmlSourceRevision>,
@@ -74,6 +75,7 @@ impl Scope {
             ),
             schema_revision: snapshot.as_ref().map(|s| s.schema.revision),
             revisions: view.jump_revisions(),
+            workspace_offset: view.workspace_scroll.offset().y.as_f32().to_bits(),
             tree: view.tree_tab,
             tree_epoch: if view.tree_tab {
                 view.tree_jump_epoch()
@@ -813,6 +815,10 @@ mod tests {
         for changed in [
             Scope {
                 xpath_generation: 6,
+                ..live
+            },
+            Scope {
+                workspace_offset: (-32.0_f32).to_bits(),
                 ..live
             },
             Scope {

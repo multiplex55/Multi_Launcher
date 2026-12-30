@@ -55,6 +55,16 @@ impl FocusTarget {
     }
 }
 
+/// An arriving host may focus its requested control only while the destination
+/// has no newer control focus. The panel itself is a neutral focus owner.
+pub(super) fn pending_focus_available<T: PartialEq>(
+    current: Option<&T>,
+    target: &T,
+    panel: &T,
+) -> bool {
+    current.is_none_or(|current| current == target || current == panel)
+}
+
 #[derive(Clone)]
 pub(super) struct Inputs {
     pub duration: Entity<InputState>,
@@ -336,6 +346,14 @@ mod tests {
     };
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::WindowId;
+
+    #[test]
+    fn timer_pending_focus_does_not_replace_a_newer_control() {
+        assert!(super::pending_focus_available(None, &1, &2));
+        assert!(super::pending_focus_available(Some(&1), &1, &2));
+        assert!(super::pending_focus_available(Some(&2), &1, &2));
+        assert!(!super::pending_focus_available(Some(&3), &1, &2));
+    }
 
     #[test]
     fn timer_popout_preserves_authoring_focus_and_drops_docked_frame_focus() {

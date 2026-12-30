@@ -4986,6 +4986,7 @@ impl Render for NoteEditor {
             | ocr_results::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
+            | note_templates::KEY
             | legacy_macros::KEY
             | json_utility::KEY
             | xml_utility::KEY
@@ -6744,6 +6745,7 @@ impl RootWindow {
             | ocr_results::KEY
             | hotfolder::KEY
             | unused_note_assets::KEY
+            | note_templates::KEY
             | legacy_macros::KEY
             | json_utility::KEY
             | xml_utility::KEY

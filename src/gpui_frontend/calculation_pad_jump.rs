@@ -4,12 +4,25 @@ use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 
 pub(super) type Draft = Option<Rc<RefCell<JumpGeometryDraft>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PublisherSurface {
+    Pad,
+    ConfigPopup,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tools {
     Closed,
     Find,
     Replace,
     Goto,
+}
+
+fn config_popup_context_is_current(contexts: &[KeyContext]) -> bool {
+    let Some(popup_index) = contexts.iter().rposition(|context| {
+        context_stack_has_primary(std::slice::from_ref(context), "PopupMenu")
+    }) else { return false; };
+    context_stack_has_primary(&contexts[popup_index + 1..], "CalculationPadConfig")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,11 +33,16 @@ struct Scope {
     config: bool,
     calculate: bool,
     cancel: bool,
+    config_popup: Option<u64>,
 }
 
 impl Scope {
     fn current(self, painted: Option<Self>) -> bool {
         painted == Some(self)
+    }
+
+    fn publisher_surface(self) -> PublisherSurface {
+        if self.config_popup.is_some() { PublisherSurface::ConfigPopup } else { PublisherSurface::Pad }
     }
 }
 
@@ -44,10 +62,20 @@ pub(super) enum Role {
     Replace,
     All,
     Editor,
+    MenuDocument,
+    MenuCalculation,
+    MenuTools,
+    MenuView,
+    MenuNumber,
+    MenuSource,
+    MenuEditor,
+    MenuRemember,
+    MenuCopy,
+    MenuPresentation,
 }
 
 impl Role {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 24] = [
         Self::Config,
         Self::Calculate,
         Self::Cancel,
@@ -62,10 +90,35 @@ impl Role {
         Self::Replace,
         Self::All,
         Self::Editor,
+        Self::MenuDocument,
+        Self::MenuCalculation,
+        Self::MenuTools,
+        Self::MenuView,
+        Self::MenuNumber,
+        Self::MenuSource,
+        Self::MenuEditor,
+        Self::MenuRemember,
+        Self::MenuCopy,
+        Self::MenuPresentation,
     ];
 
     fn spec(self, scope: Scope) -> Option<(&'static str, &'static str, TargetKind)> {
         use TargetKind::{Button, Checkbox, TextEntry};
+        if scope.config_popup.is_some() {
+            return Some(match self {
+                Self::MenuDocument => ("menu/document", "Document", Button),
+                Self::MenuCalculation => ("menu/calculation", "Calculation", Button),
+                Self::MenuView => ("menu/view", "View", Button),
+                Self::MenuNumber => ("menu/number", "Number format", Button),
+                Self::MenuSource => ("menu/source", "Source display", Button),
+                Self::MenuEditor => ("menu/editor", "Editor options", Button),
+                Self::MenuTools => ("menu/tools", "Tools", Button),
+                Self::MenuRemember => ("menu/remember", "Remember last source", Checkbox),
+                Self::MenuCopy => ("menu/copy-all", "Copy all", Button),
+                Self::MenuPresentation => ("menu/presentation", "Change presentation", Button),
+                _ => return None,
+            });
+        }
         let find = matches!(scope.tools, Tools::Find | Tools::Replace);
         Some(match self {
             Self::Config if scope.config => ("config", "Config Menu", Button),
@@ -101,6 +154,81 @@ impl Role {
             role.spec(scope)
                 .is_some_and(|(name, ..)| core.id(name) == *id)
         })
+    }
+
+    pub(super) fn menu_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "Document" => Self::MenuDocument,
+            "Calculation" => Self::MenuCalculation,
+            "View" => Self::MenuView,
+            "Number format" => Self::MenuNumber,
+            "Source display" => Self::MenuSource,
+            "Editor options" => Self::MenuEditor,
+            "Tools" => Self::MenuTools,
+            "Remember last source" => Self::MenuRemember,
+            "Copy all" => Self::MenuCopy,
+            "Pop Out" | "Dock" => Self::MenuPresentation,
+            _ => return None,
+        })
+    }
+}
+
+/// The component popup does not expose focus for individual submenu anchors.
+/// Own the root rows while retaining the component's menus for their contents.
+pub(super) struct ConfigPopup {
+    pub(super) rows: Vec<PopupMenuItem>,
+    pub(super) focus: FocusHandle,
+    action_context: FocusHandle,
+}
+
+impl ConfigPopup {
+    pub(super) fn new(cx: &mut Context<CalculationPadView>, action_context: FocusHandle) -> Self {
+        Self { rows: Vec::new(), focus: cx.focus_handle(), action_context }
+    }
+
+    pub(super) fn submenu(
+        mut self,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<CalculationPadView>,
+        build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) -> Self {
+        let action_context = self.action_context.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            build(menu, window, cx).action_context(action_context)
+        });
+        self.rows.push(PopupMenuItem::submenu(label, menu));
+        self
+    }
+
+    pub(super) fn item(mut self, item: PopupMenuItem) -> Self {
+        self.rows.push(item);
+        self
+    }
+
+    pub(super) fn separator(self) -> Self {
+        self.item(PopupMenuItem::separator())
+    }
+
+    pub(super) fn order_submenus(mut self) -> Self {
+        let tools = self.rows.iter().position(|row| Self::label(row) == Some("Tools"));
+        let view = self.rows.iter().position(|row| Self::label(row) == Some("View"));
+        if let (Some(tools), Some(view)) = (tools, view) && tools > view {
+            let tools = self.rows.remove(tools);
+            self.rows.insert(view, tools);
+        }
+        self
+    }
+
+    pub(super) fn label(item: &PopupMenuItem) -> Option<&str> {
+        match item {
+            PopupMenuItem::Item { label, .. } | PopupMenuItem::Submenu { label, .. } => Some(label),
+            _ => None,
+        }
+    }
+
+    pub(super) fn enabled(item: &PopupMenuItem) -> bool {
+        matches!(item, PopupMenuItem::Item { disabled: false, .. } | PopupMenuItem::Submenu { disabled: false, .. })
     }
 }
 
@@ -160,10 +288,12 @@ impl PadJump {
     pub(super) fn publish(
         &self,
         draft: Draft,
+        surface: PublisherSurface,
         cx: &mut Context<CalculationPadView>,
     ) -> Option<AnyElement> {
         let slot = self.core.frame.clone();
         let scope = self.scope?;
+        if scope.publisher_surface() != surface { return None; }
         Some(
             self.core
                 .publish(draft?, cx, move |view, frame, window, cx, changed| {
@@ -173,8 +303,9 @@ impl PadJump {
                     {
                         return;
                     }
+                    let focus_is_current = view.pad_jump_focus_is_current(scope.config_popup, window, cx);
                     let controller = &mut view.jump.core.controller;
-                    if !window.is_window_active() || !view.focus.contains_focused(window, cx) {
+                    if !window.is_window_active() || !focus_is_current {
                         if controller.retire() {
                             cx.notify();
                         }
@@ -189,6 +320,47 @@ impl PadJump {
 }
 
 impl CalculationPadView {
+    fn pad_jump_focus_is_current(&self, popup: Option<u64>, window: &Window, cx: &App) -> bool {
+        match popup {
+            Some(serial) => self.config_popup_owns_key(serial, window),
+            None => self.focus.contains_focused(window, cx),
+        }
+    }
+
+    fn pad_jump_host_is_current(
+        &self,
+        host: &HostAuthorityReceipt,
+        popup: Option<u64>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let Some(serial) = popup else {
+            return self.host_authority_is_current(host, window, cx);
+        };
+        // Config owns this one popup. The ordinary external-owner check
+        // excludes every PopupMenu, including this one.
+        let contexts = window.context_stack();
+        if !config_popup_context_is_current(&contexts)
+            || !self.config_popup_owns_key(serial, window)
+            || !host.matches_view(self)
+            || !host.worker_current(&self.visibility, &self.admission)
+        {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        if root.root_menu_or_dialog_open(&contexts) { return false; }
+        match host.presentation {
+            calculation_pad_host::Presentation::Attached => {
+                root.root_window.is_some_and(|window| window.window_id() == host.host)
+                    && root.native_window == Some(host.native)
+            }
+            calculation_pad_host::Presentation::Popout => host.host_receipt.as_ref().is_some_and(|receipt| {
+                root.calculation_pad_native_host_is_current(receipt, host.host, host.native)
+            }),
+        }
+    }
+
     fn pad_jump_scope(&self, cx: &App) -> Option<Scope> {
         let session = self.session.as_ref()?;
         if !self.open
@@ -203,7 +375,7 @@ impl CalculationPadView {
             || session.pending_transition().is_some()
             || self.recovery.busy()
             || self.pending_copy
-            || self.config_menu.is_some()
+            || self.config_menu.as_ref().is_some_and(|menu| menu.submenu.is_some())
             || self.result_menu.is_some()
             || self.result_context.is_some()
             || self.completion_receipt.is_some()
@@ -238,6 +410,7 @@ impl CalculationPadView {
                     .document_options()
                     .is_some_and(|o| o.calculation == CalculationPolicy::Manual),
             cancel,
+            config_popup: self.config_menu.as_ref().map(|menu| menu.receipt.serial),
         })
     }
 
@@ -266,7 +439,9 @@ impl CalculationPadView {
             });
             self.jump.guards = Some((blur, active));
         }
-        let scope = if window.has_active_dialog(cx) || window.has_active_prompt() {
+        let scope = if window.has_active_dialog(cx) || window.has_active_prompt()
+            || self.config_menu.as_ref().is_some_and(|menu| !self.config_menu_receipt_matches(&menu.receipt, window))
+        {
             None
         } else {
             self.pad_jump_scope(cx)
@@ -291,7 +466,8 @@ impl CalculationPadView {
         if !held_activation && !self.jump.core.controller.should_process_key_down(receipt) {
             return false;
         }
-        if !self.focus.contains_focused(window, cx)
+        let popup = self.jump.scope.and_then(|scope| scope.config_popup);
+        if !self.pad_jump_focus_is_current(popup, window, cx)
             || self.host.window_id() != window.window_handle().window_id()
             || !window.is_window_active()
             || window.has_active_dialog(cx)
@@ -299,7 +475,7 @@ impl CalculationPadView {
             || !self.jump.host.as_ref().is_some_and(|host| {
                 host.native.identity.hwnd == receipt.hwnd
                     && checked_native_window(window).ok().flatten() == Some(host.native)
-                    && self.host_authority_is_current(host, window, cx)
+                    && self.pad_jump_host_is_current(host, popup, window, cx)
             })
         {
             if self.jump.core.controller.retire() {
@@ -325,6 +501,7 @@ impl CalculationPadView {
         }
         let Some(scope) = self
             .pad_jump_scope(cx)
+            .filter(|_| self.config_menu.as_ref().is_none_or(|menu| self.config_menu_receipt_matches(&menu.receipt, window)))
             .filter(|scope| scope.current(self.jump.scope))
         else {
             self.jump.invalidate();
@@ -368,6 +545,15 @@ mod tests {
     use multi_launcher::launcher::jump_mode::TargetMetadata;
     use multi_launcher::platform::app_data::AppDataRoot;
 
+    #[::core::prelude::v1::test]
+    fn config_jump_owns_only_its_popup_context() {
+        let contexts = |names: &[&str]| names.iter().map(|name| KeyContext::parse(name).unwrap()).collect::<Vec<_>>();
+        assert!(config_popup_context_is_current(&contexts(&["CalculationPad", "PopupMenu", "CalculationPadConfig", "Button"])));
+        assert!(!config_popup_context_is_current(&contexts(&["PopupMenu", "CalculationPadConfig", "PopupMenu", "Button"])));
+        assert!(!config_popup_context_is_current(&contexts(&["CalculationPadConfig"])));
+        assert!(!config_popup_context_is_current(&contexts(&["PopupMenu", "CalculationChartSelector"])));
+    }
+
     fn scope(tools: Tools) -> Scope {
         let dir = tempfile::tempdir().unwrap();
         let data = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
@@ -379,6 +565,7 @@ mod tests {
             config: true,
             calculate: false,
             cancel: false,
+            config_popup: None,
         }
     }
 
@@ -504,5 +691,61 @@ mod tests {
                 keydown(false)
             ));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_submenu_anchors_are_focus_targets_only_for_the_current_popup() {
+        let ordinary = scope(Tools::Closed);
+        let popup = Scope { config_popup: Some(12), ..ordinary };
+        let core = mounted();
+        let frame = measured(&core, popup, 1000.);
+        for (label, role, id) in [
+            ("Document", Role::MenuDocument, "menu/document"),
+            ("Calculation", Role::MenuCalculation, "menu/calculation"),
+            ("Tools", Role::MenuTools, "menu/tools"),
+            ("View", Role::MenuView, "menu/view"),
+            ("Number format", Role::MenuNumber, "menu/number"),
+            ("Source display", Role::MenuSource, "menu/source"),
+            ("Editor options", Role::MenuEditor, "menu/editor"),
+        ] {
+            assert_eq!(Role::menu_label(label), Some(role));
+            assert_eq!(Role::selected(&core, popup, &frame, &core.id(id)), Some(role));
+            assert_eq!(Role::selected(&core, ordinary, &frame, &core.id(id)), None);
+            assert!(!Scope { config_popup: Some(13), ..popup }.current(Some(popup)));
+        }
+        assert!(Role::Config.spec(popup).is_none());
+        assert!(Role::Editor.spec(popup).is_none());
+        assert!(Role::MenuDocument.spec(ordinary).is_none());
+        assert!(ConfigPopup::enabled(&PopupMenuItem::new("Copy all")));
+        assert!(!ConfigPopup::enabled(&PopupMenuItem::new("Copy all").disabled(true)));
+        assert!(!ConfigPopup::enabled(&PopupMenuItem::separator()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_draft_is_published_only_after_the_deferred_popup_rows() {
+        let pad = scope(Tools::Closed);
+        let popup = Scope { config_popup: Some(12), ..pad };
+        assert_eq!(pad.publisher_surface(), PublisherSurface::Pad);
+        assert_eq!(popup.publisher_surface(), PublisherSurface::ConfigPopup);
+        assert_eq!(Scope { config_popup: None, ..popup }.publisher_surface(), PublisherSurface::Pad);
+    }
+
+    #[::core::prelude::v1::test]
+    fn config_jump_returns_an_anchor_without_opening_or_activating_it() {
+        let popup = Scope { config_popup: Some(12), ..scope(Tools::Closed) };
+        let mut core = mounted();
+        let frame = measured(&core, popup, 1000.);
+        assert!(core.controller.start(&frame));
+        let key = PhysicalKeydown {
+            hwnd: 42,
+            virtual_key: b'A'.into(),
+            scan_code: 0,
+            extended: false,
+            modifiers: Modifiers::default(),
+            held: false,
+        };
+        let outcome = core.controller.process_key_down(key, Some(&frame), core.generation);
+        assert!(outcome.consumed && !core.controller.is_active());
+        assert_eq!(outcome.selected_target.as_ref().and_then(|id| Role::selected(&core, popup, &frame, id)), Some(Role::MenuDocument));
     }
 }

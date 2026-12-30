@@ -459,6 +459,7 @@ impl PickerState {
 
 struct FavoriteFields {
     scroll: ScrollHandle,
+    picker_scroll: ScrollHandle,
     origin: DraftOrigin,
     original: FavEntry,
     label: FavoriteField,
@@ -502,11 +503,15 @@ impl FavoriteFields {
                     .as_ref()
                     .is_some_and(|draft| draft.filter == source)
             {
+                if let Some(draft) = root.result_favorites.draft.as_ref() {
+                    draft.picker_scroll.set_offset(point(px(0.0), px(0.0)));
+                }
                 cx.notify();
             }
         });
         Self {
             scroll: ScrollHandle::default(),
+            picker_scroll: ScrollHandle::default(),
             picker: PickerState::default(),
             category,
             filter,
@@ -544,14 +549,14 @@ impl FavoriteField {
     }
 
     fn exact_value(&self, original: &str, cx: &App) -> String {
-        let current = self.input.read(cx).value();
-        // Unedited legacy text must survive even if the editor normalized it.
-        if current.as_str() == self.initial {
-            original.to_owned()
-        } else {
-            current.to_string()
-        }
+        let current = self.input.read(cx).value().to_string();
+        favorite_field_value(&current, &self.initial, original)
     }
+}
+
+fn favorite_field_value(current: &str, initial: &str, original: &str) -> String {
+    // Unedited legacy text must survive even if the editor normalized it.
+    if current == initial { original.to_owned() } else { current.to_owned() }
 }
 
 impl RootWindow {
@@ -564,6 +569,7 @@ impl RootWindow {
         if draft.category != draft_id {
             return;
         }
+        draft.picker_scroll.set_offset(point(px(0.0), px(0.0)));
         let category = draft.category.read(cx).selected_value().and_then(|name| picker_category(name));
         let request = draft.picker.begin(category);
         cx.notify();
@@ -608,7 +614,7 @@ impl RootWindow {
         );
     }
 
-    pub(super) fn favorite_removal_available(&self) -> bool {
+    pub(super) fn favorite_search_available(&self) -> bool {
         !self.plugin_membership_uncertain
             && self.plugin_membership_pending != Some(multi_launcher::settings::PluginMembershipTarget::Favorites)
             && !self.pending_search_save.pending_for("favorites")
@@ -953,7 +959,7 @@ impl RootWindow {
     }
 
     fn confirm_favorite_removal(&mut self, sequence: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.favorite_removal_available() || self.restart_admission.is_fenced() {
+        if !self.favorite_search_available() || self.restart_admission.is_fenced() {
             return;
         }
         if let Some(target) = self.result_favorites.take_removal(sequence) {
@@ -1221,6 +1227,7 @@ impl RootWindow {
                     _ => "New favorite",
                 },
                 scroll: draft.scroll.clone(),
+                picker_scroll: draft.picker_scroll.clone(),
                 label: draft.label.input.clone(),
                 command: draft.command.input.clone(),
                 args: draft.args.input.clone(),
@@ -1241,7 +1248,7 @@ impl RootWindow {
             mount,
             draft,
             removal: state.removal.as_ref().map(|target| target.entry().clone()),
-            removal_available: self.favorite_removal_available(),
+            removal_available: self.favorite_search_available(),
             rows: state.rows.clone(),
             browse_scroll: state.browse_scroll.clone(),
             status: state.status.as_ref().map(|status| {
@@ -1264,6 +1271,7 @@ impl RootWindow {
 struct FavoritesPanelDraft {
     title: &'static str,
     scroll: ScrollHandle,
+    picker_scroll: ScrollHandle,
     label: Entity<TextareaState>,
     command: Entity<TextareaState>,
     args: Entity<TextareaState>,
@@ -1473,6 +1481,7 @@ impl FavoritesPanel {
                     .flex_shrink_0()
                     .into_any_element(),
             )
+            .child(Label::new("Filter a plugin's actions or choose one to fill the command."))
             .child(favorite_category(metrics, category))
             .child(favorite_field("Filter", filter))
             .children(self.picker_choices(draft, disabled))
@@ -1489,6 +1498,10 @@ impl FavoritesPanel {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
+                .max_h(px(160.0))
+                .overflow_y_scroll()
+                .occlude()
+                .track_scroll(&draft.picker_scroll)
                 .children(choices.iter().cloned().enumerate().map(|(index, choice)| {
                     let caption = format!("{} - {}", choice.label, choice.desc);
                     let category = category.clone();
@@ -1639,6 +1652,43 @@ fn favorite_category(metrics: ThemeMetrics, control: AnyElement) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{DismissSource, Request, ResultFavorites};
+
+    #[test]
+    fn favorite_fields_preserve_untouched_legacy_text_and_save_edits() {
+        assert_eq!(super::favorite_field_value("first second", "first second", "first\nsecond"), "first\nsecond");
+        assert_eq!(super::favorite_field_value("edited", "first second", "first\nsecond"), "edited");
+    }
+
+    #[test]
+    fn editing_multiline_favorite_args_preserves_line_breaks() {
+        use super::{Entity, TextareaState, Render, Window, Context, IntoElement, div, size, px};
+        use gpui_kit::AppContext as _;
+
+        struct Harness(Entity<TextareaState>);
+        impl Render for Harness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let handle = app.open_window(size(px(400.), px(300.)), |window, cx| {
+            Harness(cx.new(|cx| TextareaState::new(window, cx).default_value("first".to_owned()).auto_grow(1, 3)))
+        });
+        handle.update(&mut app, |view, window, cx| {
+            view.0.update(cx, |input, cx| {
+                input.set_selected_range(5..5, cx);
+                input.replace("\r\nsecond\nthird", window, cx);
+            });
+            assert_eq!(view.0.read(cx).value().as_str(), "first\r\nsecond\nthird");
+            view.0.update(cx, |input, cx| {
+                input.set_selected_range(7..8, cx);
+                input.replace("S", window, cx);
+            });
+            assert_eq!(view.0.read(cx).value().as_str(), "first\r\nSecond\nthird");
+        }).unwrap();
+    }
 
     #[test]
     fn favorite_removal_refresh_recognizes_filter_prefixed_queries() {

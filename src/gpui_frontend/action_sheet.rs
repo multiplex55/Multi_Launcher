@@ -471,7 +471,7 @@ fn snapshot_matches(
 
 fn favorite_launch(result: &LauncherSearchResult) -> bool {
     matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "favorites")
-        && favorite_search::is_launchable(&result.action)
+        && favorite_search::is_supported(&result.action)
 }
 
 fn favorite_receipt_current(
@@ -2275,6 +2275,24 @@ mod tests {
         assert!(!current(3, 3, true, Some(&HashSet::new()), Some(&search)));
         let disabled = HashMap::from([("favorites".to_owned(), vec![])]);
         assert!(!current(3, 3, true, Some(&enabled), Some(&disabled)));
+    }
+
+    #[test]
+    fn favorite_query_requires_a_store_receipt_only_for_saved_provider_rows() {
+        let mut result = LauncherSearchResult {
+            action: Action {
+                label: "Fixture".into(), desc: "Fav".into(), action: "query:timer".into(), args: None,
+            },
+            origin: LauncherResultOrigin::Provider("favorites".into()),
+            display_label: None, hide_description: false,
+        };
+        assert!(super::favorite_launch(&result));
+        assert!(primary_allowed(&result, &result.action, false, &[]));
+        result.action.action = "queryexec:timer".into();
+        assert!(!super::favorite_launch(&result));
+        result.action.action = "query:timer".into();
+        result.origin = LauncherResultOrigin::Saved;
+        assert!(!super::favorite_launch(&result));
     }
 
     #[cfg(windows)]

@@ -18,6 +18,7 @@ pub(super) enum FocusTarget {
     Panel,
     Resize,
     Filter,
+    Reload,
     Exact,
     InitialExact,
 }
@@ -126,6 +127,7 @@ impl PluginEditorView {
             });
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.reload_focus = cx.focus_handle();
         self.replace_host(self.mount.clone(), host, native, filter, window, cx);
         self.popout = false;
     }
@@ -311,9 +313,11 @@ impl PluginEditorView {
         true
     }
 
-    fn capture_transfer_focus(&self, window: &Window, cx: &App) -> FocusTarget {
+    pub(super) fn capture_transfer_focus(&self, window: &Window, cx: &App) -> FocusTarget {
         if self.resize_focus.is_focused(window) {
             FocusTarget::Resize
+        } else if self.reload_focus.is_focused(window) {
+            FocusTarget::Reload
         } else if self.filter.focus_handle(cx).is_focused(window) {
             FocusTarget::Filter
         } else if self.exact_reveal_focused(window, cx) {
@@ -351,6 +355,7 @@ impl PluginEditorView {
                 let handle = self.filter.focus_handle(cx);
                 handle.focus(window, cx);
             }
+            Some(FocusTarget::Reload) => self.reload_focus.focus(window, cx),
             Some(FocusTarget::Resize) if !self.popout => self.resize_focus.focus(window, cx),
             _ => self.focus_host(window, cx),
         }
@@ -451,6 +456,7 @@ impl PluginEditorView {
         self.native = native;
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
+        self.reload_focus = cx.focus_handle();
     }
 
     pub(in crate::gpui_frontend) fn prepare_native_transfer(

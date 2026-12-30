@@ -18,7 +18,7 @@ impl State {
     }
     pub(super) fn require_url(&mut self) { self.url_required = true; }
     pub(super) fn url_edited(&mut self, serial: u64, value: &str) -> bool {
-        if !self.is_reviewing(serial) || !self.url_required || value.trim().is_empty() {
+        if !self.is_reviewing(serial) || !self.url_required || !url_is_present(value) {
             return false;
         }
         self.url_required = false;
@@ -45,6 +45,10 @@ impl State {
         if !self.pending || self.serial != serial || !self.reviewing { return false; }
         self.reviewing = false; self.feedback = None; self.url_required = false; true
     }
+}
+
+pub(super) fn url_is_present(value: &str) -> bool {
+    !value.trim().is_empty()
 }
 
 pub(super) fn normalized_add_bypass(action: &Action, current: bool) -> bool {
@@ -269,7 +273,7 @@ impl RootWindow {
                                         let mut selected = entry.clone();
                                         if matches!(review, Review::Add) {
                                             selected.url = url_input.read(cx).value().to_string();
-                                            if selected.url.trim().is_empty() { root.bookmark_authoring.feedback = Some("URL required.".into()); cx.notify(); return; }
+                                            if !url_is_present(&selected.url) { root.bookmark_authoring.feedback = Some("URL required.".into()); cx.notify(); return; }
                                         }
                                         root.commit_bookmark_review(save_receipt.clone(), selected, review, alias, None, window, cx);
                                     } else {
@@ -483,8 +487,19 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, refresh_bookmark_query, normalized_add_bypass, retained_alias};
+    use super::{State, refresh_bookmark_query, normalized_add_bypass, retained_alias, url_is_present};
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    #[test]
+    fn bookmark_url_requirement_matches_the_authoring_form() {
+        for blank in ["", "  ", "\t\n", "\u{2003}"] {
+            assert!(!url_is_present(blank));
+        }
+        // Bookmark storage also accepts nonblank text without a URL scheme.
+        for authored in ["example.test", " https://example.test/path ", "file:///C:/Docs"] {
+            assert!(url_is_present(authored));
+        }
+    }
     #[test]
     fn bookmark_url_edit_clears_only_current_required_feedback() {
         let mut state = State::default();

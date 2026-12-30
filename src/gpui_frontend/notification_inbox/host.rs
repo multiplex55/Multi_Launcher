@@ -3,6 +3,14 @@ use multi_launcher::settings::RememberedPresentation;
 use utility_host::HostedUtility;
 use utility_mount::{MountReceipt, UtilityPopup};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FocusTarget {
+    Input(usize),
+    Presentation,
+    #[default]
+    Pane,
+}
+
 pub(super) struct Presentation {
     pub(super) host: AnyWindowHandle,
     pub(super) native: Option<NativeWindow>,
@@ -12,7 +20,7 @@ pub(super) struct Presentation {
     gesture: Option<(WindowId, hash_dock::Gesture, bool)>,
     transfer_source: Option<MountReceipt>,
     prepared: Option<Prepared>,
-    focused_input: Option<usize>,
+    focus: FocusTarget,
 }
 
 impl Presentation {
@@ -26,7 +34,7 @@ impl Presentation {
             gesture: None,
             transfer_source: None,
             prepared: None,
-            focused_input: None,
+            focus: FocusTarget::Pane,
         }
     }
 }
@@ -218,10 +226,8 @@ impl InboxView {
         };
         let target = !self.presentation.popout;
         let receipt = self.receipt.clone();
-        self.presentation.focused_input = self
-            .inputs()
-            .iter()
-            .position(|field| field.read(cx).focus_handle(cx).is_focused(window));
+        // Component buttons preserve the current focus on pointer activation.
+        self.presentation.focus = self.focus_target(window, cx);
         self.presentation.gesture = Some((
             window.window_handle().window_id(),
             gesture,
@@ -244,18 +250,40 @@ impl InboxView {
         .detach();
         cx.notify();
     }
+    fn focus_target(&self, window: &Window, cx: &App) -> FocusTarget {
+        if let Some(index) = self
+            .inputs()
+            .iter()
+            .position(|field| field.read(cx).focus_handle(cx).is_focused(window))
+        {
+            FocusTarget::Input(index)
+        } else if self.presentation_focus.is_focused(window) {
+            FocusTarget::Presentation
+        } else {
+            FocusTarget::Pane
+        }
+    }
+
     fn focus_after_move(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.presentation.host != window.window_handle() {
             return;
         }
-        if !self.rehosting()
-            && let Some(index) = self.presentation.focused_input
-            && let Some(input) = self.inputs().get(index)
-        {
-            input.read(cx).focus_handle(cx).focus(window, cx);
-        } else {
-            self.focus.focus(window, cx);
+        if !self.rehosting() {
+            match self.presentation.focus {
+                FocusTarget::Input(index) => {
+                    if let Some(input) = self.inputs().get(index) {
+                        input.read(cx).focus_handle(cx).focus(window, cx);
+                        return;
+                    }
+                }
+                FocusTarget::Presentation => {
+                    self.presentation_focus.focus(window, cx);
+                    return;
+                }
+                FocusTarget::Pane => {}
+            }
         }
+        self.focus.focus(window, cx);
     }
     pub(super) fn escape_popup(
         &self,
@@ -462,6 +490,7 @@ impl HostedUtility for InboxView {
         self.presentation.native = native;
         self.presentation.prepared = None;
         self.focus = cx.focus_handle();
+        self.presentation_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         self.jump.rehost();
         self._jump_observers = super::jump::observe(&self.focus, self.receipt.clone(), window, cx);
@@ -977,7 +1006,23 @@ mod tests {
         let mut attached = gpui_test::VisualTestContext::from_window(dock, &app);
         let mut detached = gpui_test::VisualTestContext::from_window(popup, &app);
         attached.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.update(cx, |view, cx| view.search.read(cx).focus_handle(cx).focus(window, cx));
+        });
+        let presentation = attached.debug_bounds("inbox-presentation").unwrap().center();
+        attached.simulate_mouse_down(presentation, MouseButton::Left, Modifiers::default());
+        let captured_focus = attached.update(|window, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.focus_target(window, cx), FocusTarget::Input(0));
+            view.focus_target(window, cx)
+        });
+        attached.simulate_mouse_up(presentation, MouseButton::Left, Modifiers::default());
+        attached.update(|window, cx| {
             view.update(cx, |view, cx| {
+                assert_eq!(view.focus_target(window, cx), FocusTarget::Input(0));
+                // The simulated window has no native foreground authorization.
+                // Supply the observed focus at the checked host boundary.
+                view.presentation.focus = captured_focus;
                 view.search.update(cx, |field, cx| {
                     field.set_value("needle", window, cx);
                     field.set_selected_range_with_direction(1..4, true, cx);
@@ -1005,7 +1050,7 @@ mod tests {
                 (source, view.mount, ticket)
             })
         });
-        let (destination, ticket2) = detached.update(|window, cx| {
+        let destination = detached.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.replace(window.window_handle(), None, window, cx);
                 view.set_popout(true);
@@ -1022,9 +1067,19 @@ mod tests {
                     .unwrap();
                 assert!(view.write_pending.is_some());
                 view.set_rehosting(false, cx);
+                destination
+            })
+        });
+        let ticket2 = detached.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.update(cx, |view, cx| {
+                view.focus_after_move(window, cx);
+                assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+                view.presentation.focus = FocusTarget::Presentation;
+                view.focus_after_move(window, cx);
+                assert!(view.presentation_focus.is_focused(window));
                 view.set_rehosting(true, cx);
-                let ticket2 = view.begin_editor_transfer(&destination, false, cx).unwrap();
-                (destination, ticket2)
+                view.begin_editor_transfer(&destination, false, cx).unwrap()
             })
         });
         attached.update(|window, cx| {

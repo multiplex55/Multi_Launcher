@@ -1251,6 +1251,13 @@ impl FileSearchView {
         self.preview.as_ref().filter(|child| self.preview_is_current(child.entity_id(), child.read(cx).receipt())).cloned()
     }
 
+    pub(super) fn preview_host_current(&self, child: EntityId, host: WindowId, popup: bool) -> bool {
+        self.open && !self.rehosting && !self.preview_host_pending && self.mount_receipt.is_current()
+            && self.preview.as_ref().is_some_and(|preview| preview.entity_id() == child)
+            && if popup { self.preview_popup.is_some_and(|window| window.window_id() == host) }
+               else { self.preview_popup.is_none() }
+    }
+
     pub(super) fn preview_dock_destination(
         &self, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App,
     ) -> Option<Entity<file_search_preview::FileSearchPreview>> {

@@ -242,12 +242,16 @@ fn grip_jump_current(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorScope {
     FileSearch,
+    FilePreview,
     DuplicateFinder,
     FolderSize,
     FileLock,
+    BatchRename,
+    SearchReplace,
     #[cfg(windows)]
     Zip,
     Assets,
+    Templates,
     Qr,
     Password,
     DateStudio,
@@ -279,6 +283,23 @@ pub(super) fn transfer_held(child: &mut JumpModeController, root: &mut JumpModeC
     root.held_owned_vkeys.extend(child.held_owned_vkeys.drain());
 }
 
+// GPUI supplies contexts from the root to the focused control. A native
+// submenu must retain its own keys even while its parent chooser is mounted.
+fn calculation_popup_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
+    let popup = contexts.iter().rposition(|context| {
+        context_stack_has_primary(std::slice::from_ref(context), "PopupMenu")
+    })?;
+    let inner = &contexts[popup + 1..];
+    match (
+        context_stack_has_primary(inner, "CalculationPadConfig"),
+        context_stack_has_primary(inner, "CalculationChartSelector"),
+    ) {
+        (true, false) => Some(EditorScope::Pad),
+        (false, true) => Some(EditorScope::Charts),
+        _ => None,
+    }
+}
+
 fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
     let has = |name| context_stack_has_primary(contexts, name);
     // A child may share the Pad's window. Never fall through to the parent
@@ -299,6 +320,12 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         Some(EditorScope::Qr)
     } else if has("UnusedNoteAssetsPane") {
         Some(EditorScope::Assets)
+    } else if has("NoteTemplatesPane") {
+        Some(EditorScope::Templates)
+    } else if has("BatchRenamePane") {
+        Some(EditorScope::BatchRename)
+    } else if has("SearchReplacePane") {
+        Some(EditorScope::SearchReplace)
     } else if has("ZipExtractorPane") {
         #[cfg(not(windows))]
         return None;
@@ -310,6 +337,8 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         Some(EditorScope::FolderSize)
     } else if has("DuplicateFinderPane") {
         Some(EditorScope::DuplicateFinder)
+    } else if has("FileSearchPreviewPane") {
+        Some(EditorScope::FilePreview)
     } else if has("FileSearchPane") {
         Some(EditorScope::FileSearch)
     } else if has("TodoQuickAddPane") {
@@ -390,9 +419,6 @@ pub(super) fn dispatch(
     }
     let dialog = context_stack_has_primary(contexts, "Dialog")
         || context_stack_has_primary(contexts, "AlertDialog");
-    if context_stack_has_primary(contexts, "NoteTemplates") {
-        return note_templates::dispatch(receipt, window, app);
-    }
     if context_stack_has_primary(contexts, "PasteParameterPrompt") {
         let mut editor = None;
         let handled = root.update(app, |root, cx| {
@@ -487,7 +513,8 @@ pub(super) fn dispatch(
     let dashboard = context_stack_has_primary(contexts, "DashboardEditorWindow");
     let dashboard_review = context_stack_has_primary(contexts, "DashboardWidgetReset")
         || context_stack_has_primary(contexts, "DashboardSlotRemove");
-    let editor = editor_scope(contexts);
+    let calculation_popup = if popup && !dialog { calculation_popup_scope(contexts) } else { None };
+    let editor = calculation_popup.or_else(|| editor_scope(contexts));
     if editor.is_none() && !dialog && !popup && !note_close && !note_pane && !json && !xml && !regex && !paste && !clipboard && !table && !image && !timer && !dashboard && !dashboard_review {
         return root.update(app, |root, cx| root.handle_dashboard_pinned_jump(receipt, window, cx))
             .unwrap_or(false);
@@ -500,12 +527,16 @@ pub(super) fn dispatch(
     let mut table_view = None;
     let mut quick_notes = None;
     let mut file_search = None;
+    let mut file_preview = None;
     let mut duplicates = None;
     let mut folder_size = None;
     let mut file_lock = None;
+    let mut batch_rename = None;
+    let mut search_replace = None;
     #[cfg(windows)]
     let mut zip = None;
     let mut assets = None;
+    let mut templates = None;
     let mut qr = None;
     let mut password = None;
     let mut date_studio = None;
@@ -554,7 +585,7 @@ pub(super) fn dispatch(
             }
             return view.update(cx, |view, cx| view.handle_review_jump(receipt, window, cx));
         }
-        if popup && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser
+        if popup && calculation_popup.is_none() && !timer_sound && !slot_chooser && !pinned_chooser && !todo_chooser
             && !mode_chooser && !results_chooser
         {
             note = root.note_editors.focused_image_menu(window, cx);
@@ -591,6 +622,9 @@ pub(super) fn dispatch(
                 EditorScope::FileSearch => {
                     file_search = hosted_jump_view(root, root.file_search.clone(), contexts, receipt, window, cx);
                 }
+                EditorScope::FilePreview => {
+                    file_preview = root.file_search.as_ref().and_then(|search| search.read(cx).preview_entity(cx));
+                }
                 EditorScope::DuplicateFinder => {
                     duplicates = hosted_jump_view(root, root.duplicate_finder_view.clone(), contexts, receipt, window, cx);
                 }
@@ -600,12 +634,21 @@ pub(super) fn dispatch(
                 EditorScope::FileLock => {
                     file_lock = hosted_jump_view(root, root.file_lock_view.clone(), contexts, receipt, window, cx);
                 }
+                EditorScope::BatchRename => {
+                    batch_rename = hosted_jump_view(root, root.batch_rename_view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::SearchReplace => {
+                    search_replace = hosted_jump_view(root, root.search_replace_view.clone(), contexts, receipt, window, cx);
+                }
                 #[cfg(windows)]
                 EditorScope::Zip => {
                     zip = hosted_jump_view(root, root.zip_extractor_view.clone(), contexts, receipt, window, cx);
                 }
                 EditorScope::Assets => {
                     assets = hosted_jump_view(root, root.unused_note_assets.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::Templates => {
+                    templates = hosted_jump_view(root, root.note_templates.clone(), contexts, receipt, window, cx);
                 }
                 EditorScope::Qr => {
                     qr = hosted_jump_view(root, root.qr_generator_view.clone(), contexts, receipt, window, cx);
@@ -749,6 +792,9 @@ pub(super) fn dispatch(
     })
     .unwrap_or(false);
     // These editors revalidate the root owner outside its update.
+    if let Some(view) = file_preview {
+        return view.update(app, |view, cx| view.handle_file_preview_jump(receipt, window, cx));
+    }
     if let Some(view) = file_search {
         return view.update(app, |view, cx| view.handle_file_search_jump(receipt, window, cx));
     }
@@ -761,12 +807,21 @@ pub(super) fn dispatch(
     if let Some(view) = file_lock {
         return view.update(app, |view, cx| view.handle_file_lock_jump(receipt, window, cx));
     }
+    if let Some(view) = batch_rename {
+        return view.update(app, |view, cx| view.handle_batch_rename_jump(receipt, window, cx));
+    }
+    if let Some(view) = search_replace {
+        return view.update(app, |view, cx| view.handle_search_replace_jump(receipt, window, cx));
+    }
     #[cfg(windows)]
     if let Some(view) = zip {
         return view.update(app, |view, cx| view.handle_zip_jump(receipt, window, cx));
     }
     if let Some(view) = assets {
         return view.update(app, |view, cx| view.handle_unused_assets_jump(receipt, window, cx));
+    }
+    if let Some(view) = templates {
+        return view.update(app, |view, cx| view.handle_templates_jump(receipt, window, cx));
     }
     if let Some(view) = qr {
         return view.update(app, |view, cx| view.handle_qr_jump(receipt, window, cx));
@@ -919,6 +974,24 @@ pub(super) fn host_matches(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn calculation_popup_jump_stays_with_the_innermost_menu() {
+        use super::{calculation_popup_scope, EditorScope, KeyContext};
+        let route = |names: &[&str]| {
+            let contexts: Vec<_> = names.iter().map(|name| KeyContext::parse(name).unwrap()).collect();
+            calculation_popup_scope(&contexts)
+        };
+        for (name, scope) in [
+            ("CalculationPadConfig", EditorScope::Pad),
+            ("CalculationChartSelector", EditorScope::Charts),
+        ] {
+            assert_eq!(route(&["CalculationPad", "PopupMenu", name, "Button"]), Some(scope));
+            assert_eq!(route(&["PopupMenu", name, "PopupMenu", "Button"]), None);
+            assert_eq!(route(&[name]), None);
+        }
+        assert_eq!(route(&["PopupMenu", "CalculationPadConfig", "CalculationChartSelector"]), None);
+    }
+
+    #[test]
     fn editor_scope_keeps_pad_children_separate_and_routes_both_hosts() {
         use super::{editor_scope, EditorScope::*, KeyContext};
         let route = |names: &[&str]| {
@@ -928,15 +1001,18 @@ mod tests {
         assert_eq!(route(&["RootWindow", "LauncherSearch"]), None);
         assert_eq!(route(&["RootWindow", "ConvertPanelPane"]), Some(Convert));
         assert_eq!(route(&["DiagramStudioPane", "DiagramViewerPane"]), Some(Viewer));
+        assert_eq!(route(&["FileSearchPane", "FileSearchPreviewPane"]), Some(FilePreview));
+        assert_eq!(route(&["QuickNotesPane", "NoteTemplatesPane"]), Some(Templates));
         assert_eq!(route(&["PasswordGeneratorPane", "PasswordGeneratorResize"]), Some(Resize));
         assert_eq!(route(&["DateTimeStudioPane", "DateTimeStudioResize"]), Some(Resize));
         assert_eq!(route(&["ConvertPanelPane", "ConvertPanelResize"]), Some(Resize));
         #[cfg(windows)]
         assert_eq!(route(&["ZipExtractorPane", "Input"]), Some(Zip));
         for (pane, expected) in [
-            ("FileSearchPane", FileSearch), ("DuplicateFinderPane", DuplicateFinder),
+            ("FileSearchPane", FileSearch), ("FileSearchPreviewPane", FilePreview), ("DuplicateFinderPane", DuplicateFinder),
             ("FolderSizePane", FolderSize), ("FileLockPane", FileLock),
-            ("UnusedNoteAssetsPane", Assets), ("QrGeneratorPane", Qr),
+            ("BatchRenamePane", BatchRename), ("SearchReplacePane", SearchReplace),
+            ("UnusedNoteAssetsPane", Assets), ("NoteTemplatesPane", Templates), ("QrGeneratorPane", Qr),
             ("PasswordGeneratorPane", Password), ("DateTimeStudioPane", DateStudio),
             ("DiagramStudioPane", Diagram), ("DiagramViewerPane", Viewer),
         ] {

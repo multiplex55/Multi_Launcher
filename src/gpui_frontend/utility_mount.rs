@@ -46,6 +46,7 @@ pub(super) enum UtilityKind {
     FileOperationsCenter,
     TodoView,
     UnusedNoteAssets,
+    NoteTemplates,
     NoteImageViewer,
     NotePrint,
     CalculationReference,

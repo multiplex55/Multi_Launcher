@@ -69,6 +69,12 @@ fn popup_return_allowed(closed: bool, same_session: bool, menu_active: bool, new
     closed && same_session && !menu_active && !newer_focus
 }
 
+fn preserve_presentation_pointer_focus(button: &MouseButton, focus: host::FocusTarget) -> bool {
+    *button == MouseButton::Left
+        && matches!(focus, host::FocusTarget::Resize | host::FocusTarget::Filter
+            | host::FocusTarget::Reload | host::FocusTarget::Exact)
+}
+
 #[derive(Clone)]
 struct EditorHost {
     mount: utility_mount::MountReceipt,
@@ -347,6 +353,7 @@ pub(super) struct PluginEditorView {
     filter: Entity<InputState>,
     focus: FocusHandle,
     resize_focus: FocusHandle,
+    reload_focus: FocusHandle,
     attached_title_focus: FocusHandle,
     attached_collapsed: bool,
     return_focus: Option<FocusHandle>,
@@ -543,6 +550,7 @@ impl PluginEditorView {
             filter,
             focus,
             resize_focus: cx.focus_handle(),
+            reload_focus: cx.focus_handle(),
             attached_title_focus: cx.focus_handle(),
             attached_collapsed: false,
             return_focus: None,
@@ -1930,9 +1938,9 @@ impl Render for PluginEditorView {
                     }))
             })
             .child(div().flex().self_start()
-                // Preserve the exact row through the button's mouse-down focus transfer.
+                // Keep the source control focused while requesting a host change.
                 .capture_any_mouse_down(cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                    if event.button == MouseButton::Left && view.exact_reveal_focused(window, cx) {
+                    if preserve_presentation_pointer_focus(&event.button, view.capture_transfer_focus(window, cx)) {
                         window.prevent_default();
                     }
                 })).child(
@@ -1961,8 +1969,8 @@ impl Render for PluginEditorView {
                     .track_scroll(&self.scroll)
                     .children(items),
             )
-            .child(div().flex().items_center().gap_2()
-                .child(Button::new("plugin-editor-reload-membership")
+            .child(div().flex().flex_col().items_start().gap_1().w_full().min_w_0()
+                .child(self.jump_reload(Button::new("plugin-editor-reload-membership")
                     .label("Reload membership")
                     .small()
                     .disabled(self.pending)
@@ -1973,9 +1981,9 @@ impl Render for PluginEditorView {
                         {
                             view.load_membership(window, cx);
                         }
-                    })))
+                    })), cx))
                 .when_some(self.status.clone(), |row, status| {
-                    row.child(Label::new(status).min_w_0().whitespace_normal())
+                    row.child(Label::new(status).w_full().min_w_0().whitespace_normal())
                 }))
             .children(publisher)
             .into_any_element()
@@ -2322,6 +2330,18 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plugin_editor_presentation_preserves_supported_pointer_focus_only() {
+        use super::{MouseButton, host::FocusTarget::*, preserve_presentation_pointer_focus};
+        for focus in [Resize, Filter, Reload, Exact] {
+            assert!(preserve_presentation_pointer_focus(&MouseButton::Left, focus));
+            assert!(!preserve_presentation_pointer_focus(&MouseButton::Right, focus));
+        }
+        for focus in [Panel, InitialExact] {
+            assert!(!preserve_presentation_pointer_focus(&MouseButton::Left, focus));
+        }
+    }
+
     #[test]
     fn plugin_editor_builtin_authoring_requires_unambiguous_stable_ownership() {
         use super::{builtin_authoring_allowed, PluginMembershipTarget};

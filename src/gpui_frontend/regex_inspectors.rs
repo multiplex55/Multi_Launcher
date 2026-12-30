@@ -3,9 +3,10 @@ use super::regex_jump::{Control, Role};
 use super::regex_tester::{RegexWorkspace, Section};
 use super::*;
 use multi_launcher::regex_tester::{
-    BUILT_IN_EXAMPLES, EvaluationResult, ExplanationResult, ReferenceCategory, RegexExample,
+    BUILT_IN_EXAMPLES, EvaluationResult, ExplanationResult, ReferenceCategory, ReferenceSyntaxKind, RegexExample,
     search_reference,
 };
+use gpui_kit::component::ActiveTheme as _;
 use std::{cell::RefCell, rc::Rc};
 type Draft = Option<Rc<RefCell<JumpGeometryDraft>>>;
 
@@ -68,6 +69,12 @@ fn bounded(text: &str, maximum: usize) -> &str {
     }
     &text[..end]
 }
+fn syntax_kind_description(kind: ReferenceSyntaxKind) -> &'static str {
+    match kind {
+        ReferenceSyntaxKind::Pattern => "Pattern: can compile by itself",
+        ReferenceSyntaxKind::Fragment => "Fragment: needs surrounding pattern context",
+    }
+}
 #[inline(never)]
 pub(super) fn render(
     view: &mut RegexWorkspace,
@@ -80,7 +87,7 @@ pub(super) fn render(
         && !view.presets.has_confirmation();
     let panel = div().id("regex-inspectors").flex().flex_col().gap_2();
     match view.active_section() {
-        Some(Section::Explanation) => render_explanation(view, panel).into_any_element(),
+        Some(Section::Explanation) => render_explanation(view, panel, cx).into_any_element(),
         Some(Section::Reference) => {
             render_reference(view, panel, enabled, draft, cx).into_any_element()
         }
@@ -92,29 +99,29 @@ pub(super) fn render(
 }
 
 #[inline(never)]
-fn render_explanation(view: &RegexWorkspace, panel: Stateful<Div>) -> Stateful<Div> {
+fn render_explanation(view: &RegexWorkspace, panel: Stateful<Div>, cx: &App) -> Stateful<Div> {
     let mut content = div().id("regex-explanation").flex().flex_col().gap_1();
     match view.session.explanation() {
         Some(ExplanationResult::Success { explanations }) if explanations.is_empty() => {
-            content = content.child(Label::new("No syntax to explain."));
+            content = content.child(Label::new("The empty pattern has no syntax tokens.")
+                .text_color(cx.theme().muted_foreground));
         }
         Some(ExplanationResult::Success { explanations }) => {
             for (index, item) in explanations.iter().enumerate() {
-                content = content.child(
-                    Label::new(format!(
-                        "{}–{}  {}  {}: {}",
-                        item.span.start_byte(),
-                        item.span.end_byte(),
-                        item.token,
-                        item.label,
-                        item.description
-                    ))
-                    .id(SharedString::from(format!("regex-explanation-{index}"))),
-                );
+                content = content.child(div().id(("regex-explanation-row", index))
+                    .flex().flex_col().gap_1().pb_2().border_b_1().border_color(cx.theme().border)
+                    .child(Label::new(item.label).font_weight(FontWeight::BOLD))
+                    .child(div().font_family("monospace").whitespace_normal().child(item.token.clone()))
+                    .child(Label::new(format!(
+                        "Original pattern UTF-8 bytes {}..{} (end exclusive)",
+                        item.span.start_byte(), item.span.end_byte(),
+                    )).text_sm().text_color(cx.theme().muted_foreground))
+                    .child(div().whitespace_normal().child(item.description.clone())));
             }
         }
         Some(ExplanationResult::InvalidPattern(error)) => {
-            content = content.child(Label::new(format!("Invalid pattern: {}", error.message)));
+            content = content.child(div().id("regex-explanation-invalid-pattern").role(gpui_kit::Role::Alert).font_family("monospace")
+                .whitespace_normal().text_color(cx.theme().danger).child(error.message.clone()));
         }
         None => {
             let message = match view.session.result() {
@@ -127,7 +134,7 @@ fn render_explanation(view: &RegexWorkspace, panel: Stateful<Div>) -> Stateful<D
                 Some(EvaluationResult::Success { .. }) => "Explanation unavailable.".into(),
                 None => "Explanation pending…".into(),
             };
-            content = content.child(Label::new(message));
+            content = content.child(div().whitespace_normal().child(message));
         }
     }
     panel.child(content)
@@ -175,16 +182,16 @@ fn render_reference(
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(format!("{} — {}", entry.title, entry.syntax)))
-            .child(Label::new(format!(
-                "{:?}: {}",
-                entry.syntax_kind, entry.description
-            )));
+            .child(Label::new(entry.title).font_weight(FontWeight::BOLD))
+            .child(div().font_family("monospace").whitespace_normal().child(entry.syntax))
+            .child(Label::new(syntax_kind_description(entry.syntax_kind))
+                .text_sm().text_color(cx.theme().muted_foreground))
+            .child(div().whitespace_normal().child(entry.description));
         if let Some(example) = entry.example {
-            row = row.child(Label::new(format!(
-                "Example: {}   Text: {}",
-                example.pattern, example.text
-            )));
+            row = row.child(div().font_family("monospace").whitespace_normal()
+                .child(format!("Example: {}", example.pattern)))
+                .child(div().font_family("monospace").whitespace_normal()
+                    .child(format!("Text: {}", example.text)));
         }
         let actions = div()
             .flex()
@@ -315,18 +322,28 @@ fn render_examples(
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(example.name))
-            .child(Label::new(example.description))
-            .child(Label::new(example.pattern))
+            .pb_2().border_b_1().border_color(cx.theme().border)
+            .child(Label::new(example.name).font_weight(FontWeight::BOLD))
+            .child(div().whitespace_normal().child(example.description))
+            .child(div().font_family("monospace").whitespace_normal().child(example.pattern))
+            .child(Label::new(format!("Rust flags: {} · all matches", example.flags.suffix()))
+                .text_sm().text_color(cx.theme().muted_foreground))
+            .child(Label::new("Sample text:"))
             .child(Label::new(format!(
-                "Sample: {}",
+                "{}",
                 bounded(example.sample_text, 200)
-            )));
+            )).font_family("monospace"))
+            .when(example.sample_text.len() > 200, |row| row.child(
+                Label::new("Sample preview; Load example uses the complete text.")
+                    .text_sm().text_color(cx.theme().muted_foreground),
+            ));
         if let Some(replacement) = example.replacement {
-            row = row.child(Label::new(format!(
-                "Replacement: {}",
-                bounded(replacement, 120)
-            )));
+            row = row.child(Label::new("Replacement (stored for substitution testing):"))
+                .child(Label::new(bounded(replacement, 120).to_owned()).font_family("monospace"))
+                .when(replacement.len() > 120, |row| row.child(
+                    Label::new("Replacement preview; Load example uses the complete value.")
+                        .text_sm().text_color(cx.theme().muted_foreground),
+                ));
         }
         row = row.child(
             view.mount.jump.button(
@@ -384,8 +401,14 @@ fn render_examples(
 }
 #[cfg(test)]
 mod tests {
-    use super::{bounded, example_matches};
-    use multi_launcher::regex_tester::BUILT_IN_EXAMPLES;
+    use super::{bounded, example_matches, syntax_kind_description};
+    use multi_launcher::regex_tester::{BUILT_IN_EXAMPLES, ReferenceSyntaxKind};
+
+    #[test]
+    fn reference_syntax_distinguishes_standalone_patterns_from_fragments() {
+        assert_eq!(syntax_kind_description(ReferenceSyntaxKind::Pattern), "Pattern: can compile by itself");
+        assert_eq!(syntax_kind_description(ReferenceSyntaxKind::Fragment), "Fragment: needs surrounding pattern context");
+    }
     #[test]
     fn example_filter_preserves_internal_spaces_and_can_remove_every_action() {
         let names = |query: &str| {

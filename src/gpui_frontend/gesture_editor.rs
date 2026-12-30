@@ -2429,6 +2429,7 @@ fn floating_owner_has_focus(
         ocr_results::KEY => root.ocr_results.owns_focus(window, cx),
         hotfolder::KEY => root.hotfolder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         unused_note_assets::KEY => root.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        note_templates::KEY => root.note_templates.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         #[cfg(windows)]
         zip_extractor::FLOATING_KEY => root.zip_extractor_owns_focus(window, cx),
         key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => root.mkmacro_child(key, cx).is_some_and(|view| view.read(cx).owns_focus(window, cx)),

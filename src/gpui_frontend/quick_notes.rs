@@ -2672,20 +2672,12 @@ impl QuickNotesView {
             return;
         }
         let Some(native) = self.native else { return; };
-        note_templates::open(
-            self.jump.core.controller.fresh(),
-            note_templates::Origin {
-                notes_wake: self.notes_wake.clone(),
-                native,
-                visibility: self.visibility.clone(),
-                mount: self.mount.clone(),
-                admission: self.admission.clone(),
-                popout: self.popout,
-            },
-            self.filter.focus_handle(cx),
-            window,
-            cx,
-        );
+        let focus = self.filter.focus_handle(cx);
+        let mount = self.mount.clone();
+        let popout = self.popout;
+        let _ = self.root.update(cx, |root, cx| {
+            root.open_note_templates(native, focus, Some(mount), popout, window, cx);
+        });
     }
 
     fn open_unused_assets(&mut self, window: &mut Window, cx: &mut Context<Self>) {

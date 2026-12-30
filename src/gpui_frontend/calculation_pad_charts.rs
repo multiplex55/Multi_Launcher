@@ -30,6 +30,89 @@ pub(in crate::gpui_frontend) const MAX_SIZE: PreferredWindowSize = PreferredWind
     height: 4096.,
 };
 const STALE: &str = "The Pad changed. Review the current chart.";
+const MAX_SELECTED_SERIES: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectorKind { X, Y, Outputs }
+
+impl SelectorKind {
+    fn label(self) -> &'static str {
+        match self { Self::X => "X vector", Self::Y => "Y vectors", Self::Outputs => "Y outputs" }
+    }
+    fn key(self) -> &'static str {
+        match self { Self::X => "chart-selector-x", Self::Y => "chart-selector-y", Self::Outputs => "chart-selector-outputs" }
+    }
+    fn index(self) -> usize { match self { Self::X => 0, Self::Y => 1, Self::Outputs => 2 } }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectorChoice {
+    X(Option<ChartVectorReference>), Y(ChartVectorReference), Output(String),
+}
+
+fn toggle_series<T: PartialEq>(selected: &mut Vec<T>, value: T) -> bool {
+    if selected.contains(&value) {
+        selected.retain(|item| item != &value);
+        true
+    } else if selected.len() < MAX_SELECTED_SERIES {
+        selected.push(value);
+        true
+    } else { false }
+}
+
+impl SelectorChoice {
+    fn checked(&self, source: &ChartSource) -> bool {
+        match (self, source) {
+            (Self::X(value), ChartSource::Vectors { x, .. }) => x == value,
+            (Self::Y(value), ChartSource::Vectors { y, .. }) => y.contains(value),
+            (Self::Output(value), ChartSource::Sensitivity { outputs }) => outputs.contains(value),
+            _ => false,
+        }
+    }
+    fn apply(&self, source: &mut ChartSource) -> bool {
+        match (self, source) {
+            (Self::X(value), ChartSource::Vectors { x, .. }) if x != value => { *x = value.clone(); true }
+            (Self::Y(value), ChartSource::Vectors { y, .. }) => toggle_series(y, value.clone()),
+            (Self::Output(value), ChartSource::Sensitivity { outputs }) => toggle_series(outputs, value.clone()),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SelectorRow { choice: SelectorChoice, label: String, available: bool }
+
+fn selector_rows(kind: SelectorKind, source: &ChartSource, vectors: &[(ChartVectorReference, String)], outputs: &[String]) -> Vec<SelectorRow> {
+    let mut rows = Vec::new();
+    match (kind, source) {
+        (SelectorKind::X, ChartSource::Vectors { .. }) => {
+            rows.push(SelectorRow { choice: SelectorChoice::X(None), label: "Indexes 0…N−1".into(), available: true });
+            rows.extend(vectors.iter().map(|(reference, label)| SelectorRow {
+                choice: SelectorChoice::X(Some(reference.clone())), label: label.clone(), available: true,
+            }));
+        }
+        (SelectorKind::Y, ChartSource::Vectors { y, .. }) => {
+            rows.extend(vectors.iter().map(|(reference, label)| SelectorRow {
+                choice: SelectorChoice::Y(reference.clone()), label: label.clone(), available: true,
+            }));
+            for reference in y.iter().filter(|reference| !vectors.iter().any(|(candidate, _)| candidate == *reference)) {
+                rows.push(SelectorRow { choice: SelectorChoice::Y(reference.clone()),
+                    label: format!("{} (unavailable)", chart_adapter::reference_label(reference)), available: false });
+            }
+        }
+        (SelectorKind::Outputs, ChartSource::Sensitivity { .. }) => {
+            rows.extend(outputs.iter().map(|name| SelectorRow {
+                choice: SelectorChoice::Output(name.clone()), label: name.clone(), available: true,
+            }));
+        }
+        _ => {}
+    }
+    rows
+}
+
+fn selector_row_visible(row: &SelectorRow, source: &ChartSource) -> bool {
+    row.available || row.choice.checked(source)
+}
 
 fn paint_chart(
     scene: &ChartScene,
@@ -130,6 +213,16 @@ impl Render for ChartsView {
         let scene = self.runtime.identity.as_ref().map(|_| {
             checked_scene(&self.runtime.data, &definition, self.chart_view)
         });
+        let data = &self.runtime.data;
+        let vectors = data
+            .evaluation
+            .as_ref()
+            .filter(|e| Some(e.basis) == data.basis)
+            .map_or_else(Vec::new, |e| chart_adapter::vector_choices(e));
+        let mut selector_content = [None, None, None];
+        if let Some(selector) = &self.selector {
+            selector_content[selector.kind.index()] = Some(self.selector_menu(selector, cx));
+        }
         let copy_ready = self.copy_committed() && scene.as_ref().is_some_and(Result::is_ok);
         let button = |id: &'static str, index: usize, label: String, action: ChartAction| {
             let ticket = ticket.clone();
@@ -180,6 +273,7 @@ impl Render for ChartsView {
             if event.keystroke.key == "escape"
                 && event.keystroke.modifiers == Modifiers::default()
                 && !event.is_held
+                && view.selector.is_none()
             {
                 view.apply(ChartAction::Close, &escape, window, cx);
                 cx.stop_propagation();
@@ -190,12 +284,6 @@ impl Render for ChartsView {
                 Label::new("Open a Calculation Pad to use charts.").id("chart-unavailable"),
             );
         };
-        let data = &self.runtime.data;
-        let vectors = data
-            .evaluation
-            .as_ref()
-            .filter(|e| Some(e.basis) == data.basis)
-            .map_or_else(Vec::new, |e| chart_adapter::vector_choices(e));
         let distributions = data
             .evaluation
             .as_ref()
@@ -334,43 +422,13 @@ impl Render for ChartsView {
                         )),
                 );
                 match &definition.source {
-                    ChartSource::Vectors { x, y } => {
-                        body = body.child(button(
-                            "chart-x-index",
-                            0,
-                            "X: indexes 0…N−1".into(),
-                            ChartAction::X(None),
-                        ));
-                        for (i, (reference, label)) in vectors.iter().enumerate() {
-                            let selected = x.as_ref() == Some(reference);
-                            body = body.child(button(
-                                "chart-x",
-                                i,
-                                format!("{} X: {label}", if selected { "●" } else { "○" }),
-                                ChartAction::X(Some(reference.clone())),
-                            ));
-                            let selected = y.contains(reference);
-                            body = body.child(button(
-                                "chart-y",
-                                i,
-                                format!("{} Y: {label}", if selected { "●" } else { "○" }),
-                                ChartAction::Y(reference.clone()),
-                            ));
-                        }
+                    ChartSource::Vectors { .. } => {
+                        body = body.child(self.chart_selector(SelectorKind::X, panel, &definition, &vectors, selector_content[0].take(), cx))
+                            .child(self.chart_selector(SelectorKind::Y, panel, &definition, &vectors, selector_content[1].take(), cx));
                     }
-                    ChartSource::Sensitivity { outputs } => {
-                        if let Some(table) = &data.table {
-                            for (i, name) in table.basis.definition.outputs.iter().enumerate() {
-                                body = body.child(button(
-                                    "chart-output",
-                                    i,
-                                    format!(
-                                        "{} {name}",
-                                        if outputs.contains(name) { "●" } else { "○" }
-                                    ),
-                                    ChartAction::Output(name.clone()),
-                                ));
-                            }
+                    ChartSource::Sensitivity { .. } => {
+                        if data.table.is_some() {
+                            body = body.child(self.chart_selector(SelectorKind::Outputs, panel, &definition, &vectors, selector_content[2].take(), cx));
                         } else {
                             body = body.child(
                                 Label::new("Generate a current sensitivity table first.")
@@ -1067,7 +1125,8 @@ mod chart_tests {
         ChartAxisBounds, ChartAxisOptions, ChartAxisScale, ChartDefinition, ChartFiniteValue, ChartKind,
         ChartReferenceAxis, ChartReferenceLine, ChartReferenceValue, ChartRuntime, ChartScene,
         ChartSource, ChartVectorReference, copy_scene_if_current, parse_rgba, preserve_hidden,
-        reset_draft_axes, validate_options_change,
+        reset_draft_axes, validate_options_change, MAX_SELECTED_SERIES, SelectorChoice,
+        SelectorKind, selector_row_visible, selector_rows,
     };
     use std::cell::Cell;
 
@@ -1110,6 +1169,53 @@ mod chart_tests {
             distribution: None,
             options: Default::default(),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn selector_keeps_missing_y_until_it_is_removed() {
+        let named = |name: &str| ChartVectorReference::Named { name: name.into() };
+        let mut source = ChartSource::Vectors {
+            x: Some(named("missing")),
+            y: vec![named("available"), named("missing")],
+        };
+        let vectors = vec![(named("available"), "Available".into())];
+        let rows = selector_rows(SelectorKind::Y, &source, &vectors, &[]);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].available);
+        assert!(!rows[1].available);
+        assert!(rows[1].label.contains("unavailable"));
+        assert!(selector_row_visible(&rows[1], &source));
+        assert!(rows[1].choice.apply(&mut source));
+        assert!(!selector_row_visible(&rows[1], &source));
+        let x = selector_rows(SelectorKind::X, &source, &vectors, &[]);
+        assert_eq!(x.len(), 2);
+        assert_eq!(x[0].choice, SelectorChoice::X(None));
+        assert!(x[0].choice.apply(&mut source));
+        assert!(x[0].choice.checked(&source));
+    }
+
+    #[::core::prelude::v1::test]
+    fn selector_limits_additions_but_allows_removal_at_eight() {
+        let named = |n| ChartVectorReference::Named { name: format!("v{n}") };
+        let mut vectors = ChartSource::Vectors {
+            x: None,
+            y: (0..MAX_SELECTED_SERIES).map(named).collect(),
+        };
+        let extra = SelectorChoice::Y(named(MAX_SELECTED_SERIES));
+        let original = vectors.clone();
+        assert!(!extra.apply(&mut vectors));
+        assert_eq!(vectors, original);
+        assert!(SelectorChoice::Y(named(0)).apply(&mut vectors));
+        assert!(extra.apply(&mut vectors));
+
+        let mut outputs = ChartSource::Sensitivity {
+            outputs: (0..MAX_SELECTED_SERIES).map(|n| format!("o{n}")).collect(),
+        };
+        let extra = SelectorChoice::Output("extra".into());
+        assert!(!extra.apply(&mut outputs));
+        assert!(SelectorChoice::Output("o0".into()).apply(&mut outputs));
+        assert!(extra.apply(&mut outputs));
+        assert!(extra.checked(&outputs));
     }
 
     #[test]
@@ -1246,9 +1352,7 @@ enum ChartAction {
     Kind(ChartKind),
     Vectors,
     Sensitivity,
-    X(Option<ChartVectorReference>),
-    Y(ChartVectorReference),
-    Output(String),
+    Select(SelectorChoice),
     Distribution(ChartVectorReference),
     Hide(usize),
     Options,
@@ -1707,29 +1811,7 @@ impl ChartsView {
                                 .map_or_else(Vec::new, |t| t.basis.definition.outputs.clone()),
                         }
                     }
-                    ChartAction::X(x) => {
-                        if let ChartSource::Vectors { x: target, .. } = &mut d.source {
-                            *target = x;
-                        }
-                    }
-                    ChartAction::Y(y) => {
-                        if let ChartSource::Vectors { y: selected, .. } = &mut d.source {
-                            if selected.contains(&y) {
-                                selected.retain(|v| v != &y);
-                            } else if selected.len() < 8 {
-                                selected.push(y);
-                            }
-                        }
-                    }
-                    ChartAction::Output(name) => {
-                        if let ChartSource::Sensitivity { outputs } = &mut d.source {
-                            if outputs.contains(&name) {
-                                outputs.retain(|v| v != &name);
-                            } else if outputs.len() < 8 {
-                                outputs.push(name);
-                            }
-                        }
-                    }
+                    ChartAction::Select(choice) => { choice.apply(&mut d.source); }
                     ChartAction::Distribution(vector) => {
                         if let Some(distribution) = &mut d.distribution {
                             distribution.vector = vector;
@@ -2014,6 +2096,9 @@ pub(in crate::gpui_frontend) struct ChartsView {
     pad: WeakEntity<CalculationPadView>,
     _observe: Subscription,
     jump: Option<chart_jump::Panel>,
+    selector: Option<chart_jump::Selector>,
+    selector_focus: FocusHandle,
+    selector_anchors: [FocusHandle; 3],
     edit_revision: u64,
     host: AnyWindowHandle,
     identity: Option<NativeWindow>,
@@ -2146,6 +2231,10 @@ impl ChartsView {
                 }
             }
             view.runtime = runtime;
+            if view.selector.as_ref().is_some_and(|selector| !selector.runtime_current(&view.runtime)
+                || selector.expected != view.definition().source) {
+                view.selector = None;
+            }
             view.revision = view.revision.wrapping_add(1);
             cx.notify();
         });
@@ -2158,6 +2247,9 @@ impl ChartsView {
             pad: pad.downgrade(),
             _observe: observer,
             jump: None,
+            selector: None,
+            selector_focus: cx.focus_handle(),
+            selector_anchors: std::array::from_fn(|_| cx.focus_handle()),
             edit_revision: 0,
             host,
             identity: Some(native),
@@ -2230,7 +2322,11 @@ impl ChartsView {
                     && root.floating_workspace_host_is_current()
                     && root.floating_workspace.mounted_identity(KEY) == self.attached()
                     && root.floating_workspace.focused_window() == Some(KEY)
-                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
+                    && (root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                        || (self.selector.is_some()
+                            && self.selector_focus.contains_focused(window, cx)
+                            && context_stack_has_primary(&window.context_stack(), "CalculationChartSelector")
+                            && !root.root_menu_or_dialog_open(&window.context_stack())))))
     }
     pub(in crate::gpui_frontend) fn native_geometry(&self) -> Option<(&utility_host::ShellGeometry, AnyWindowHandle)> {
         let geometry = self.geometry.as_ref()?.shell();
