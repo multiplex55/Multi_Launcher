@@ -1,5 +1,6 @@
 //! Runtime observations and confirmed terminal history clearing.
 use super::*;
+use gpui_kit::base::Selectable;
 use multi_launcher::{
     gui::hotfolder_runtime::HotFolderDriverSnapshot,
     hotfolder::{HotFolderExecutionAction, HotFolderExecutionReceipt},
@@ -11,6 +12,7 @@ pub(super) struct RuntimeReport {
     status: String,
     details: Vec<String>,
     history: Vec<String>,
+    full_history: Vec<String>,
     terminal_ids: Option<Vec<u128>>,
 }
 
@@ -76,7 +78,26 @@ impl RuntimeReport {
         {
             details.push("In-flight action · awaiting terminal receipt".into());
         }
-        let history = if let Some(execution) = &snapshot.execution {
+        let history_for = |full_paths| {
+            if let Some(execution) = &snapshot.execution {
+                if execution.receipts.is_empty() {
+                    vec!["No terminal receipts yet.".into()]
+                } else {
+                    execution
+                        .receipts
+                        .iter()
+                        .rev()
+                        .take(HISTORY_ROWS)
+                        .map(|receipt| receipt_text(receipt, full_paths))
+                        .collect()
+                }
+            } else {
+                vec!["History is available when Hot Folder is enabled.".into()]
+            }
+        };
+        let history = history_for(false);
+        let full_history = history_for(true);
+        if let Some(execution) = &snapshot.execution {
             if execution.recovery_required > 0 {
                 details.push(format!(
                     "{} recovery record(s) retained",
@@ -86,24 +107,12 @@ impl RuntimeReport {
             if execution.journal_error.is_some() {
                 details.push("Execution journal error. History may be incomplete.".into());
             }
-            if execution.receipts.is_empty() {
-                vec!["No terminal receipts yet.".into()]
-            } else {
-                execution
-                    .receipts
-                    .iter()
-                    .rev()
-                    .take(HISTORY_ROWS)
-                    .map(receipt_text)
-                    .collect()
-            }
-        } else {
-            vec!["History is available when Hot Folder is enabled.".into()]
-        };
+        }
         Self {
             status: state.into(),
             details,
             history,
+            full_history,
             terminal_ids: terminal_ids(snapshot),
         }
     }
@@ -116,7 +125,39 @@ fn basename(path: &std::path::Path) -> String {
     )
 }
 
-fn receipt_text(receipt: &HotFolderExecutionReceipt) -> String {
+fn history_path(path: &std::path::Path, full_paths: bool) -> String {
+    if full_paths {
+        path.display().to_string()
+    } else {
+        basename(path)
+    }
+}
+
+fn history_reason(reason: Option<&str>, full_paths: bool) -> Option<String> {
+    reason
+        .filter(|_| full_paths)
+        .map(|reason| format!("\nReason: {reason}"))
+}
+
+fn partial_explanation(
+    action: HotFolderExecutionAction,
+    phase: HotFolderExecutionPhase,
+    has_outputs: bool,
+) -> &'static str {
+    match (action, phase, has_outputs) {
+        (HotFolderExecutionAction::Move, HotFolderExecutionPhase::SourceRemoval, true) => {
+            "The destination was created and the source was retained after removal failed."
+        }
+        (HotFolderExecutionAction::Copy, _, true) => {
+            "A destination output was retained. The input remains available."
+        }
+        _ => {
+            "The operation stopped after a mutation boundary. Inspect the recorded outputs and recovery status."
+        }
+    }
+}
+
+fn receipt_text(receipt: &HotFolderExecutionReceipt, full_paths: bool) -> String {
     let action = match receipt.action {
         HotFolderExecutionAction::RegisteredLauncherAction => "Registered action".into(),
         other => format!("{other:?}"),
@@ -144,16 +185,25 @@ fn receipt_text(receipt: &HotFolderExecutionReceipt) -> String {
         receipt.status,
         receipt.duration_ms,
         receipt.rule_id.as_str(),
-        basename(&receipt.source_path)
+        history_path(&receipt.source_path, full_paths)
     );
     if receipt.status != HotFolderTerminalStatus::Success {
         text.push_str(&format!(" · phase {:?}", receipt.phase));
+    }
+    if receipt.status == HotFolderTerminalStatus::Partial {
+        text.push_str(&format!(
+            "\n{}",
+            partial_explanation(receipt.action, receipt.phase, !receipt.outputs.is_empty())
+        ));
+    }
+    if let Some(reason) = history_reason(receipt.reason.as_deref(), full_paths) {
+        text.push_str(&reason);
     }
     for output in receipt.outputs.iter().take(8) {
         text.push_str(&format!(
             "\nOutput {:?}: {}",
             output.kind,
-            basename(&output.path)
+            history_path(&output.path, full_paths)
         ));
     }
     if let Some(id) = receipt.external_run_id {
@@ -351,6 +401,31 @@ impl HotFolderView {
                         .items_center()
                         .gap_2()
                         .child(Label::new("Terminal history").id("hf-history-heading"))
+                        .child({
+                            let shown = self.show_full_paths;
+                            self.jump.button(
+                                Button::new("hf-history-full-paths")
+                                    .small()
+                                    .label("Show full paths and reasons")
+                                    .selected(shown)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if view.current(receipt, window, cx)
+                                            && view.can_publish(window, cx)
+                                            && !window.has_active_dialog(cx)
+                                            && view.pending.is_none()
+                                            && view.show_full_paths == shown
+                                        {
+                                            view.show_full_paths = !shown;
+                                            view.jump = Default::default();
+                                            cx.notify();
+                                        }
+                                    })),
+                                "hf-history-full-paths",
+                                "Show full paths and reasons",
+                                true,
+                                cx,
+                            )
+                        })
                         .child(
                             self.jump.button(
                                 Button::new("hf-clear-history")
@@ -372,13 +447,21 @@ impl HotFolderView {
                         .id("hotfolder-terminal-history")
                         .max_h(px(180.))
                         .overflow_y_scroll()
-                        .children(report.history.iter().cloned().enumerate().map(
-                            |(index, text)| {
+                        .children(
+                            (if self.show_full_paths {
+                                &report.full_history
+                            } else {
+                                &report.history
+                            })
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(index, text)| {
                                 div().id(("hotfolder-terminal-row", index)).py_1().child(
                                     directory_label(text).id(format!("hf-history-receipt-{index}")),
                                 )
-                            },
-                        )),
+                            }),
+                        ),
                 );
         }
         panel
@@ -387,9 +470,13 @@ impl HotFolderView {
 
 #[cfg(test)]
 mod tests {
-    use super::{HotFolderDriverSnapshot, RuntimeReport, basename};
+    use super::{
+        HotFolderDriverSnapshot, RuntimeReport, basename, history_path, history_reason,
+        partial_explanation,
+    };
     use multi_launcher::hotfolder::{
-        HotFolderExecutionProgress, HotFolderExecutionSnapshot, HotFolderRuntimeSnapshot,
+        HotFolderExecutionAction, HotFolderExecutionPhase, HotFolderExecutionProgress,
+        HotFolderExecutionSnapshot, HotFolderRuntimeSnapshot,
     };
 
     #[test]
@@ -540,6 +627,44 @@ mod tests {
         assert_eq!(
             basename(std::path::Path::new("private/..")),
             "(unknown file)"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_details_require_opt_in_and_explain_partial_outputs() {
+        let path = std::path::Path::new("private/folder/input.txt");
+        assert_eq!(history_path(path, false), "input.txt");
+        assert_eq!(history_path(path, true), path.display().to_string());
+        let reason = Some("failed to remove private/folder/input.txt");
+        assert_eq!(history_reason(reason, false), None);
+        assert!(
+            history_reason(reason, true)
+                .unwrap()
+                .contains(reason.unwrap())
+        );
+        assert!(
+            partial_explanation(
+                HotFolderExecutionAction::Move,
+                HotFolderExecutionPhase::SourceRemoval,
+                true
+            )
+            .contains("source was retained")
+        );
+        assert!(
+            partial_explanation(
+                HotFolderExecutionAction::Copy,
+                HotFolderExecutionPhase::Published,
+                true
+            )
+            .contains("input remains")
+        );
+        assert!(
+            partial_explanation(
+                HotFolderExecutionAction::Move,
+                HotFolderExecutionPhase::SourceRemoval,
+                false
+            )
+            .contains("recovery")
         );
     }
 }

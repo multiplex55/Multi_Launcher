@@ -192,10 +192,26 @@ pub struct VirtualDesktopPlugin {
 }
 
 impl VirtualDesktopPlugin {
+    /// Construct the settings row after the caller has obtained a desktop snapshot.
+    fn search_settings(query: &str) -> Option<Action> {
+        let rest = strip_command(query.trim(), "vd")?;
+        if rest.eq_ignore_ascii_case("settings") {
+            Some(simple_action("Virtual Desktop Settings", "Virtual Desktop", "vd:settings"))
+        } else if rest.eq_ignore_ascii_case("rules") {
+            Some(simple_action(
+                "Virtual Desktop Auto-Switch Rules",
+                "Open Virtual Desktop settings to configure application rules",
+                "vd:settings",
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Queries whose rows can be projected from a single desktop snapshot.
     pub fn is_bounded_search(query: &str) -> bool {
         strip_command(query.trim(), "vd").is_some_and(|rest| {
-            rest.is_empty() || ["list", "current", "next", "previous"]
+            rest.is_empty() || ["list", "current", "next", "previous", "settings", "rules"]
                 .iter().any(|command| rest.eq_ignore_ascii_case(command))
                 || strip_command(rest, "switch").is_some()
                 || strip_command(rest, "move active").is_some()
@@ -307,10 +323,11 @@ impl VirtualDesktopPlugin {
         let Some(rest) = strip_command(query.trim(), "vd") else { return Vec::new() };
         if !Self::is_bounded_search(query) { return Vec::new(); }
         if let Some(row) = capability_diagnostic_for_query(rest, snapshot) { return vec![row]; }
+        if let Some(action) = Self::search_settings(query) { return vec![action]; }
         if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
             return Self::overview(snapshot).into_iter().filter(|row| {
-                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch" | "vd:create" | "vd:move-active")
-                    || row.action == "query:vd "
+                matches!(row.action.as_str(), "vd:current" | "vd:list" | "vd:next" | "vd:previous" | "vd:switch" | "vd:create" | "vd:move-active" | "vd:settings")
+                    || matches!(row.action.as_str(), "query:vd " | "query:vd rules ")
             }).collect();
         }
         if rest.eq_ignore_ascii_case("current") {
@@ -890,19 +907,8 @@ impl Plugin for VirtualDesktopPlugin {
                 "vd:close-current",
             )];
         }
-        if rest.eq_ignore_ascii_case("settings") {
-            return vec![simple_action(
-                "Virtual Desktop Settings",
-                "Virtual Desktop",
-                "vd:settings",
-            )];
-        }
-        if rest.eq_ignore_ascii_case("rules") {
-            return vec![simple_action(
-                "Virtual Desktop Auto-Switch Rules",
-                "Open Virtual Desktop settings to configure application rules",
-                "vd:settings",
-            )];
+        if let Some(action) = Self::search_settings(query) {
+            return vec![action];
         }
         if let Some(filter) = strip_command(rest, "switch") {
             return Self::desktop_actions(&snapshot, filter, false)
@@ -1543,6 +1549,25 @@ mod tests {
             assert_eq!(VirtualDesktopPlugin::search_bounded_snapshot(query, &source.snapshot),
                 plugin.search(query), "{query}");
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_alias_rows_match_snapshot_projection_and_stock_search_order() {
+        let source = source();
+        let plugin = plugin(Arc::clone(&source));
+        for query in ["vd settings", "VD rules"] {
+            let expected = VirtualDesktopPlugin::search_settings(query).unwrap();
+            let before = source.snapshots.load(Ordering::Relaxed);
+            assert_eq!(VirtualDesktopPlugin::search_settings(query), Some(expected.clone()));
+            assert_eq!(source.snapshots.load(Ordering::Relaxed), before);
+            assert_eq!(VirtualDesktopPlugin::search_bounded_snapshot(query, &source.snapshot), vec![expected.clone()]);
+            assert_eq!(plugin.search(query), vec![expected]);
+            assert_eq!(source.snapshots.load(Ordering::Relaxed), before + 1);
+        }
+        for query in ["vd settings extra", "vd rules extra", "vdesktop settings", "vd list"] {
+            assert!(VirtualDesktopPlugin::search_settings(query).is_none());
+        }
+        assert_eq!(source.snapshots.load(Ordering::Relaxed), 2);
     }
 
     fn plugin_with_workspaces(

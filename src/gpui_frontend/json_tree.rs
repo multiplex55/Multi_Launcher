@@ -244,7 +244,8 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                         return;
                     }
                     let Some(stamp) = stamp else { return; };
-                    if view.session.tree_stamp() != Some(stamp) { return; }
+                    let control = if previous { Control::Previous } else { Control::Next };
+                    if !control.enabled(Scope::new(view)) || view.session.tree_stamp() != Some(stamp) { return; }
                     view.tree_epoch.fetch_add(1, Ordering::AcqRel);
                     if let Some(index) = view.session.tree_move_match(stamp, previous) {
                         view.tree_scroll
@@ -272,6 +273,8 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 .on_click(cx.listener(move |view, _, _, cx| {
                     let Some(stamp) = stamp else { return };
                     if !branch_mount.is_current() { return; }
+                    let control = if expanded { Control::Expand } else { Control::Collapse };
+                    if !control.enabled(Scope::new(view)) { return; }
                     if view.open && !view.rehosting && view.tree_mode && !view.admission.is_fenced()
                         && view.session.tree_stamp() == Some(stamp) {
                         view.tree_epoch.fetch_add(1, Ordering::AcqRel);
@@ -293,7 +296,9 @@ pub(super) fn render(view: &mut JsonWorkspace, jump_draft: Option<Rc<RefCell<Jum
                 .label(label)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     let Some(stamp) = stamp else { return };
-                    if copy_mount.is_current() { view.copy_tree(stamp, kind, cx); }
+                    if copy_mount.is_current() && control.enabled(Scope::new(view)) {
+                        view.copy_tree(stamp, kind, cx);
+                    }
                 })), control, cx),
         );
     }

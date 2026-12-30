@@ -150,9 +150,10 @@ impl Control {
             Self::Clear | Self::Text | Self::Tree => true,
             Self::ClearSearch | Self::Keys | Self::Values | Self::Both => scope.tree,
             Self::Previous | Self::Next => scope.tree && scope.stamp.is_some() && scope.matches_ready,
-            Self::Expand | Self::Collapse => scope.tree && scope.stamp.is_some(),
+            Self::Expand | Self::Collapse => scope.tree && scope.stamp.is_some() && scope.selected,
             Self::CopyValue | Self::CopySubtree | Self::CopyPointer => {
-                scope.tree && scope.stamp.is_some() && !scope.clipboard_active
+                scope.tree && scope.stamp.is_some() && scope.selected
+                    && !scope.clipboard_active && !scope.checking
             }
         }
     }
@@ -167,6 +168,7 @@ pub(super) struct Scope {
     revision: u64,
     workspace_offset: u32,
     matches_ready: bool,
+    selected: bool,
     minify_first: bool,
     popout: bool,
     can_rehost: bool,
@@ -181,9 +183,10 @@ impl Scope {
         Self {
             workspace_offset: view.workspace_scroll.offset().y.as_f32().to_bits(),
             matches_ready: view.tree_mode && {
-                let (_, active, pending) = view.session.tree_search_status();
-                active.is_some() && !pending
+                let (count, _, pending) = view.session.tree_search_status();
+                count > 0 && !pending
             },
+            selected: view.tree_mode && view.session.tree_details().is_some(),
             revision: view.epoch.load(Ordering::Acquire),
             minify_first: view.intent == multi_launcher::commands::JsonUtilityIntent::Minify,
             popout: view.popout,
@@ -501,6 +504,7 @@ mod tests {
         revision: 3,
         workspace_offset: 0,
         matches_ready: false,
+        selected: false,
         minify_first: false,
         popout: false,
         can_rehost: true,
@@ -573,6 +577,31 @@ mod tests {
         assert_ne!(text, tree);
         assert_ne!(text, checking);
     }
+    #[::core::prelude::v1::test]
+    fn tree_actions_require_current_selection_and_completed_search() {
+        use Control::*;
+        let editor = projected(r#"{"name":"Café"}"#);
+        let stamp = editor.tree_stamp().expect("accepted projection");
+        assert!(editor.tree_details().is_some());
+        let tree = Scope { tree: true, stamp: Some(stamp), ..TEXT };
+        let selected = Scope { selected: true, ..tree };
+        for action in [Expand, Collapse, CopyValue, CopySubtree, CopyPointer] {
+            assert!(!action.enabled(tree));
+            assert_eq!(Control::focus_target(action.name(), tree), None);
+            assert!(action.enabled(selected));
+            assert_eq!(Control::focus_target(action.name(), selected), Some(action));
+            assert!(!action.enabled(Scope { stamp: None, ..selected }));
+        }
+        for action in [CopyValue, CopySubtree, CopyPointer] {
+            assert!(!action.enabled(Scope { clipboard_active: true, ..selected }));
+            assert!(!action.enabled(Scope { checking: true, ..selected }));
+        }
+        for action in [Previous, Next] {
+            assert!(!action.enabled(selected));
+            assert!(action.enabled(Scope { matches_ready: true, ..selected }));
+            assert!(!action.enabled(Scope { matches_ready: true, stamp: None, ..selected }));
+        }
+    }
     fn projected(source: &str) -> multi_launcher::json_utility_session::JsonEditorState {
         use multi_launcher::json_utility_session::JsonEditorState;
         use std::sync::{Arc, mpsc};
@@ -602,7 +631,7 @@ mod tests {
         use Control::*;
         let editor = projected(r#"{"alpha":["ax","ay"],"beta":"az"}"#);
         let stamp = editor.tree_stamp().expect("accepted projection");
-        let scope = Scope { tree: true, stamp: Some(stamp), ..TEXT };
+        let scope = Scope { tree: true, selected: editor.tree_details().is_some(), stamp: Some(stamp), ..TEXT };
         let root = editor.tree_row(0).unwrap().id;
         let alpha = editor.tree_row(1).unwrap().id;
         let targets = |scope| {

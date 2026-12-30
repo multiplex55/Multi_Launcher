@@ -20,6 +20,7 @@ pub(super) enum Action {
     All,
     Information,
     Replacement,
+    ReplacementSelection { revision: u64, epoch: u64, start: usize, end: usize },
     Cases,
     Reference(&'static str),
 }
@@ -43,7 +44,7 @@ impl Epochs {
             Action::All => self.matches.clone(),
             Action::Match | Action::Information | Action::Preview { group: None, .. } => self.selection.clone(),
             Action::Capture | Action::Preview { group: Some(_), .. } => self.capture.clone(),
-            Action::Replacement => self.replacement.clone(),
+            Action::Replacement | Action::ReplacementSelection { .. } => self.replacement.clone(),
             Action::Cases => self.cases.clone(),
             Action::Reference(_) => self.reference.clone(),
         }
@@ -79,7 +80,20 @@ fn available(session: &multi_launcher::regex_tester::RegexSession, capture: usiz
         Action::All => !session.matches().is_empty(),
         Action::Replacement => session.substitution_enabled()
             && matches!(session.substitution_result(), Some(SubstitutionEvaluationResult::Success(_))),
+        Action::ReplacementSelection { revision, start, end, .. } => {
+            replacement_selection(session, revision, start, end).is_some()
+        }
     }
+}
+
+fn replacement_selection(
+    session: &multi_launcher::regex_tester::RegexSession, revision: u64, start: usize, end: usize,
+) -> Option<&str> {
+    if start >= end || !session.substitution_enabled() || session.revision() != revision
+        || session.evaluated_revision() != Some(revision)
+    { return None; }
+    let Some(SubstitutionEvaluationResult::Success(result)) = session.substitution_result() else { return None; };
+    super::regex_substitution::preview(&result.output).get(start..end)
 }
 
 fn preview_selection(
@@ -124,6 +138,9 @@ fn payload(session: &multi_launcher::regex_tester::RegexSession, capture: usize,
             Some(SubstitutionEvaluationResult::Success(result)) if session.substitution_enabled() => Some(result.output.clone()),
             _ => None,
         },
+        Action::ReplacementSelection { revision, start, end, .. } => {
+            replacement_selection(session, revision, start, end).map(str::to_owned)
+        }
         Action::Cases => Some(multi_launcher::regex_tester::clipboard_format::case_summary(
             session.test_case_summary().copied().unwrap_or_default()
         )),
@@ -157,6 +174,9 @@ impl RegexWorkspace {
         {
             return;
         }
+        if let Action::ReplacementSelection { epoch, .. } = action
+            && self.clipboard_epochs.replacement.load(Ordering::Acquire) != epoch
+        { return; }
         let Some(native) = self.mount.native else { return; };
         if current_foreground_identity() != Some(native.identity) { return; }
         let text = payload(&self.session, self.selected_capture, action);
@@ -227,6 +247,41 @@ impl RegexWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn replacement_selection_requires_current_utf8_result() {
+        use super::replacement_selection;
+        use multi_launcher::regex_tester::{RegexSession, session::EVALUATION_DEBOUNCE};
+        use std::time::Instant;
+
+        let now = Instant::now();
+        let mut session = RegexSession::default();
+        session.draft.pattern = ".".into();
+        session.draft.test_text = "éabcdef".into();
+        session.draft.replacement = "X".into();
+        session.set_substitution_enabled(true, now);
+        assert!(session.tick(now + EVALUATION_DEBOUNCE));
+        let revision = session.revision();
+        assert_eq!(replacement_selection(&session, revision, 0, 1), Some("X"));
+        assert_eq!(replacement_selection(&session, revision, 1, 1), None);
+        assert_eq!(replacement_selection(&session, revision.wrapping_add(1), 0, 1), None);
+        session.draft.replacement = "é".into();
+        session.mark_replacement_changed(now);
+        assert_eq!(replacement_selection(&session, revision, 0, 1), None);
+        assert!(session.tick(now + EVALUATION_DEBOUNCE));
+        assert_eq!(replacement_selection(&session, revision, 0, 1), None);
+        assert_eq!(replacement_selection(&session, revision, 0, 2), Some("é"));
+        session.draft.replacement = "x".repeat(3_000);
+        session.mark_replacement_changed(now);
+        assert!(session.tick(now + EVALUATION_DEBOUNCE));
+        let output = session.substitution_result().unwrap();
+        let multi_launcher::regex_tester::SubstitutionEvaluationResult::Success(result) = output else {
+            panic!("expected a truncated preview of a valid substitution");
+        };
+        let visible = super::super::regex_substitution::preview(&result.output).len();
+        assert!(visible < result.output.len());
+        assert!(replacement_selection(&session, revision, visible - 1, visible).is_some());
+        assert!(replacement_selection(&session, revision, visible, visible + 1).is_none());
+    }
     use super::{Action, Epochs, available, execute, payload};
 
     #[test]

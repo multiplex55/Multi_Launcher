@@ -22,6 +22,7 @@ mod recycle_clean;
 mod browser_tabs;
 mod note_remove;
 mod todo_links;
+mod todo_add;
 mod unused_note_assets;
 mod note_templates;
 mod multi_manager_auto;
@@ -397,6 +398,7 @@ enum LauncherResultOrigin {
     FavoriteRemove(Arc<multi_launcher::plugins::fav::FavoriteRowTarget>),
     NoteNew { version: u64 },
     TodoEdit(todo_view::TodoSearchEntry),
+    TodoAdd(Arc<todo_add::Receipt>),
     TodoLink(Arc<todo_links::Receipt>),
     TimerMutation(timer_search::SearchRow),
     StopwatchSearch(stopwatch_search::SearchRow),
@@ -1031,7 +1033,18 @@ impl LauncherSearchCatalog {
                 let settings_result = provider == "settings" && (settings_navigation::current_provider(raw_query, &action, None, None).is_some() || dashboard_editor::current_provider(raw_query, &action, None, None) || theme_provider_row_is_current(raw_query, &action, None, None));
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let todo_edit_result = provider == "todo" && action.action.starts_with("todo:edit:");
-                let score = if external_launch::AssociationKind::from_provider_name(&provider)
+                let todo_add_help = provider == "todo" && note_effective.trim().eq_ignore_ascii_case("todo add")
+                    && multi_launcher::plugins::todo::todo_add_rows(&note_effective)
+                        .is_some_and(|rows| rows.contains(&action));
+                // The stock Add label reorders the query and renders tags, priority
+                // and references separately. Only admit its exact parsed payload.
+                if provider == "todo" && action.action.starts_with("todo:add:")
+                    && !multi_launcher::plugins::todo::todo_add_rows(&note_effective)
+                        .is_some_and(|rows| rows.contains(&action))
+                {
+                    return None;
+                }
+                let score = if todo_add_help || external_launch::AssociationKind::from_provider_name(&provider)
                     .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || zip_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || stopwatch_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || todo_edit_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_supported(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
@@ -13929,6 +13942,7 @@ impl RootWindow {
             && !(self.todo_edit_search_enabled() && todo_links::bare_query(&query));
         let omni_projection = self.search_catalog.providers.omni.projection(&query);
         let history_projection = self.search_catalog.providers.history.projection(&query);
+        let mut todo_add_rows = Vec::new();
         let provider_actions = raw_provider_actions
             .into_iter()
             .filter(|(provider, action)| {
@@ -13987,6 +14001,10 @@ impl RootWindow {
                         || timer_mutations.get(&action.action).is_some_and(|entry| &entry.action == action)
                 } else if provider == "stopwatch" {
                     stopwatch_search_rows.get(&action.action).is_some_and(|entry| &entry.action == action)
+                } else if provider == "todo" && action.action.starts_with("todo:add:") {
+                    let Some(receipt) = self.todo_add_receipt(&query, action) else { return false; };
+                    todo_add_rows.push((action.clone(), receipt));
+                    true
                 } else if provider == "todo" {
                     todo_view::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                         || todo_entries.get(&action.action).is_some_and(|(projected, _)| projected == action)
@@ -14104,6 +14122,10 @@ impl RootWindow {
                 && let Some(row) = todo_links.iter().find(|row| row.action == result.action)
             {
                 result.origin = LauncherResultOrigin::TodoLink(row.clone());
+            } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
+                && let Some((_, receipt)) = todo_add_rows.iter().find(|(action, _)| action == &result.action)
+            {
+                result.origin = LauncherResultOrigin::TodoAdd(receipt.clone());
             } else if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "todo")
                 && let Some((projected, entry)) = todo_entries.get(&result.action.action)
                 && projected == &result.action
@@ -15975,6 +15997,34 @@ impl RootWindow {
         }).detach();
     }
 
+    fn open_settings_from_result(&mut self, search_command_epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.settings_editor.open;
+        if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
+            self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
+            if let Some(navigation) = self.settings_navigation.clone() {
+                navigation.update(cx, |navigation, cx| {
+                    navigation.reset(window, cx);
+                    navigation.focus_filter(window, cx);
+                });
+            }
+            if !was_open {
+                self.schedule_remembered_settings_popout(
+                    Some(search_command_epoch),
+                    Some(String::new()),
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            self.request_settings_popup_entry(
+                settings_host::PopupEntry::ResetNavigation,
+                Some(search_command_epoch),
+                window,
+                cx,
+            );
+        }
+    }
+
     fn activate_launcher_result(
         &mut self,
         generation: u64,
@@ -16076,6 +16126,20 @@ impl RootWindow {
             #[cfg(windows)]
             {
                 let enabled = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+                if self.search_catalog.providers.virtual_desktop.settings_current(
+                    &query, &result.action, enabled.as_deref(), self.enabled_capabilities.as_ref(),
+                ) {
+                    if ordinary_result_activation_is_supported(origin, source)
+                        && !self.restart_admission.is_fenced()
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                        && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                        && self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                    {
+                        let epoch = self.claim_search_command_epoch();
+                        self.open_settings_from_result(epoch, window, cx);
+                    }
+                    return;
+                }
                 if let Some(authority) = self.search_catalog.providers.virtual_desktop.identity(
                     &query, &result.action, enabled.as_deref(), self.enabled_capabilities.as_ref(),
                 ) {
@@ -16290,6 +16354,12 @@ impl RootWindow {
         }
         if let LauncherResultOrigin::TodoLink(receipt) = &result.origin {
             self.activate_todo_link(receipt.clone(), generation, index, search_command_epoch, source, origin, window, cx);
+            return;
+        }
+        if let LauncherResultOrigin::TodoAdd(receipt) = &result.origin {
+            if ordinary_result_activation_is_supported(origin, source) {
+                self.activate_todo_add(receipt.clone(), query, generation, index, source, window, cx);
+            }
             return;
         }
         if let LauncherResultOrigin::TodoEdit(entry) = result.origin {
@@ -16671,8 +16741,8 @@ impl RootWindow {
                 match parse_action(&result.action) {
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::Dialog)) => self.open_todo_list_view(window, cx),
                     Ok(Command::Todo(multi_launcher::commands::TodoCommand::View)) => self.open_todo_view(window, cx),
-                    Ok(Command::Query(command)) if result.action == multi_launcher::plugins::todo::todo_links_usage_action()
-                        && todo_links::bare_query(&query) => {
+                    Ok(Command::Query(command)) if (result.action == multi_launcher::plugins::todo::todo_links_usage_action()
+                        && todo_links::bare_query(&query)) || todo_add::usage_current(&query, &result.action) => {
                         let Some(permit) = self.restart_admission.admit() else { return; };
                         let outcome = multi_launcher::commands::handlers::handle_query(&command, source);
                         if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
@@ -17267,29 +17337,7 @@ impl RootWindow {
             }
             InstalledSearchRoute::Settings => {
                 drop(operation);
-                let was_open = self.settings_editor.open;
-                if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
-                    self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
-                    if let Some(navigation) = self.settings_navigation.clone() { navigation.update(cx, |navigation, cx| navigation.reset(window, cx)); }
-                    if let Some(navigation) = self.settings_navigation.clone() {
-                        navigation.update(cx, |navigation, cx| navigation.focus_filter(window, cx));
-                    }
-                    if !was_open {
-                        self.schedule_remembered_settings_popout(
-                            Some(search_command_epoch),
-                            Some(String::new()),
-                            window,
-                            cx,
-                        );
-                    }
-                } else {
-                    self.request_settings_popup_entry(
-                        settings_host::PopupEntry::ResetNavigation,
-                        Some(search_command_epoch),
-                        window,
-                        cx,
-                    );
-                }
+                self.open_settings_from_result(search_command_epoch, window, cx);
             }
             InstalledSearchRoute::Activity => {
                 drop(operation);
@@ -31370,6 +31418,36 @@ mod tests {
     }
 
     #[test]
+    fn todo_add_usage_precedes_dialog_for_fuzzy_search() {
+        let query = "todo add";
+        let raw = multi_launcher::plugins::todo::todo_add_rows(query).unwrap();
+        let mut catalog = completion_catalog(Vec::new(), true, Some(&HashSet::from(["todo".to_owned()])));
+        catalog.match_exact = false;
+        catalog.fuzzy_weight = 1.0;
+        let rows = catalog.compose(query, raw.iter().cloned().map(|action| ("todo".into(), action)).collect(), false);
+        let todos: Vec<_> = rows.iter().filter(|row|
+            matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "todo"))
+            .map(|row| &row.action).collect();
+        assert_eq!(todos, [&raw[1], &raw[0]]);
+    }
+
+    #[test]
+    fn todo_add_exact_composition_rejects_a_replaced_encoded_action() {
+        let query = "todo add Parity Draft p=2 #demo @note:example";
+        let action = multi_launcher::plugins::todo::todo_add_rows(query).unwrap().remove(0);
+        assert!(action.action.starts_with("todo:add:"));
+        let mut forged = action.clone();
+        forged.action.push('x');
+        let mut catalog = completion_catalog(Vec::new(), true, Some(&HashSet::from(["todo".to_owned()])));
+        catalog.match_exact = true;
+        let rows = catalog.compose(query, vec![("todo".into(), action.clone()), ("todo".into(), forged)], false);
+        let mut todos = rows.iter().filter(|row|
+            matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "todo"));
+        assert_eq!(todos.next().map(|row| &row.action), Some(&action));
+        assert!(todos.next().is_none());
+    }
+
+    #[test]
     fn file_search_mode_and_unscoped_stock_rows_survive_exact_launcher_composition() {
         use multi_launcher::plugin::Plugin;
         use multi_launcher::plugins::file_search::FileSearchPlugin;
@@ -31377,7 +31455,12 @@ mod tests {
         let mut catalog = completion_catalog(Vec::new(), true, Some(&enabled));
         catalog.match_exact = true;
         let stock = FileSearchPlugin::default();
-        for query in ["fs content", "fs contents owned-fixture-unscoped-term"] {
+        for query in [
+            "fs content",
+            "fs contents owned-fixture-unscoped-term",
+            "fs here content owned-fixture-unscoped-term",
+            "fs here file owned-fixture-unscoped-term",
+        ] {
             let action = stock.search(query).into_iter().next().unwrap();
             assert!(super::file_search::typed_action_matches(query, &action));
             let mut forged = action.clone();
@@ -31391,9 +31474,6 @@ mod tests {
             assert_eq!(provider.next().map(|row| &row.action), Some(&action));
             assert!(provider.next().is_none());
         }
-        let query = "fs here content owned-fixture-unscoped-term";
-        let chooser = stock.search(query).into_iter().next().unwrap();
-        assert!(!super::file_search::typed_action_matches(query, &chooser));
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod snippet_run;
 mod table_utility;
 mod todo;
 pub use todo::checked_todo_done_outcome;
+pub(crate) use todo::checked_todo_add_outcome;
 mod xml_toolkit;
 mod zip_extractor;
 

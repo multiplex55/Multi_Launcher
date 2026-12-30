@@ -18,7 +18,7 @@ pub(super) fn utf8_prefix(text: &str, maximum: usize) -> &str {
     }
     &text[..end]
 }
-fn preview(text: &str) -> &str {
+pub(super) fn preview(text: &str) -> &str {
     utf8_prefix(text, PREVIEW_BYTES)
 }
 
@@ -114,7 +114,7 @@ pub(super) fn render(
                             text.len()
                         )
                     }),
-                    Some(text.to_owned()),
+                    Some(()),
                 )
             }
         }
@@ -211,15 +211,7 @@ pub(super) fn render(
         .children(
             truncated.map(|message| Label::new(message).id("regex-substitution-truncated-status")),
         )
-        .children(output.map(|output| {
-            div()
-                .id("regex-substitution-output-scroll")
-                .min_w(px(0.0))
-                .max_h(px(200.0))
-                .overflow_y_scroll()
-                .overflow_x_scroll()
-                .child(Label::new(output).id("regex-substitution-output"))
-        }))
+        .children(output.and_then(|_| view.replacement_preview_element(cx)))
         .into_any_element()
 }
 #[inline(never)]

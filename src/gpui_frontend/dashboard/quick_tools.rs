@@ -42,6 +42,35 @@ struct Submission {
     command_epoch: u64,
     omni: Option<Arc<omni_search::Projection>>,
     omni_basis: Option<OmniBasis>,
+    copy_witness: Option<CopyWitness>,
+}
+
+#[derive(Clone)]
+struct CopyWitness {
+    source: Arc<Source>, painted: Arc<Snapshot>, slot: SlotIdentity,
+    index: usize, occurrence: usize, action: Action,
+}
+
+impl CopyWitness {
+    fn current(&self) -> bool {
+        claim_submitted_tool(&self.source, &self.source, &self.painted, &self.slot,
+            self.index, self.occurrence, &self.action)
+    }
+}
+
+fn static_copy_row(row: &LauncherSearchResult, query: &str) -> Option<(&'static str, String)> {
+    let LauncherResultOrigin::Provider(name) = &row.origin else { return None; };
+    match name.as_str() {
+        "text_case" if text_emoji_search::is_current("text_case", query, &row.action, None, None) => {
+            let text = text_emoji_search::classify("text_case", &row.action)?;
+            (!text.contains('\0')).then(|| ("text_case", text.to_owned()))
+        }
+        "unit_convert" if unit_convert_search::is_current(query, &row.action, None, None) => {
+            let unit_convert_search::UnitRoute::Copy(text) = unit_convert_search::classify("unit_convert", &row.action)? else { return None; };
+            (!text.contains('\0')).then_some(("unit_convert", text))
+        }
+        _ => None,
+    }
 }
 
 struct QuickSearchBasis {
@@ -259,6 +288,7 @@ fn offline_tool_current(
 // Only routes with an existing checked activation owner are eligible. The owner
 // revalidates its source when the published row is dispatched.
 fn supported_search_row(row: &LauncherSearchResult, query: &str) -> bool {
+    if static_copy_row(row, query).is_some() { return true; }
     if matches!(row.action.action.as_str(), "xml:open" | "regex:open" | "table:open" | "csv:open") {
         return offline_tool_current(row, query, None, None);
     }
@@ -290,6 +320,7 @@ impl Submission {
             command_epoch,
             omni: None,
             omni_basis: None,
+            copy_witness: None,
         }
     }
 
@@ -383,6 +414,12 @@ impl RootWindow {
 
     fn quick_tool_row_current(&self, row: &LauncherSearchResult, query: &str) -> bool {
         match &row.origin {
+            LauncherResultOrigin::Provider(name) if matches!(name.as_str(), "text_case" | "unit_convert") =>
+                !self.plugin_membership_uncertain
+                    && self.plugin_membership_pending.is_none_or(|pending| pending.id() != name.as_str())
+                    && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains(name))
+                    && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), name)
+                    && static_copy_row(row, query).is_some(),
             LauncherResultOrigin::Provider(name) if offline_tool_provider(name) => {
                 !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name.as_str())
                     && offline_tool_current(row, query, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
@@ -687,6 +724,8 @@ impl RootWindow {
         let mut submission = Submission::new(
             query, self.launcher_results.generation, epoch, self.claim_search_command_epoch(),
         );
+        submission.copy_witness = Some(CopyWitness { source: issued.clone(), painted: painted.clone(),
+            slot: slot.clone(), index, occurrence, action: action.clone() });
         if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
             self.launcher_search_error = Some(error);
             cx.notify();
@@ -779,6 +818,7 @@ impl RootWindow {
     fn dispatch_quick_tool_first(&mut self, submission: Submission, actual: &str, terminal: bool, window: &mut Window, cx: &mut Context<Self>) {
         let omni = submission.omni.clone();
         let omni_basis = submission.omni_basis.clone();
+        let copy_witness = submission.copy_witness.clone();
         match submission.first(&self.launcher_results, terminal, self.dashboard_epoch, self.search_command_epoch) {
             Ok(None) => return,
             Err(error) => self.launcher_search_error = Some(error.into()),
@@ -791,6 +831,13 @@ impl RootWindow {
                         || !omni_row_supported(&issued, &row)
                         || omni_basis.is_none() || omni_basis != self.quick_tool_omni_basis() { return; }
                 } else if !self.quick_tool_row_current(&row, &actual) { return; }
+                if let Some((provider, text)) = static_copy_row(&row, actual) {
+                    let Some(witness) = copy_witness else { return; };
+                    if !witness.current() { return; }
+                    self.start_checked_provider_copy(row.action, text, actual.to_owned(), ActivationSource::Dashboard,
+                        provider, Arc::new(move || witness.current()), window, cx);
+                    return;
+                }
                 self.activate_launcher_result(
                     self.launcher_results.generation, 0, ActivationSource::Dashboard,
                     LauncherResultActivationOrigin::DashboardQuickTool, window, cx,
@@ -831,6 +878,27 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn quick_tool_static_copy_requires_exact_provider_query_and_payload() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{text_case::TextCasePlugin, unit_convert::UnitConvertPlugin};
+        for (provider, query, action) in [
+            ("text_case", "case upper hello", TextCasePlugin.search("case upper hello").remove(0)),
+            ("unit_convert", "conv 1 m to cm", UnitConvertPlugin.search("conv 1 m to cm").remove(0)),
+        ] {
+            let row = LauncherSearchResult { action, origin: LauncherResultOrigin::Provider(provider.into()),
+                display_label: None, hide_description: false };
+            assert!(static_copy_row(&row, query).is_some());
+            assert!(static_copy_row(&row, "unrelated").is_none());
+            let mut forged = row.clone();
+            forged.action.args = Some("changed".into());
+            assert!(static_copy_row(&forged, query).is_none());
+            forged = row.clone();
+            forged.origin = LauncherResultOrigin::Saved;
+            assert!(static_copy_row(&forged, query).is_none());
+        }
+    }
 
     fn action(command: &str) -> Action {
         Action { label: command.into(), desc: String::new(), action: command.into(), args: None }

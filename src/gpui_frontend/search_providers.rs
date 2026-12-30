@@ -207,7 +207,9 @@ impl multi_launcher::plugin::Plugin for TodoViewBare {
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["todo"] }
     fn search(&self, query: &str) -> Vec<Action> {
-        if query.trim().eq_ignore_ascii_case("todo") {
+        if let Some(actions) = multi_launcher::plugins::todo::todo_add_rows(query) {
+            actions
+        } else if query.trim().eq_ignore_ascii_case("todo") {
             vec![multi_launcher::plugins::todo::todo_dialog_action()]
         } else if query.trim().eq_ignore_ascii_case("todo view") {
             vec![multi_launcher::plugins::todo::todo_view_action()]
@@ -872,9 +874,6 @@ impl multi_launcher::plugin::Plugin for FileSearchBarePlugin {
     }
     fn commands(&self) -> Vec<Action> {
         multi_launcher::plugin::Plugin::commands(&self.0)
-            .into_iter()
-            .filter(|action| action.label == "fs")
-            .collect()
     }
 }
 
@@ -2135,6 +2134,19 @@ fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn file_search_command_catalog_retains_stock_shortcuts() {
+        use multi_launcher::plugin::Plugin;
+
+        let stock = multi_launcher::plugins::file_search::FileSearchPlugin::default();
+        let expected = stock.commands();
+        let provider = super::FileSearchBarePlugin(stock);
+        assert_eq!(provider.commands(), expected);
+        assert_eq!(super::admitted_commands(&provider), expected);
+        assert_eq!(expected.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+            ["fs", "fs file", "fs content", "fs here", "fs here file", "fs here content"]);
+    }
+
     #[test]
     fn gesture_associations_bind_exact_stock_rows_and_owner_revision() {
         use super::super::external_launch::{provider_association, AssociationKind};

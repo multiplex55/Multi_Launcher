@@ -16,6 +16,8 @@ mod manage;
 mod host;
 #[path = "clipboard_modify_pipelines.rs"]
 mod pipelines;
+#[path = "clipboard_modify_preview.rs"]
+mod preview_editor;
 #[path = "clipboard_modify_sections.rs"]
 mod sections;
 #[path = "clipboard_modify_transfer.rs"]
@@ -97,6 +99,16 @@ struct Review {
 }
 fn held_activation(held: bool, modifiers: Modifiers, key: &str) -> bool {
     held && modifiers == Modifiers::default() && matches!(key, "enter" | "space")
+}
+fn picker_escape_target(
+    section: Section,
+    picker: Option<u64>,
+    key: &str,
+    modifiers: Modifiers,
+) -> Option<u64> {
+    (section == Section::Modify && key == "escape" && modifiers == Modifiers::default())
+        .then_some(picker)
+        .flatten()
 }
 fn current_completion(pending: Option<u64>, serial: u64) -> bool {
     pending == Some(serial)
@@ -422,6 +434,7 @@ pub(super) struct RestartDraft {
 struct StageEditor {
     id: u64,
     spec: StageSpec,
+    operation_focus: FocusHandle,
     prefix: Entity<TextareaState>,
     suffix: Entity<TextareaState>,
     name: Entity<TextareaState>,
@@ -522,6 +535,7 @@ pub(super) struct ClipboardModifyView {
     catalog: Option<Arc<ClipboardModifierCatalog>>,
     runtime: Option<ClipboardModifyRuntime>,
     preview: PreviewCoordinator,
+    preview_editor: Option<preview_editor::Editor>,
     pumping: bool,
     pump_epoch: u64,
     wrap: bool,
@@ -1688,6 +1702,7 @@ impl ClipboardModifyView {
             catalog: None,
             runtime: None,
             preview: PreviewCoordinator::default(),
+            preview_editor: None,
             pumping: false,
             pump_epoch: 0,
             wrap: true,
@@ -2120,6 +2135,7 @@ impl ClipboardModifyView {
         StageEditor {
             id,
             spec,
+            operation_focus: cx.focus_handle(),
             prefix,
             suffix,
             name,
@@ -2215,18 +2231,49 @@ impl ClipboardModifyView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.effect_with_selection(kind, expected, review_id, None, window, cx);
+    }
+
+    fn effect_with_selection(
+        &mut self,
+        kind: EffectKind,
+        expected: EffectReceipt,
+        review_id: Option<u64>,
+        selection: Option<preview_editor::Selection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection_copy = kind == EffectKind::Copy && selection.is_some();
+        let pipeline_selection = selection_copy && self.section == Section::ManagePipelines;
         if !self.open
-            || !section_allows_effect(self.section, kind)
-            || !sections::selection_visible(self, cx)
+            || !(section_allows_effect(self.section, kind) || pipeline_selection)
+            || !(sections::selection_visible(self, cx) || pipeline_selection)
             || self.effect_pending.is_some()
             || self.picker.is_some()
             || self.effect_receipt() != Some(expected)
             || !self.mount.is_current()
             || window.has_active_dialog(cx)
+            || window.has_active_prompt()
             || !window.is_window_active()
         {
             return;
         }
+        // The visible projection can be truncated. Selection copies are always
+        // resolved against that exact projection, while Copy Result and Apply
+        // continue to use the complete output.
+        let output = match selection.as_ref() {
+            Some(selection) if selection_copy && review_id.is_none() => {
+                let Some(output) = preview_editor::selected_text(self, selection, cx) else {
+                    return;
+                };
+                output
+            }
+            Some(_) => return,
+            None => {
+                let Some(output) = self.preview.full_output() else { return; };
+                output.to_owned()
+            }
+        };
         let review = match (review_id, &self.review) {
             (None, None) => None,
             (Some(id), Some(review))
@@ -2253,9 +2300,6 @@ impl ClipboardModifyView {
             return;
         };
         let ack_host = host_authority.clone();
-        let Some(output) = self.preview.full_output().map(str::to_owned) else {
-            return;
-        };
         let baseline = self.reset_source.clone();
         // A concurrently admitted Reload must not publish over this action.
         self.read_revision = self.read_revision.wrapping_add(1);
@@ -2266,7 +2310,9 @@ impl ClipboardModifyView {
         self.effect_pending = Some(serial);
         self.feedback = None;
         self.sync_editor_readonly(cx);
-        self.focus.focus(window, cx);
+        if !selection_copy {
+            self.focus.focus(window, cx);
+        }
         let receipt = self.mount.clone();
         let worker_host = host_authority;
         let epoch = self.effect_epoch.clone();
@@ -2376,7 +2422,7 @@ impl ClipboardModifyView {
                                 cx,
                             );
                         }
-                    } else {
+                    } else if !selection_copy {
                         view.focus_section(window, cx);
                     }
                 }
@@ -2445,6 +2491,7 @@ impl ClipboardModifyView {
         self.source
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.preview.cancel_and_invalidate();
+        self.preview_editor = None;
         self.pump_epoch = self.pump_epoch.wrapping_add(1);
         self.pumping = false;
         self.pending_editor_transfer = None;
@@ -2775,6 +2822,7 @@ impl ClipboardModifyView {
                     .child(
                         Button::new(SharedString::from(format!("cm-change-{id}")))
                             .label("Change operation")
+                            .track_focus(&stage.operation_focus)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if view.blocked()
                                     || view.section != Section::Modify
@@ -3146,23 +3194,11 @@ impl ClipboardModifyView {
                     })),
             );
         }
-        let output = Label::new(text).id("cm-preview");
-        panel = panel.child(if self.wrap {
-            div()
-                .id("cm-preview-scroll")
-                .flex_shrink_0()
-                .h(px(200.))
-                .overflow_y_scroll()
-                .child(output.whitespace_normal())
+        if let Some(editor) = &self.preview_editor {
+            panel = panel.child(editor.render(cx));
         } else {
-            div()
-                .id("cm-preview-scroll")
-                .flex_shrink_0()
-                .h(px(200.))
-                .overflow_y_scroll()
-                .overflow_x_scroll()
-                .child(output.whitespace_nowrap())
-        });
+            panel = panel.child(Label::new(text).id("cm-preview"));
+        }
         panel
     }
 
@@ -3222,6 +3258,7 @@ impl ClipboardModifyView {
 
 impl Render for ClipboardModifyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        preview_editor::sync(self, window, cx);
         if !self.rehosting
             && self.review.is_none()
             && self.pipelines.review.is_none()
@@ -3297,6 +3334,18 @@ impl Render for ClipboardModifyView {
                     } else if held_activation(event.is_held, mods, key) {
                         window.prevent_default();
                         cx.stop_propagation();
+                    }
+                    return;
+                }
+                if let Some(id) = picker_escape_target(view.section, view.picker, key, mods) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    if !event.is_held && !view.blocked() {
+                        view.picker = None;
+                        if let Some(stage) = view.stages.iter().find(|stage| stage.id == id) {
+                            stage.operation_focus.focus(window, cx);
+                        }
+                        cx.notify();
                     }
                     return;
                 }
@@ -4432,6 +4481,16 @@ mod tests {
         ));
     }
     #[test]
+    fn stage_picker_escape_is_scoped_to_the_open_modify_picker() {
+        use super::{Modifiers, Section, picker_escape_target};
+        let plain = Modifiers::default();
+        assert_eq!(picker_escape_target(Section::Modify, Some(42), "escape", plain), Some(42));
+        assert_eq!(picker_escape_target(Section::Modify, None, "escape", plain), None);
+        assert_eq!(picker_escape_target(Section::Templates, Some(42), "escape", plain), None);
+        assert_eq!(picker_escape_target(Section::Modify, Some(42), "enter", plain), None);
+        assert_eq!(picker_escape_target(Section::Modify, Some(42), "escape", Modifiers { shift: true, ..plain }), None);
+    }
+    #[::core::prelude::v1::test]
     fn effect_receipts_and_held_confirm_are_exact() {
         use multi_launcher::clipboard_modify::coordinator::OperationId;
         let current = EffectReceipt {

@@ -5,7 +5,7 @@ use super::*;
 type Draft = Option<Rc<RefCell<JumpGeometryDraft>>>;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::Sizable as _;
-use multi_launcher::xml_toolkit_engine::{XmlNodeDetailKind, XmlNodeSnapshot, XmlTreeNodeKind};
+use multi_launcher::xml_toolkit_engine::{XmlNodeDetailKind, XmlNodeId, XmlNodeSnapshot, XmlTreeNodeKind};
 use multi_launcher::xml_toolkit_session::XmlSessionSnapshot;
 use multi_launcher::xml_xpath_model::{self, NavigationDirection, VisibleXPathStatus};
 
@@ -64,6 +64,7 @@ fn render_header(
 ) -> Stateful<Div> {
     let scope = super::xml_jump::Scope::new(view);
     let toggle_mount = view.tree_mount();
+    let enabled = scope.current_form(view) && view.xpath_live();
     let mut panel = div()
         .id("xml-xpath-panel")
         .w_full()
@@ -72,13 +73,14 @@ fn render_header(
         .flex_col()
         .gap_2()
         .child(Label::new("XPath 1.0"))
+        .child(Label::new("Expression"))
         .child(
             view.host.jump.wrap(
                 Input::new(&view.xpath_expression)
-                    .disabled(view.rehosting)
+                    .disabled(!enabled)
                     .aria_label("XPath expression"),
                 super::xml_jump::Role::Expression,
-                jump_draft.clone(),
+                jump_draft.clone().filter(|_| enabled),
                 cx,
             ),
         )
@@ -86,6 +88,8 @@ fn render_header(
             view.host.jump.form_button(
                 Button::new("xpath-namespaces-toggle")
                     .label("Namespace prefix mappings")
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if toggle_mount.is_current()
                             && scope.current_form(view)
@@ -99,7 +103,7 @@ fn render_header(
                         }
                     })),
                 FormControl::Toggle,
-                true,
+                enabled,
                 jump_draft.clone(),
                 cx,
             ),
@@ -126,6 +130,7 @@ fn render_namespaces(
     cx: &mut Context<XmlWorkspace>,
 ) -> AnyElement {
     let scope = super::xml_jump::Scope::new(view);
+    let enabled = scope.current_form(view) && view.xpath_live();
     let mount = view.tree_mount();
     let add_mount = mount.clone();
     let mut mappings = div()
@@ -144,27 +149,31 @@ fn render_namespaces(
                 .flex()
                 .gap_1()
                 .child(
-                    div().flex_1().min_w(px(0.)).child(
+                    div().flex_1().min_w(px(0.)).flex().flex_col()
+                    .child(Label::new("Prefix"))
+                    .child(
                         view.host.jump.form_input(
                             Input::new(&binding.prefix)
-                                .disabled(view.rehosting)
+                                .disabled(!enabled)
                                 .aria_label("Namespace prefix"),
                             binding.prefix.focus_handle(cx),
                             FormControl::Prefix(id, index),
-                            jump_draft.clone(),
+                            jump_draft.clone().filter(|_| enabled),
                             cx,
                         ),
                     ),
                 )
                 .child(
-                    div().flex_1().min_w(px(0.)).child(
+                    div().flex_1().min_w(px(0.)).flex().flex_col()
+                    .child(Label::new("URI"))
+                    .child(
                         view.host.jump.form_input(
                             Input::new(&binding.uri)
-                                .disabled(view.rehosting)
+                                .disabled(!enabled)
                                 .aria_label("Namespace URI"),
                             binding.uri.focus_handle(cx),
                             FormControl::Uri(id, index),
-                            jump_draft.clone(),
+                            jump_draft.clone().filter(|_| enabled),
                             cx,
                         ),
                     ),
@@ -174,6 +183,8 @@ fn render_namespaces(
                         Button::new(SharedString::from(format!("xpath-remove-{id}")))
                             .label("Remove")
                             .small()
+                        .disabled(!enabled)
+                        .tab_stop(enabled)
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if receipt.is_current()
                                     && scope.current_form(view)
@@ -192,14 +203,15 @@ fn render_namespaces(
                                 }
                             })),
                         FormControl::Remove(id, index),
-                        true,
+                        enabled,
                         jump_draft.clone(),
                         cx,
                     ),
                 ),
         );
     }
-    let can_add = view.xpath_bindings.len() < xml_xpath_model::MAX_NAMESPACE_ROWS;
+    let has_capacity = namespace_has_capacity(view.xpath_bindings.len());
+    let can_add = enabled && has_capacity;
     mappings = mappings.child(
         view.host.jump.form_button(
             Button::new("xpath-add-namespace")
@@ -225,7 +237,17 @@ fn render_namespaces(
             cx,
         ),
     );
-    mappings.into_any_element()
+    div().flex().flex_col().gap_1()
+        .child("XPath has no default element namespace. Add a prefix and URI, then use that prefix in the expression.")
+        .child(mappings)
+        .when(!has_capacity, |panel| {
+            panel.child(format!("At most {} mappings are supported.", xml_xpath_model::MAX_NAMESPACE_ROWS))
+        })
+        .into_any_element()
+}
+
+fn namespace_has_capacity(count: usize) -> bool {
+    count < xml_xpath_model::MAX_NAMESPACE_ROWS
 }
 
 #[inline(never)]
@@ -236,6 +258,7 @@ fn render_run(
     cx: &mut Context<XmlWorkspace>,
 ) -> AnyElement {
     let scope = super::xml_jump::Scope::new(view);
+    let can_run = can_run && scope.current_form(view) && view.xpath_live();
     let run_mount = view.tree_mount();
     let generation = view.xpath.generation();
     view.host.jump.wrap_button(
@@ -271,7 +294,7 @@ fn render_scalar(
     let (preview, clipped) =
         xml_xpath_model::bounded_prefix(text, xml_xpath_model::MAX_RESULT_VALUE_CHARS);
     let receipt = view.tree_mount();
-    let can_copy = view.clipboard_available();
+    let can_copy = view.clipboard_available() && scope.current_form(view);
     panel
         .child("Scalar result (text)")
         .child(preview.to_owned())
@@ -453,8 +476,9 @@ fn render_navigation(
     let scope = super::xml_jump::Scope::new(view);
     let mount = view.tree_mount();
     let generation = view.xpath.generation();
-    let prev = xml_xpath_model::navigation_target(count, selected, NavigationDirection::Previous);
-    let next = xml_xpath_model::navigation_target(count, selected, NavigationDirection::Next);
+    let enabled = scope.current_form(view) && view.xpath_live();
+    let prev = xml_xpath_model::navigation_target(count, selected, NavigationDirection::Previous).filter(|_| enabled);
+    let next = xml_xpath_model::navigation_target(count, selected, NavigationDirection::Next).filter(|_| enabled);
     let a = mount.clone();
     let b = mount.clone();
     div()
@@ -541,14 +565,26 @@ fn render_selected_node(
             return panel;
         };
         let request = request.clone();
+        let scope = super::xml_jump::Scope::new(view);
+        let enabled = scope.current_form(view) && view.xpath_live();
         panel = panel.child(
-            Button::new("xpath-reveal")
-                .label("Reveal in Tree")
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current() {
-                        view.xpath_reveal(generation, index, node_id, &request, window, cx);
-                    }
-                })),
+            view.host.jump.form_button(
+                Button::new("xpath-reveal")
+                    .label("Reveal in Tree")
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if receipt.is_current() && scope.current_form(view)
+                            && reveal_target_current(view, generation, index, node_id)
+                        {
+                            view.xpath_reveal(generation, index, node_id, &request, window, cx);
+                        }
+                    })),
+                FormControl::Reveal(generation, index, node_id),
+                enabled,
+                draft.clone(),
+                cx,
+            ),
         );
         let kinds: Vec<(&str, XmlNodeDetailKind)> = match node.kind {
             XmlTreeNodeKind::Element => vec![
@@ -567,8 +603,6 @@ fn render_selected_node(
             _ => Vec::new(),
         };
         let mut copies = div().flex().flex_wrap().gap_1();
-        let scope = super::xml_jump::Scope::new(view);
-        let enabled = scope.current_form(view);
         for (label, kind) in kinds {
             let receipt = mount.clone();
             copies = copies.child(
@@ -594,6 +628,23 @@ fn render_selected_node(
     panel
 }
 
+pub(super) fn reveal_target_current(
+    view: &XmlWorkspace,
+    generation: u64,
+    index: usize,
+    node: XmlNodeId,
+) -> bool {
+    if !view.xpath_live() || view.xpath.generation() != generation
+        || view.xpath.selected_result() != Some(index)
+    {
+        return false;
+    }
+    let Some(snapshot) = view.current_snapshot() else { return false };
+    let VisibleXPathStatus::Nodes(nodes) = view.xpath.visible_status(&snapshot) else { return false };
+    nodes.get(index).is_some_and(|result| result.id == node)
+        && view.tree.projection().is_some_and(|tree| tree.node(node).is_some())
+}
+
 fn result_height(count: usize, remaining: f32) -> f32 {
     (count as f32 * 32.).min((remaining * 0.45).clamp(100., 280.))
 }
@@ -606,6 +657,15 @@ pub(super) fn invalidate_result_scroll(scroll: &gpui_kit::UniformListScrollHandl
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn namespace_limit_allows_the_last_mapping_only() {
+        use super::{namespace_has_capacity, xml_xpath_model::MAX_NAMESPACE_ROWS};
+        assert!(namespace_has_capacity(0));
+        assert!(namespace_has_capacity(MAX_NAMESPACE_ROWS - 1));
+        assert!(!namespace_has_capacity(MAX_NAMESPACE_ROWS));
+        assert!(!namespace_has_capacity(usize::MAX));
+    }
+
     #[test]
     fn xpath_rerun_retains_offset_without_replaying_selection_scroll() {
         use gpui_kit::{ScrollStrategy, UniformListScrollHandle, point, px};

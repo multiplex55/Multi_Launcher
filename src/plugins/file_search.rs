@@ -30,18 +30,25 @@ struct RipgrepSettingsUiState {
     last_tested_path: Option<PathBuf>,
 }
 
+/// Project an already parsed command without probing the filesystem again.
+pub fn command_result(command: FileSearchCommand) -> Action {
+    match command {
+        FileSearchCommand::OpenWindow => open_action(),
+        FileSearchCommand::OpenWindowWithMode { kind } => mode_action(kind),
+        FileSearchCommand::StartSearch(request) => start_action(request),
+        FileSearchCommand::RequestDirectory { kind, search_text } => {
+            request_directory_action(kind, search_text)
+        }
+        FileSearchCommand::Error(error) => error_action(error.to_string()),
+    }
+}
+
 impl Plugin for FileSearchPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
-        match crate::file_search::query::parse_file_search_query(query) {
-            None => Vec::new(),
-            Some(FileSearchCommand::OpenWindow) => vec![open_action()],
-            Some(FileSearchCommand::OpenWindowWithMode { kind }) => vec![mode_action(kind)],
-            Some(FileSearchCommand::StartSearch(request)) => vec![start_action(request)],
-            Some(FileSearchCommand::RequestDirectory { kind, search_text }) => {
-                vec![request_directory_action(kind, search_text)]
-            }
-            Some(FileSearchCommand::Error(error)) => vec![error_action(error.to_string())],
-        }
+        crate::file_search::query::parse_file_search_query(query)
+            .map(command_result)
+            .into_iter()
+            .collect()
     }
 
     fn name(&self) -> &str {

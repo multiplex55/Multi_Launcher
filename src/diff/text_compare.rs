@@ -257,8 +257,10 @@ fn split_lines(text: &str, equivalent: bool) -> Vec<String> {
     }
 }
 
-pub fn source_line_count(text: &str, line_ending_equivalence: bool) -> usize {
-    split_lines(text, line_ending_equivalence).len()
+pub fn source_line_count(text: &str, _line_ending_equivalence: bool) -> usize {
+    // Both split modes use LF boundaries. CR affects line contents only.
+    text.bytes().filter(|&byte| byte == b'\n').count()
+        + usize::from(!text.is_empty() && !text.ends_with('\n'))
 }
 
 /// Expands otherwise invisible characters for display only. The returned text
@@ -1750,5 +1752,14 @@ mod presentation_tests {
         assert_eq!(overview_row(0.0, 100.0, 10), Some(0));
         assert_eq!(overview_row(99.0, 100.0, 10), Some(9));
         assert_eq!(overview_row(1.0, 0.0, 10), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn source_line_count_matches_both_split_modes() {
+        for text in ["", "\r", "a\rb", "\n", "\r\n", "a\r\nb\r\n", "a\n\n", "\n\r", "a\nb", "🙂\r\n\nlast"] {
+            for equivalent in [false, true] {
+                assert_eq!(source_line_count(text, equivalent), split_lines(text, equivalent).len(), "{text:?}");
+            }
+        }
     }
 }

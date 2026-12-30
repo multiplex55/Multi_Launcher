@@ -141,6 +141,7 @@ impl DesktopBackend for NativeDesktop {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Information(VirtualDesktopId),
+    Settings,
     Switch(Option<VirtualDesktopId>),
     Activate(WindowReceipt),
     Move { window: WindowReceipt, desktop: VirtualDesktopId, follow: bool },
@@ -338,6 +339,10 @@ fn project_with_active(query: &str, snapshot: VirtualDesktopSnapshot, active_ori
         .into_iter()
         .filter_map(|action| {
             let target = match parse_action(&action).ok()? {
+                Command::VirtualDesktop(VirtualDesktopCommand::Settings) => Target::Settings,
+                Command::Query(multi_launcher::commands::QueryCommand::Set { query: text, argument: None })
+                    if action.action == "query:vd rules " && text == "vd rules " =>
+                        Target::Query { text, window: None },
                 Command::VirtualDesktop(VirtualDesktopCommand::List) => {
                     Target::Information(listed.next()?.id.clone())
                 }
@@ -698,7 +703,7 @@ impl Authority {
             }
             Target::InvalidMutation(error) => Err(error.clone()),
             Target::Launch(_) => Err("Virtual Desktop launch requires its checked host".into()),
-            Target::Query { .. } | Target::Activate(_) | Target::WorkspaceBinding { .. } | Target::WorkspaceQuery { .. } =>
+            Target::Settings | Target::Query { .. } | Target::Activate(_) | Target::WorkspaceBinding { .. } | Target::WorkspaceQuery { .. } =>
                 Err("Virtual Desktop action requires its dedicated host".into()),
             Target::Move { window, desktop, follow } => {
                 if *follow { return Err("Window follow requires the checked activation host".into()); }
@@ -945,6 +950,26 @@ impl Owner {
             })
         })
     }
+
+    /// Settings navigation requires the exact row from the current desktop snapshot.
+    pub(super) fn settings_current(
+        &self,
+        query: &str,
+        row: &Action,
+        enabled: Option<&HashSet<String>>,
+        caps: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        if !eligible(query, enabled, caps) {
+            return false;
+        }
+        let Ok(projection) = self.projected.lock() else { return false };
+        let Some(projection) = projection.as_ref() else { return false };
+        if projection.query != split_action_filters(query).0 || projection.snapshot.is_none() {
+            return false;
+        }
+        let mut matches = projection.rows.iter().filter(|(action, _)| action == row);
+        matches.next().is_some_and(|(_, target)| matches!(target, Target::Settings)) && matches.next().is_none()
+    }
 }
 
 impl Plugin for Owner {
@@ -975,6 +1000,8 @@ impl Plugin for Owner {
             "vd windows ",
             "vd bind workspace ",
             "vd unbind workspace ",
+            "vd rules ",
+            "vd settings ",
         ]
         .into_iter()
         .map(|query| Action {
@@ -1277,6 +1304,75 @@ mod tests {
     use super::*;
     use multi_launcher::virtual_desktop::{VirtualDesktopCapabilities, VirtualDesktopInfo};
     use std::sync::atomic::AtomicUsize;
+
+    #[::core::prelude::v1::test]
+    fn virtual_desktop_settings_aliases_require_current_snapshot_and_membership() {
+        let (owner, backend) = owner("vd list");
+        let enabled = HashSet::from(["virtual_desktop".to_owned()]);
+        let disabled = HashSet::new();
+        let no_search = HashMap::from([("virtual_desktop".to_owned(), Vec::new())]);
+        for (query, label) in [
+            ("vd settings", "Virtual Desktop Settings"),
+            ("VD rules", "Virtual Desktop Auto-Switch Rules"),
+        ] {
+            *owner.projected.lock().unwrap() = Some(project(query, snapshot()));
+            let rows = owner.search(query);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.label, label);
+            assert_eq!(row.action, "vd:settings");
+            assert!(owner.settings_current(query, row, Some(&enabled), None));
+            assert!(owner.current(query, row, Some(&enabled), None));
+            assert!(!owner.settings_current(query, row, Some(&disabled), None));
+            assert!(!owner.settings_current(query, row, Some(&enabled), Some(&no_search)));
+            assert!(!owner.settings_current("vd list", row, Some(&enabled), None));
+            assert!(!owner.settings_current("vd settings extra", row, Some(&enabled), None));
+            let mut stale = row.clone();
+            stale.label.push_str(" changed");
+            assert!(!owner.settings_current(query, &stale, Some(&enabled), None));
+        }
+        let rules = owner.search("VD rules").remove(0);
+        assert!(!owner.settings_current("vd settings", &rules, Some(&enabled), None));
+        let diagnostic = Action { label: "Virtual desktops are unavailable".into(),
+            desc: "Could not enumerate Windows virtual desktops: unavailable".into(),
+            action: "query:vd ".into(), args: None };
+        *owner.projected.lock().unwrap() = Some(Projection {
+            query: "VD rules".into(), snapshot: None, rows: Vec::new(), diagnostics: vec![diagnostic.clone()],
+            catalog_generation: None, launch_source: None, workspace_source: None, active_origin: None,
+        });
+        assert_eq!(owner.search("VD rules"), vec![diagnostic.clone()]);
+        assert!(owner.current("VD rules", &diagnostic, Some(&enabled), None));
+        assert!(!owner.settings_current("VD rules", &rules, Some(&enabled), None));
+        assert!(!owner.settings_current("VD rules", &diagnostic, Some(&enabled), None));
+        owner.retire_projection();
+        assert!(!owner.settings_current("VD rules", &rules, Some(&enabled), None));
+        assert_eq!(backend.switches.load(Ordering::Acquire), 0);
+        assert_eq!(backend.mutations.load(Ordering::Acquire), 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn virtual_desktop_overview_routes_settings_and_rules_from_the_current_snapshot() {
+        let (owner, backend) = owner("vd");
+        let enabled = HashSet::from(["virtual_desktop".to_owned()]);
+        let disabled = HashSet::new();
+        for query in ["vd", "vd list"] {
+            *owner.projected.lock().unwrap() = Some(project(query, snapshot()));
+            let rows = owner.search(query);
+            let settings = rows.iter().find(|row| row.action == "vd:settings").unwrap();
+            let rules = rows.iter().find(|row| row.action == "query:vd rules ").unwrap();
+            assert_eq!(settings, &VirtualDesktopPlugin::search_bounded_snapshot("vd settings", &snapshot()).remove(0));
+            assert_eq!(rules.label, "Configure Auto-Switch Rules");
+            assert!(owner.settings_current(query, settings, Some(&enabled), None));
+            assert!(!owner.settings_current(query, settings, Some(&disabled), None));
+            assert!(!owner.settings_current(query, rules, Some(&enabled), None));
+            let authority = owner.identity(query, rules, Some(&enabled), None).unwrap();
+            assert_eq!(authority.query_target(), Some("vd rules "));
+            assert!(owner.identity(query, rules, Some(&disabled), None).is_none());
+            assert!(!owner.settings_current("vd rules", settings, Some(&enabled), None));
+        }
+        assert_eq!(backend.switches.load(Ordering::Acquire), 0);
+        assert_eq!(backend.mutations.load(Ordering::Acquire), 0);
+    }
 
     fn id(n: u32) -> VirtualDesktopId {
         VirtualDesktopId::parse(&format!("{n:08x}-0000-0000-0000-000000000000")).unwrap()

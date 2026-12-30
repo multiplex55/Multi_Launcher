@@ -232,6 +232,7 @@ fn remove_reviewed_candidate<T>(tokens: &[u64], draft: &mut Vec<T>, token: u64) 
     true
 }
 fn changed(view: &mut ClipboardModifyView, cx: &mut Context<ClipboardModifyView>) {
+    view.retire_effect_for_edit(cx);
     view.management.authority.fetch_add(1, Ordering::AcqRel);
     view.pipelines.changed();
     view.preview.cancel_and_invalidate();
@@ -275,6 +276,7 @@ fn row_subscriptions(
                     }) {
                         return;
                     }
+                    view.retire_effect_for_edit(cx);
                     view.management.authority.fetch_add(1, Ordering::AcqRel);
                     view.pipelines.changed();
                     view.preview.cancel_and_invalidate();

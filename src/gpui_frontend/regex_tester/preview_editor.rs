@@ -16,6 +16,144 @@ struct Preview {
     height: Pixels,
 }
 
+pub(super) struct ReplacementPreview {
+    revision: u64,
+    epoch: u64,
+    state: Entity<TextareaState>,
+}
+
+impl RegexWorkspace {
+    pub(super) fn sync_replacement_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let output = (self.showing(Section::Substitution)
+            && self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            && self.session.substitution_enabled()
+            && self.session.evaluated_revision() == Some(self.session.revision()))
+        .then(|| self.session.substitution_result())
+        .flatten()
+        .and_then(|result| match result {
+            multi_launcher::regex_tester::SubstitutionEvaluationResult::Success(result) => {
+                Some(super::super::regex_substitution::preview(&result.output))
+            }
+            _ => None,
+        });
+        let value = output.map(|text| {
+            (
+                self.session.revision(),
+                self.clipboard_epochs.replacement.load(Ordering::Acquire),
+                text,
+            )
+        });
+        sync_replacement(&mut self.mount.replacement_preview, value, window, cx);
+    }
+
+    pub(in crate::gpui_frontend) fn replacement_preview_element(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.mount.replacement_preview.as_ref()?;
+        let revision = preview.revision;
+        let epoch = preview.epoch;
+        let editor = preview.state.entity_id();
+        let receipt = self.mount.receipt.clone();
+        let focused_editor = move |view: &RegexWorkspace, window: &mut Window, cx: &mut App| {
+            if !receipt.is_current()
+                || !receipt.matches(&view.mount.receipt)
+                || !view.showing(Section::Substitution)
+                || !view.information_change_current(window, cx)
+                || view.session.revision() != revision
+                || view.clipboard_epochs.replacement.load(Ordering::Acquire) != epoch
+            {
+                return None;
+            }
+            let current = view.mount.replacement_preview.as_ref().filter(|p| {
+                p.revision == revision
+                    && p.epoch == epoch
+                    && p.state.entity_id() == editor
+                    && p.state.focus_handle(cx).is_focused(window)
+            })?;
+            Some(current.state.clone())
+        };
+        let copy_editor = focused_editor.clone();
+        Some(
+            div()
+                .id("regex-substitution-result-editor")
+                .w_full()
+                .min_w(px(0.))
+                .capture_action(cx.listener(move |view, _: &input::SelectAll, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(state) = focused_editor(view, window, cx) {
+                        select_all_and_reveal(&state, window, cx);
+                    }
+                }))
+                .capture_action(cx.listener(move |view, _: &input::Copy, window, cx| {
+                    cx.stop_propagation();
+                    let Some(state) = copy_editor(view, window, cx) else {
+                        return;
+                    };
+                    let range = state.read(cx).selected_range();
+                    if !range.is_empty() {
+                        view.clipboard_action(
+                            super::super::regex_clipboard::Action::ReplacementSelection {
+                                revision,
+                                epoch,
+                                start: range.start,
+                                end: range.end,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+                .capture_action(|_: &input::Cut, _, cx| cx.stop_propagation())
+                .capture_action(|_: &input::Paste, _, cx| cx.stop_propagation())
+                .child(
+                    Textarea::new(&preview.state)
+                        .readonly(true)
+                        .bordered(true)
+                        .aria_label("Replacement result")
+                        .font_family("Consolas")
+                        .w_full()
+                        .min_w(px(0.))
+                        .h(px(200.)),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn sync_replacement(
+    slot: &mut Option<ReplacementPreview>,
+    value: Option<(u64, u64, &str)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some((revision, epoch, output)) = value else {
+        *slot = None;
+        return;
+    };
+    if slot.as_ref().is_some_and(|preview| {
+        preview.revision == revision
+            && preview.epoch == epoch
+            && preview.state.read(cx).value().as_str() == output
+    }) {
+        return;
+    }
+    let state = cx.new(|cx| {
+        let mut state = TextareaState::new(window, cx)
+            .default_value(output.to_owned())
+            .soft_wrap(false)
+            .line_numbers(false)
+            .context_menu(false);
+        state.set_readonly(true, cx);
+        state
+    });
+    *slot = Some(ReplacementPreview {
+        revision,
+        epoch,
+        state,
+    });
+}
+
 #[derive(Default)]
 pub(super) struct Editors {
     matched: Option<Preview>,
@@ -254,6 +392,47 @@ mod tests {
     use super::{capture_text, height, px, selected};
     use multi_launcher::regex_tester::RegexSession;
     use std::time::{Duration, Instant};
+
+    #[::core::prelude::v1::test]
+    fn replacement_editor_preserves_selection_only_for_the_current_result() {
+        use super::*;
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        app.update(|cx| {
+            appearance::apply_saved_theme(
+                &Default::default(),
+                multi_launcher::gui::theme::SystemAppearance::Dark,
+                cx,
+            );
+        });
+        let handle = app.open_window(size(px(320.), px(180.)), |_, _| Fixture);
+        handle
+            .update(&mut app, |_, window, cx| {
+                let mut slot = None;
+                let text = "é🦀\r\n";
+                sync_replacement(&mut slot, Some((1, 2, text)), window, cx);
+                let state = slot.as_ref().unwrap().state.clone();
+                assert!(!state.read(cx).is_editable());
+                super::select_all_and_reveal(&state, window, cx);
+                assert_eq!(state.read(cx).selected_text().to_string(), text);
+                sync_replacement(&mut slot, Some((1, 2, text)), window, cx);
+                assert_eq!(slot.as_ref().unwrap().state.entity_id(), state.entity_id());
+                for next in [(2, 2, text), (2, 3, text), (2, 3, "changed")] {
+                    let previous = slot.as_ref().unwrap().state.entity_id();
+                    sync_replacement(&mut slot, Some(next), window, cx);
+                    assert_ne!(slot.as_ref().unwrap().state.entity_id(), previous);
+                }
+                sync_replacement(&mut slot, None, window, cx);
+                assert!(slot.is_none());
+            })
+            .unwrap();
+    }
 
     #[test]
     fn stale_and_unmatched_values_are_absent_but_empty_captures_are_literal() {

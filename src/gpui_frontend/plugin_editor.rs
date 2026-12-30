@@ -239,7 +239,7 @@ impl PendingSearchSave {
             LinkNote(_) => "link",
             Note { .. } | NoteRemove { .. } | NoteNew { .. } => "notes",
             FavoriteRemove(_) => "favorites",
-            TodoEdit(_) | TodoLink(_) => "todo",
+            TodoEdit(_) | TodoLink(_) | TodoAdd(_) => "todo",
             TimerMutation(_) => "timer",
             StopwatchSearch(_) => "stopwatch",
             Saved | Indexed { .. } | CachedCommand => return false,
@@ -1493,10 +1493,26 @@ impl PluginEditorView {
                 desired,
             };
             drop(providers);
+            // An admitted Todo write must finish before Search authority
+            // changes. Revoke queued receipts before releasing the reservation.
+            let todo_search = name == "todo" && leaf == PluginCapabilityLeaf::Search;
+            let todo_slot = root.todo_owner.clone();
+            let slot = if todo_search {
+                Some(todo_slot.try_lock().map_err(|_| "Wait for the Todo owner to finish.".to_owned())?)
+            } else { None };
+            let reservation = match slot.as_ref().and_then(|slot| slot.as_ref()).and_then(|owner| owner.as_ref().ok()) {
+                Some(owner) => Some(owner.reserve_membership_change().ok_or_else(|| "Wait for the current Todo operation to finish.".to_owned())?),
+                None => None,
+            };
             let receiver = root
                 .settings_save_workers
                 .begin_plugin_capability_save(root.settings_path.clone(), request)?;
             root.pending_search_save.begin(&name, leaf);
+            if todo_search {
+                root.todo_membership_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(reservation);
+            drop(slot);
             root.favorite_effect_settings_epoch.fetch_add(1, Ordering::AcqRel);
             if name == "processes" {
                 root.search_catalog.providers.processes.retire();

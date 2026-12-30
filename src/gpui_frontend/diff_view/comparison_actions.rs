@@ -2,6 +2,11 @@
 //! undo histories when the comparison changes direction.
 use super::*;
 
+mod input_read;
+mod inputs;
+pub(super) use input_read::InputRead;
+pub(super) use inputs::InputEditor;
+
 #[derive(Clone, Copy)]
 enum Action {
     Rules,
@@ -42,10 +47,12 @@ impl DiffView {
         let current = &self.workspace.current_view;
         let parent = match &current.view {
             DomainView::FolderCompare(_) => Some(current),
-            DomainView::TextCompare(state) if state.relative_path.is_some() =>
-                self.workspace.navigation_stack.last(),
-            DomainView::BinaryCompare(state) if state.relative_path.is_some() =>
-                self.workspace.navigation_stack.last(),
+            DomainView::TextCompare(state) if state.relative_path.is_some() => {
+                self.workspace.navigation_stack.last()
+            }
+            DomainView::BinaryCompare(state) if state.relative_path.is_some() => {
+                self.workspace.navigation_stack.last()
+            }
             _ => None,
         };
         if let Some(parent) = parent
@@ -61,9 +68,14 @@ impl DiffView {
     }
 
     pub(super) fn swap_folder(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.workspace.current_view.id != id || self.action_blocked(cx)
-            || self.folder_rules.is_some() || !self.folders.contains_key(&id)
-            || !matches!(self.workspace.current_view.view, DomainView::FolderCompare(_))
+        if self.workspace.current_view.id != id
+            || self.action_blocked(cx)
+            || self.folder_rules.is_some()
+            || !self.folders.contains_key(&id)
+            || !matches!(
+                self.workspace.current_view.view,
+                DomainView::FolderCompare(_)
+            )
         {
             return;
         }
@@ -77,99 +89,106 @@ impl DiffView {
     }
 
     pub(super) fn render_comparison_actions(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let mut items = Vec::new();
+        if let Some(edit) = self.edit_inputs_button(cx) {
+            items.push(edit);
+        }
         let Some(target) = self.text_control_target() else {
-            return Vec::new();
+            return items;
         };
+        items.push(self.compare_selection_button(target, cx));
         let item = &self.comparisons[&target.id];
         let mount = self.mount;
         let blocked = self.action_blocked(cx);
-        [
-            ("Recompare", Action::Recompare, true),
-            ("Text Rules", Action::Rules, true),
-            (
-                "Swap Sides",
-                Action::Swap,
-                can_swap(&self.workspace.current_view.view),
-            ),
-            (
-                "Reload Files",
-                Action::Reload,
-                item.watch.is_some() && !item.model.has_dirty(),
-            ),
-        ]
-        .into_iter()
-        .map(|(label, action, available)| {
-            Button::new(format!("diff-comparison-{label}"))
-                .small()
-                .label(label)
-                .tab_stop(true)
-                .disabled(blocked || !available)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if !available
-                        || !view.callback_current(mount, window, cx)
-                        || view.action_blocked(cx)
-                        || view.text_control_target() != Some(target)
-                    {
-                        return;
-                    }
-                    let mut next = target;
-                    match action {
-                        Action::Rules => {
-                            view.edit_text_rules(mount, target, window, cx);
+        items.extend(
+            [
+                ("Recompare", Action::Recompare, true),
+                ("Text Rules", Action::Rules, true),
+                (
+                    "Swap Sides",
+                    Action::Swap,
+                    can_swap(&self.workspace.current_view.view),
+                ),
+                (
+                    "Reload Files",
+                    Action::Reload,
+                    item.watch.is_some() && !item.model.has_dirty(),
+                ),
+            ]
+            .into_iter()
+            .map(|(label, action, available)| {
+                Button::new(format!("diff-comparison-{label}"))
+                    .small()
+                    .label(label)
+                    .tab_stop(true)
+                    .disabled(blocked || !available)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !available
+                            || !view.callback_current(mount, window, cx)
+                            || view.action_blocked(cx)
+                            || view.text_control_target() != Some(target)
+                        {
                             return;
                         }
-                        Action::Reload => {
-                            if !view.dirty() {
-                                view.start_text_watch(
-                                    target.id,
-                                    text_watch::WatchAction::Reload,
-                                    cx,
-                                );
+                        let mut next = target;
+                        match action {
+                            Action::Rules => {
+                                view.edit_text_rules(mount, target, window, cx);
+                                return;
                             }
-                            return;
+                            Action::Reload => {
+                                if !view.dirty() {
+                                    view.start_text_watch(
+                                        target.id,
+                                        text_watch::WatchAction::Reload,
+                                        cx,
+                                    );
+                                }
+                                return;
+                            }
+                            Action::Swap => {
+                                let Some(item) = view.comparisons.get(&target.id) else {
+                                    return;
+                                };
+                                let memory = item.model.origin == TextCompareOrigin::Memory;
+                                let result = if memory {
+                                    view.workspace.swap_sides()
+                                } else {
+                                    view.swap_path_pair()
+                                };
+                                if let Err(error) = result {
+                                    view.error = Some(error);
+                                    cx.notify();
+                                    return;
+                                }
+                                if memory {
+                                    view.inputs.swap(0, 1);
+                                }
+                                let Some(item) = view.comparisons.get_mut(&target.id) else {
+                                    return;
+                                };
+                                next = item.swap_text(target.id);
+                                if view.find.target == Some(target) {
+                                    view.find.target = Some(next);
+                                }
+                                view.discard = None;
+                            }
+                            Action::Recompare => {
+                                let Some(item) = view.comparisons.get_mut(&target.id) else {
+                                    return;
+                                };
+                                item.model.recompare();
+                                item.projection.borrow_mut().take();
+                            }
                         }
-                        Action::Swap => {
-                            let Some(item) = view.comparisons.get(&target.id) else {
-                                return;
-                            };
-                            let memory = item.model.origin == TextCompareOrigin::Memory;
-                            let result = if memory {
-                                view.workspace.swap_sides()
-                            } else {
-                                view.swap_path_pair()
-                            };
-                            if let Err(error) = result {
-                                view.error = Some(error);
-                                cx.notify();
-                                return;
-                            }
-                            if memory {
-                                view.inputs.swap(0, 1);
-                            }
-                            let Some(item) = view.comparisons.get_mut(&target.id) else {
-                                return;
-                            };
-                            next = item.swap_text(target.id);
-                            if view.find.target == Some(target) {
-                                view.find.target = Some(next);
-                            }
-                            view.discard = None;
-                        }
-                        Action::Recompare => {
-                            let Some(item) = view.comparisons.get_mut(&target.id) else {
-                                return;
-                            };
-                            item.model.recompare();
-                            item.projection.borrow_mut().take();
-                        }
-                    }
-                    view.error = None;
-                    view.poll_text_comparison(next, cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-        })
-        .collect()
+                        view.error = None;
+                        view.poll_text_comparison(next, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }),
+        );
+        items
     }
 }
 

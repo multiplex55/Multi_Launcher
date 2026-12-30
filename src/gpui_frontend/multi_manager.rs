@@ -477,6 +477,7 @@ pub(super) struct MultiManagerView {
     restore_lease: Option<Arc<AtomicBool>>,
     rename: Option<(usize, MmWorkspace, u64)>,
     geometry_binding: Option<member_geometry::GeometryBinding>,
+    display_bindings: Option<member_geometry::DisplayBindings>,
     hotkey_edit: Option<hotkey_edit::Draft>,
     hotkey_edit_epoch: u64,
     member_edit: Option<member_edit::MemberDraft>,
@@ -522,6 +523,7 @@ impl CaptureTarget {
 impl MultiManagerView {
     fn retire_auto_reconnect(&mut self) {
         self.geometry_binding = None;
+        self.display_bindings = None;
         self.auto.retire();
         self.overlays.retain(|overlay| !matches!(&overlay.source, OverlaySource::Startup(_, _)));
         self.overlay_revision = self.overlay_revision.wrapping_add(1);
@@ -1026,6 +1028,7 @@ impl MultiManagerView {
                 view.activation_guard = None;
                 if report.error.is_some() && let Some(index) = restore_placement {
                     view.geometry_binding = None;
+                    view.display_bindings = None;
                     view.overlays.retain(|item| {
                         item.index != index || !matches!(&item.source, OverlaySource::Restore(_))
                     });
@@ -1271,6 +1274,7 @@ impl MultiManagerView {
             restore_lease: None,
             rename: None,
             geometry_binding: None,
+            display_bindings: None,
             hotkey_edit: None,
             hotkey_edit_epoch: 0,
             member_edit: None,
@@ -1984,6 +1988,7 @@ impl MultiManagerView {
             return;
         }
         let Some(load_epoch) = self.workspace_draft.begin_load() else { return; };
+        self.display_bindings = None;
         let draft_for_completion = self.workspace_draft.clone();
         let retained = if search.is_some() {
             Vec::new()
@@ -2425,6 +2430,9 @@ impl MultiManagerView {
 
     fn workspace_edited(&mut self, cx: &mut Context<Self>) {
         self.workspace_draft.bump();
+        if self.display_bindings.as_ref().is_some_and(|bindings| !bindings.at_revision(self.workspace_draft.revision())) {
+            self.display_bindings = None;
+        }
         self.settle_wait(cx);
         if !self.auto_save || (!self.dirty() && !self.member_autosave_pending) {
             return;
@@ -2501,6 +2509,7 @@ impl MultiManagerView {
         };
         self.overlays.clear();
         self.geometry_binding = None;
+        self.display_bindings = None;
         self.pending = true;
         self.member_autosave_pending = member_autosave;
         self.attempt = self.attempt.wrapping_add(1);
@@ -3820,6 +3829,7 @@ impl MultiManagerView {
         fn render_cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
             let issued_revision = self.workspace_draft.revision();
             let mount = self.mount.clone();
+            let display_statuses = self.retained_display_statuses();
             let mut hwnd_counts = std::collections::HashMap::new();
             for (index, row) in self.workspace_draft.rows().iter().enumerate() {
                 for (member, entry) in row.windows.iter().enumerate() {
@@ -3877,18 +3887,16 @@ impl MultiManagerView {
                             }
                         })),
                 );
-            if let Some(overlay) = self.overlays.iter().rev().find(|overlay| {
+            let summary = self.overlays.iter().rev().find(|overlay| {
                 overlay_current(overlay, index, row, self.workspace_draft.revision())
-            }) {
+            }).map(|overlay| (overlay.bound_count(), match &overlay.source {
+                OverlaySource::Restore(_) => "restored",
+                _ => "reconnected",
+            })).or_else(|| display_statuses.summaries.get(&index).copied());
+            if let Some((count, label)) = summary {
                 card = card.child(Label::new(format!(
                     "{} of {} windows {}",
-                    overlay.bound_count(),
-                    row.windows.len(),
-                    match &overlay.source {
-                        OverlaySource::Reconnect(_) => "reconnected",
-                        OverlaySource::Catalog(_) | OverlaySource::Startup(_, _) => "reconnected",
-                        OverlaySource::Restore(_) => "restored",
-                    }
+                    count, row.windows.len(), label
                 )));
             }
             if expanded {
@@ -3943,6 +3951,7 @@ impl MultiManagerView {
                     let hwnd = native.map_or(entry.hwnd, |native| native.hwnd);
                     let status = overlay.or_else(|| self.retained_geometry_overlay(index, window_index))
                         .and_then(|overlay| overlay.member_binding_status(window_index))
+                        .or_else(|| display_statuses.members.get(&(index, window_index)).copied())
                         .unwrap_or(entry.binding_status);
                     let member = div()
                         .id(SharedString::from(format!("mm-member-{window_index}")))

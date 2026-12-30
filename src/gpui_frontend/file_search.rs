@@ -161,13 +161,21 @@ pub(super) struct SelectionReceipt {
     pub content_key: Option<FileSearchResultKey>,
 }
 
+fn known_result_kind(kind: FileKind) -> bool {
+    matches!(kind, FileKind::File | FileKind::Directory)
+}
+
 impl SelectionReceipt {
+    fn matches_current(&self, other: &Self) -> bool {
+        self == other && self.path.as_os_str() == other.path.as_os_str()
+    }
+
     fn same_result(&self, other: &Self) -> bool {
         self.owner == other.owner
             && self.search == other.search
             && self.generation == other.generation
             && self.index == other.index
-            && self.path == other.path
+            && self.path.as_os_str() == other.path.as_os_str()
             && self.kind == other.kind
             && self.content_key == other.content_key
     }
@@ -1221,7 +1229,7 @@ impl FileSearchView {
         match self.kind {
             SearchKind::Filename => {
                 let row = self.results.get(index)?;
-                matches!(row.kind, FileKind::File | FileKind::Directory).then(|| SelectionReceipt {
+                Some(SelectionReceipt {
                     owner, search, generation: self.generation, selection_revision: self.selection_revision, index, path: row.path.clone(), kind: row.kind, content_key: None,
                 })
             }
@@ -2033,7 +2041,7 @@ impl FileSearchView {
     }
 
     pub(super) fn receipt_is_current(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
-        self.selected_receipt(owner).as_ref() == Some(receipt)
+        self.selected_receipt(owner).is_some_and(|current| receipt.matches_current(&current))
     }
 
     fn preview_source_is_selected(&self, source: &SelectionReceipt) -> bool {
@@ -2242,6 +2250,7 @@ impl FileSearchView {
     fn open_default_result(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.form_gesture_current(&self.mount_receipt, window, cx)
             || !self.receipt_is_current(&receipt, cx.entity_id())
+            || !known_result_kind(receipt.kind)
         {
             return;
         }
@@ -2389,6 +2398,10 @@ impl FileSearchView {
         let radial_current = receipt.radial_current.clone();
         let gesture = receipt.gesture.clone();
         let (draft, canonical_root) = match receipt.intent {
+            TypedIntent::Open => {
+                self.show(window, cx);
+                return true;
+            }
             TypedIntent::Mode(kind) => {
                 if self.kind != kind {
                     self.invalidate("Mode changed. Search again.", cx);
@@ -2723,7 +2736,7 @@ impl FileSearchView {
         let open_mount = mount.clone();
         let can_clear = self.running() || self.active.is_some() || self.preview.is_some()
             || !self.filter.read(cx).value().is_empty();
-        let can_open = selected.is_some() && match default_result_action(self.kind) {
+        let can_open = selected.is_some_and(|receipt| known_result_kind(receipt.kind)) && match default_result_action(self.kind) {
             DefaultResultAction::Explorer => self.pending_launch.is_none(),
             DefaultResultAction::Preview => !self.preview_host_pending,
         };
@@ -2898,8 +2911,9 @@ impl FileSearchView {
     ) -> [AnyElement; 2] {
         let preview_receipt = selected_receipt
             .as_ref()
-            .filter(|receipt| matches!(receipt.kind, FileKind::File | FileKind::Directory))
+            .filter(|receipt| known_result_kind(receipt.kind))
             .cloned();
+        let explorer_receipt = preview_receipt.clone();
         let preview_mount = self.mount_receipt.clone();
         let explorer_mount = preview_mount.clone();
         [
@@ -2922,12 +2936,12 @@ impl FileSearchView {
                 .tab_stop(true)
                 .track_focus(&self.explorer_focus)
                 .label("Open in Explorer")
-                .disabled(selected_receipt.is_none() || self.pending_launch.is_some())
+                .disabled(explorer_receipt.is_none() || self.pending_launch.is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if explorer_mount.is_current()
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
                         && !this.rehosting
-                        && let Some(receipt) = selected_receipt.clone()
+                        && let Some(receipt) = explorer_receipt.clone()
                     {
                         this.open_selected_in_explorer(receipt, window, cx);
                     }
@@ -3302,6 +3316,7 @@ pub(super) struct ScopedReceipt {
 
 #[derive(Clone)]
 enum TypedIntent {
+    Open,
     Mode(SearchKind),
     Start { draft: multi_launcher::file_search::query::SearchRequestDraft, canonical_root: Option<PathBuf> },
 }
@@ -3359,6 +3374,7 @@ impl ScopedReceipt {
     fn typed_intent_matches(&self) -> bool {
         use multi_launcher::commands::FileSearchCommand;
         match (&self.intent, parse_action(&self.action)) {
+            (TypedIntent::Open, Ok(Command::FileSearch(FileSearchCommand::Open))) => true,
             (TypedIntent::Mode(kind), Ok(Command::FileSearch(FileSearchCommand::SetMode(payload)))) => *kind == payload.search_kind(),
             (TypedIntent::Start { draft, canonical_root }, Ok(Command::FileSearch(FileSearchCommand::Start(payload)))) =>
                 draft.kind == payload.search_kind() && draft.root == payload.root_path()
@@ -3409,7 +3425,7 @@ pub(super) fn checked_file_search_receipt(
         "The File Search target changed.");
     let command = multi_launcher::commands::parse_action(receipt.action())
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    anyhow::ensure!(matches!(command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))),
+    anyhow::ensure!(matches!(command, Command::FileSearch(multi_launcher::commands::FileSearchCommand::Open | multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))),
         "The File Search command changed.");
     Ok(receipt.with_radial_authority(current))
 }
@@ -3472,7 +3488,7 @@ impl ProbeOwner {
         if !self.identity_current(request) || self.published.as_ref() != Some(request)
             || !request.matches_publication(query, request.provisional, generation)
             || !matches!(&first.origin, LauncherResultOrigin::Provider(name) if name == "file_search")
-            || !matches!(parse_action(&first.action), Ok(Command::FileSearch(multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))))
+            || !matches!(parse_action(&first.action), Ok(Command::FileSearch(multi_launcher::commands::FileSearchCommand::Open | multi_launcher::commands::FileSearchCommand::Start(_) | multi_launcher::commands::FileSearchCommand::SetMode(_))))
         { return None; }
         self.receipt(generation, query, &first.action, plugins, caps, fenced)
             .filter(|receipt| receipt.typed_intent_matches() && receipt.matches(query, &first.action))
@@ -3497,7 +3513,7 @@ impl ProbeOwner {
                     multi_launcher::plugins::file_search::scoped_search_start(query, action).as_ref() == Some(draft),
                 TypedIntent::Start { draft, canonical_root: None } =>
                     draft.root.is_none() && multi_launcher::plugins::file_search::start_action(draft.clone()) == *action,
-                TypedIntent::Mode(_) => true,
+                TypedIntent::Open | TypedIntent::Mode(_) => typed_action_matches(query, action),
             }
         ).cloned()
     }
@@ -3534,10 +3550,18 @@ fn checked_directory_identity(path: &std::path::Path) -> Option<PathBuf> {
     multi_launcher::file_search::request::resolve_valid_roots([absolute]).into_iter().next()
 }
 
-fn stock_mode_action(filtered: &str) -> Option<Action> {
-    use multi_launcher::plugin::Plugin;
-    multi_launcher::plugins::file_search::FileSearchPlugin::default()
-        .search(filtered).into_iter().next()
+// Project stock non-search rows without probing a path again. The caller's
+// directory policy has already classified the query.
+fn stock_non_start(command: multi_launcher::file_search::query::FileSearchCommand) -> Option<(Action, TypedIntent)> {
+    use multi_launcher::file_search::query::FileSearchCommand;
+    let intent = match &command {
+        FileSearchCommand::OpenWindow | FileSearchCommand::Error(_) => TypedIntent::Open,
+        // Stock encodes the term in the row but dispatches only the mode.
+        FileSearchCommand::OpenWindowWithMode { kind }
+        | FileSearchCommand::RequestDirectory { kind, .. } => TypedIntent::Mode(*kind),
+        FileSearchCommand::StartSearch(_) => return None,
+    };
+    Some((multi_launcher::plugins::file_search::command_result(command), intent))
 }
 
 pub(super) fn typed_action_matches(query: &str, action: &Action) -> bool {
@@ -3545,11 +3569,11 @@ pub(super) fn typed_action_matches(query: &str, action: &Action) -> bool {
     use multi_launcher::plugins::file_search::{scoped_search_start, start_action};
     if scoped_search_start(query, action).is_some() { return true; }
     let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
+    if !typed_query(&filtered) { return false; }
     match parse_file_search_query_with(&filtered, |_| false) {
-        // Mode-only syntax never invokes the stock parser's directory probe.
-        Some(FileSearchCommand::OpenWindowWithMode { .. }) => stock_mode_action(&filtered).as_ref() == Some(action),
         Some(FileSearchCommand::StartSearch(draft)) if draft.root.is_none() && !draft.search_text.trim().is_empty() =>
             start_action(draft) == *action,
+        Some(command) => stock_non_start(command).is_some_and(|(row, _)| row == *action),
         _ => false,
     }
 }
@@ -3557,6 +3581,7 @@ pub(super) fn typed_action_matches(query: &str, action: &Action) -> bool {
 fn classify_typed_search(filtered: &str) -> Option<(Action, TypedIntent)> {
     use multi_launcher::file_search::query::{FileSearchCommand, parse_file_search_query_with};
     use multi_launcher::plugins::file_search::start_action;
+    if !typed_query(filtered) { return None; }
     let checked = std::cell::RefCell::new(None);
     let command = parse_file_search_query_with(filtered, |path| {
         let identity = checked_directory_identity(path).map(|root| (path.to_owned(), root));
@@ -3565,10 +3590,6 @@ fn classify_typed_search(filtered: &str) -> Option<(Action, TypedIntent)> {
         accepted
     })?;
     match command {
-        FileSearchCommand::OpenWindowWithMode { kind } => {
-            let action = stock_mode_action(filtered)?;
-            Some((action, TypedIntent::Mode(kind)))
-        }
         FileSearchCommand::StartSearch(draft) if !draft.search_text.trim().is_empty() => {
             let canonical_root = match draft.root.as_ref() {
                 Some(root) => Some(checked.into_inner().filter(|(original, _)| original == root)?.1),
@@ -3576,7 +3597,7 @@ fn classify_typed_search(filtered: &str) -> Option<(Action, TypedIntent)> {
             };
             Some((start_action(draft.clone()), TypedIntent::Start { draft, canonical_root }))
         }
-        _ => None,
+        command => stock_non_start(command),
     }
 }
 
@@ -4061,7 +4082,8 @@ mod typed_tests {
         let mut changed = receipt.action().clone();
         changed.desc.push('!');
         assert!(!receipt.matches(query, &changed));
-        assert!(super::project_radial_typed_search("fs here content owned-fixture-unscoped-term").is_none());
+        let here = super::project_radial_typed_search("fs here content owned-fixture-unscoped-term").unwrap();
+        assert!(here.typed_intent_matches() && !here.gesture_scoped());
         let live = Arc::new(AtomicBool::new(true));
         let witness = live.clone();
         let receipt = receipt.with_radial_authority(Arc::new(move || witness.load(Ordering::Acquire)));
@@ -4371,7 +4393,38 @@ mod typed_tests {
         assert_eq!(action.label, "Start content search");
         assert!(matches!(intent, TypedIntent::Start { draft, canonical_root: None }
             if draft.root.is_none() && draft.search_text == "owned-fixture-unscoped-term"));
-        assert!(super::classify_typed_search("fs here content owned-fixture-unscoped-term").is_none());
+        let (action, intent) = super::classify_typed_search("fs here content owned-fixture-unscoped-term").unwrap();
+        assert_eq!(action.label, "Choose folder for content search");
+        assert!(matches!(intent, TypedIntent::Mode(SearchKind::Content)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn non_search_rows_match_stock_without_granting_a_search_root() {
+        use multi_launcher::plugin::Plugin;
+        let stock = multi_launcher::plugins::file_search::FileSearchPlugin::default();
+        for query in [
+            "fs here",
+            "fs here file owned-fixture-unscoped-term",
+            "fs here content owned-fixture-unscoped-term",
+            "fs file",
+            "fs content",
+            "fs unknown-mode",
+            "fs file \"unterminated",
+        ] {
+            let expected = stock.search(query).into_iter().next().unwrap();
+            let (actual, intent) = super::classify_typed_search(query).unwrap();
+            assert_eq!(actual, expected, "{query}");
+            assert!(super::typed_action_matches(query, &actual));
+            let mut forged = actual.clone();
+            forged.desc.push('!');
+            assert!(!super::typed_action_matches(query, &forged));
+            let receipt = ScopedReceipt { query: query.into(), action: actual, generation: 1,
+                intent, radial_current: None, gesture: None };
+            assert!(receipt.typed_intent_matches());
+            assert!(!receipt.gesture_scoped());
+        }
+        assert!(super::classify_typed_search("other \"unterminated").is_none());
+        assert!(super::classify_typed_search("fs").is_none());
     }
 
     #[test]
@@ -4490,7 +4543,7 @@ mod typed_tests {
             assert!(owner.quick_tool_receipt(&identity, 10, query, &first, Some(&HashSet::new()), None, false).is_none());
             let original_intent = owner.receipt.as_ref().unwrap().intent.clone();
             owner.receipt.as_mut().unwrap().intent = match &original_intent {
-                TypedIntent::Mode(_) => TypedIntent::Mode(SearchKind::Filename),
+                TypedIntent::Open | TypedIntent::Mode(_) => TypedIntent::Mode(SearchKind::Filename),
                 TypedIntent::Start { .. } => TypedIntent::Mode(SearchKind::Content),
             };
             assert!(owner.quick_tool_receipt(&identity, 10, query, &first, None, None, false).is_none());

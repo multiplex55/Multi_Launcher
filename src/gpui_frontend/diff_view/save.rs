@@ -271,6 +271,25 @@ impl DiffView {
         )
     }
 
+    pub(super) fn save_active_text(
+        &mut self,
+        side: Option<DiffSide>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.save.pending()
+            || !matches!(self.workspace.current_view.view, DomainView::TextCompare(_))
+            || !self.callback_current(self.mount, window, cx)
+        {
+            return;
+        }
+        if let Some(comparison) = self.comparisons.get(&self.current_view_id())
+            && let Some(plan) = requests(&comparison.model, side)
+        {
+            self.save_text(plan, window, cx);
+        }
+    }
+
     fn save_text(&mut self, plan: Vec<Request>, window: &mut Window, cx: &mut Context<Self>) {
         if self.action_blocked(cx)
             || self.pending.is_some()

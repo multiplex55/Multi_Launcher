@@ -13,6 +13,93 @@ pub(super) struct GeometryBinding {
     placement: Option<PlacementOverlay>,
 }
 
+/// Display-only reconnect results retained across geometry-only edits. These
+/// overlays never enter `MultiManagerView::overlays` or authorize placement.
+pub(super) struct DisplayBindings {
+    snapshot: CheckedWorkspaceSnapshot,
+    revision: u64,
+    rows: Vec<PlacementOverlay>,
+}
+
+#[derive(Default)]
+pub(super) struct DisplayProjection {
+    pub(super) members: std::collections::HashMap<(usize, usize), MmBindingStatus>,
+    pub(super) summaries: std::collections::HashMap<usize, (usize, &'static str)>,
+}
+
+impl DisplayBindings {
+    pub(super) fn at_revision(&self, revision: u64) -> bool {
+        self.revision == revision
+    }
+
+    fn matches_source(&self, snapshot: &CheckedWorkspaceSnapshot, revision: u64) -> bool {
+        self.at_revision(revision)
+            && self.snapshot.path() == snapshot.path()
+            && self.snapshot.source() == snapshot.source()
+            && self.snapshot.workspaces() == snapshot.workspaces()
+    }
+
+    fn row(
+        &self,
+        snapshot: &CheckedWorkspaceSnapshot,
+        bindings: Option<&checked::CheckedBindingSource>,
+        index: usize,
+        row: &MmWorkspace,
+        revision: u64,
+    ) -> Option<&PlacementOverlay> {
+        if !self.matches_source(snapshot, revision) { return None; }
+        self.rows.iter().find(|overlay| {
+            overlay_current(overlay, index, row, revision)
+                && display_source_matches(overlay, snapshot, bindings)
+        })
+    }
+}
+
+fn display_source_matches(
+    overlay: &PlacementOverlay,
+    snapshot: &CheckedWorkspaceSnapshot,
+    bindings: Option<&checked::CheckedBindingSource>,
+) -> bool {
+    match &overlay.source {
+        OverlaySource::Reconnect(_) => true,
+        OverlaySource::Catalog(plan) => plan.matches_snapshot(snapshot),
+        OverlaySource::Startup(plan, owner) => owner.is_current() && plan.matches_snapshot(snapshot),
+        OverlaySource::Restore(plan) => plan.matches_snapshot(snapshot)
+            && bindings.is_some_and(|source| plan.matches_binding_source(source)),
+    }
+}
+
+fn geometry_only(previous: &MmWindow, updated: &MmWindow) -> bool {
+    MmWindow { home_rect: updated.home_rect, target_rect: updated.target_rect, ..previous.clone() } == *updated
+}
+
+fn advance_display_bindings(
+    snapshot: &CheckedWorkspaceSnapshot,
+    bindings: Option<&checked::CheckedBindingSource>,
+    rows: &[MmWorkspace],
+    overlays: &[PlacementOverlay],
+    previous: Option<&DisplayBindings>,
+    revision: u64,
+    index: usize,
+    member: usize,
+    updated: &MmWindow,
+) -> Option<DisplayBindings> {
+    if !geometry_only(rows.get(index)?.windows.get(member)?, updated) { return None; }
+    let next_revision = revision.wrapping_add(1);
+    let mut retained = Vec::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let overlay = overlays.iter().rev().find(|overlay| {
+            overlay_current(overlay, row_index, row, revision)
+                && display_source_matches(overlay, snapshot, bindings)
+        }).or_else(|| previous?.row(snapshot, bindings, row_index, row, revision));
+        let Some(mut overlay) = overlay.cloned() else { continue; };
+        if row_index == index { overlay.expected.windows[member] = updated.clone(); }
+        overlay.revision = next_revision;
+        retained.push(overlay);
+    }
+    (!retained.is_empty()).then(|| DisplayBindings { snapshot: snapshot.clone(), revision: next_revision, rows: retained })
+}
+
 impl GeometryBinding {
     fn matches(&self, index: usize, member: usize, revision: u64) -> bool {
         self.index == index && self.member == member && self.revision == revision
@@ -27,6 +114,29 @@ impl GeometryBinding {
 }
 
 impl MultiManagerView {
+    pub(super) fn retained_display_statuses(&self) -> DisplayProjection {
+        let mut projection = DisplayProjection::default();
+        if self.pending { return projection; }
+        let Some(display) = self.display_bindings.as_ref() else { return projection; };
+        let Some(snapshot) = self.workspace_draft.snapshot() else { return projection; };
+        let revision = self.workspace_draft.revision();
+        if !display.matches_source(&snapshot, revision) { return projection; }
+        let rows = self.workspace_draft.rows();
+        for overlay in &display.rows {
+            let Some(row) = rows.get(overlay.index) else { continue; };
+            if !overlay_current(overlay, overlay.index, row, revision)
+                || !display_source_matches(overlay, &snapshot, self.binding_source.as_ref()) { continue; }
+            let label = if matches!(&overlay.source, OverlaySource::Restore(_)) { "restored" } else { "reconnected" };
+            projection.summaries.insert(overlay.index, (overlay.bound_count(), label));
+            for member in 0..row.windows.len() {
+                if let Some(status) = overlay.member_binding_status(member) {
+                    projection.members.insert((overlay.index, member), status);
+                }
+            }
+        }
+        projection
+    }
+
     fn member_placement_overlay(&self, index: usize, row: &MmWorkspace, member: usize) -> Option<&PlacementOverlay> {
         if let Some(overlay) = select_overlay(&self.overlays, index, row, self.workspace_draft.revision()) {
             return overlay.member_native(member).map(|_| overlay);
@@ -45,9 +155,11 @@ impl MultiManagerView {
     pub(super) fn stage_member_update(&mut self, index: usize, member: usize, updated: MmWindow) {
         let row = &self.workspace_draft.rows()[index];
         let previous = &row.windows[member];
-        let geometry_only = MmWindow {
-            home_rect: updated.home_rect, target_rect: updated.target_rect, ..previous.clone()
-        } == updated;
+        let geometry_only = geometry_only(previous, &updated);
+        let display = self.workspace_draft.snapshot().and_then(|snapshot| advance_display_bindings(
+            &snapshot, self.binding_source.as_ref(), &self.workspace_draft.rows(), &self.overlays,
+            self.display_bindings.as_ref(), self.workspace_draft.revision(), index, member, &updated,
+        ));
         let next = self.geometry_binding(index, row, member).filter(|_| geometry_only).map(|native| {
             let revision = self.workspace_draft.revision().wrapping_add(1);
             let placement = self.member_placement_overlay(index, row, member).map(|overlay| {
@@ -67,6 +179,7 @@ impl MultiManagerView {
         }
         self.overlays.clear();
         self.geometry_binding = next;
+        self.display_bindings = display;
         self.workspace_draft.rows_mut()[index].windows[member] = updated;
     }
 
@@ -313,8 +426,61 @@ impl MultiManagerView {
 
 #[cfg(test)]
 mod tests {
-    use super::{GeometryBinding, MmWindow, MmWorkspace, OverlaySource, PlacementOverlay, WindowNativeIdentity, checked};
+    use super::{GeometryBinding, MmBindingStatus, MmWindow, MmWorkspace, OverlaySource, PlacementOverlay,
+        WindowNativeIdentity, advance_display_bindings, checked, store};
+    use multi_launcher::multi_manager::model::MmRect;
     use multi_launcher::window_catalog::{WindowSwitchIdentity, WindowTargetIdentity};
+
+    #[::core::prelude::v1::test]
+    fn geometry_edits_preserve_only_current_sibling_display_statuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let seed: Vec<_> = ["Alpha", "Beta"].into_iter().map(|name| MmWorkspace {
+            id: name.into(), name: name.into(), windows: vec![MmWindow {
+                captured_title: name.into(), ..Default::default()
+            }], ..Default::default()
+        }).collect();
+        let bytes = serde_json::to_vec(&seed).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let snapshot = store::load_checked_workspaces(&path, || true).unwrap();
+        let mut rows = snapshot.workspaces().to_vec();
+        let overlays: Vec<_> = rows.iter().enumerate().map(|(index, row)| {
+            let mut reconnected = row.clone();
+            reconnected.windows[0].binding_status = MmBindingStatus::Reconnected;
+            let native = WindowNativeIdentity { hwnd: index + 1, pid: 7, tid: 8 };
+            let identity = WindowSwitchIdentity { native, descriptor: WindowTargetIdentity {
+                hwnd: native.hwnd, pid: native.pid, executable: None, process_path: None, class_name: None,
+            }};
+            PlacementOverlay { index, revision: 4, expected: row.clone(),
+                source: OverlaySource::Reconnect(checked::ReconnectedWorkspace {
+                    workspace: reconnected, identities: [(0, identity)].into_iter().collect(), summary: Default::default(),
+                }) }
+        }).collect();
+        let rect = MmRect { x: 0, y: 0, w: 460, h: 240 };
+        let mut updated = rows[0].windows[0].clone();
+        updated.home_rect = Some(rect);
+        let display = advance_display_bindings(&snapshot, None, &rows, &overlays, None, 4, 0, 0, &updated).unwrap();
+        rows[0].windows[0] = updated;
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(display.row(&snapshot, None, index, row, 5).unwrap().member_binding_status(0), Some(MmBindingStatus::Reconnected));
+            assert!(display.row(&snapshot, None, index, row, 6).is_none());
+        }
+        let mut updated = rows[0].windows[0].clone();
+        updated.target_rect = Some(rect);
+        let next = advance_display_bindings(&snapshot, None, &rows, &[], Some(&display), 5, 0, 0, &updated).unwrap();
+        rows[0].windows[0] = updated.clone();
+        assert!(next.row(&snapshot, None, 1, &rows[1], 6).is_some());
+        let mut renamed = updated.clone();
+        renamed.alias = "Different".into();
+        assert!(advance_display_bindings(&snapshot, None, &rows, &[], Some(&next), 6, 0, 0, &renamed).is_none());
+        let mut changed = rows[1].clone();
+        changed.windows.push(MmWindow::default());
+        assert!(next.row(&snapshot, None, 1, &changed, 6).is_none());
+        assert!(next.row(&snapshot, None, 0, &rows[1], 6).is_none());
+        std::fs::write(&path, [bytes.as_slice(), b" "].concat()).unwrap();
+        let changed_source = store::load_checked_workspaces(&path, || true).unwrap();
+        assert!(next.row(&changed_source, None, 1, &rows[1], 6).is_none());
+    }
 
     #[test]
     fn member_placement_requires_exact_draft_revision_member_and_native_binding() {

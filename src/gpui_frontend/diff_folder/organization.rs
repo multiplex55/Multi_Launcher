@@ -443,6 +443,7 @@ pub(super) fn render(
                         mapping.right_relative.display()
                     );
                     div()
+                        .id(("diff-folder-review-row", index))
                         .flex()
                         .items_center()
                         .gap_2()

@@ -532,6 +532,7 @@ pub(super) struct RegexMount {
     pub(super) text: Entity<TextareaState>,
     highlights: highlighting::Highlights,
     previews: preview_editor::Editors,
+    replacement_preview: Option<preview_editor::ReplacementPreview>,
     pub(super) replacement: Entity<TextareaState>,
     pub(super) preset_name: Entity<InputState>,
     pub(super) jump: super::regex_jump::RegexJump,
@@ -897,6 +898,7 @@ impl RegexMount {
             text,
             highlights: Default::default(),
             previews: Default::default(),
+            replacement_preview: None,
             replacement,
             preset_name,
             jump,
@@ -2001,6 +2003,7 @@ impl RegexWorkspace {
 
     #[inline(never)]
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_replacement_preview(window, cx);
         if !self.showing(Section::SelectedMatch) {
             self.mount.previews = Default::default();
         }

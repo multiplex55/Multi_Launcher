@@ -248,9 +248,12 @@ pub(super) fn render(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
             invalid
                 .clone()
                 .or_else(|| view.error.clone())
-                .map(Label::new),
+                .map(|error| Label::new(error).id("diff-folder-rules-error")),
         )
-        .children(view.path_progress_label().map(Label::new))
+        .children(
+            view.path_progress_label()
+                .map(|progress| Label::new(progress).id("diff-folder-rules-progress")),
+        )
         .child(
             div()
                 .flex()

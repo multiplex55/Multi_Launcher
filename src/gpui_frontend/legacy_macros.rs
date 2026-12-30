@@ -6,6 +6,7 @@
 use super::*;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size};
 mod floating;
+mod delay;
 mod picker;
 mod named;
 pub(super) use named::NamedRun;
@@ -232,6 +233,7 @@ struct StepDraft {
 }
 
 struct MacroDraft {
+    delay_drag: Rc<RefCell<Option<delay::Drag>>>,
     target: Option<(usize, MacroEntry)>,
     label: Entity<InputState>,
     description: Entity<InputState>,
@@ -299,6 +301,11 @@ impl LegacyMacrosView {
         for input in [&view.category, &view.filter, &view.arguments] {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
         }
+        cx.observe_window_activation(window, |view, window, _| {
+            if !window.is_window_active() && let Some(draft) = &view.draft {
+                delay::cancel(&draft.delay_drag);
+            }
+        }).detach();
         view
     }
 
@@ -485,6 +492,7 @@ impl LegacyMacrosView {
         self.provider_candidate = None;
         let (automatic_delay, seconds) = draft_automatic_delay(None);
         self.draft = Some(MacroDraft {
+            delay_drag: Default::default(),
             target: None,
             label: cx.new(|cx| InputState::new(window, cx).placeholder("Label")),
             description: cx.new(|cx| InputState::new(window, cx).placeholder("Description")),
@@ -513,6 +521,7 @@ impl LegacyMacrosView {
         self.provider_candidate = None;
         let (automatic_delay, seconds) = draft_automatic_delay(expected.auto_delay_ms);
         self.draft = Some(MacroDraft {
+            delay_drag: Default::default(),
             target: Some((index, expected.clone())),
             label: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -702,6 +711,7 @@ impl LegacyMacrosView {
             && target < draft.steps.len()
             && target != index
         {
+            delay::cancel(&draft.delay_drag);
             draft.steps.swap(index, target);
             cx.notify();
         }
@@ -717,6 +727,7 @@ impl LegacyMacrosView {
                 .get(index)
                 .is_some_and(|step| step.args.entity_id() == row)
         {
+            delay::cancel(&draft.delay_drag);
             draft.steps.remove(index);
             cx.notify();
         }
@@ -925,6 +936,7 @@ impl LegacyMacrosView {
                                 && let Some(draft) = view.draft.as_mut()
                                 && draft.automatic_delay == checked
                             {
+                                delay::cancel(&draft.delay_drag);
                                 draft.automatic_delay = state == CheckboxState::Checked;
                                 cx.notify();
                             }
@@ -935,12 +947,7 @@ impl LegacyMacrosView {
                     )),
             )
             .children(draft.automatic_delay.then(|| {
-                div().w(px(64.0)).flex_shrink_0().child(
-                    Input::new(&draft.automatic_delay_seconds)
-                        .with_size(Size::Small)
-                        .aria_label("Automatic delay (seconds)")
-                        .disabled(blocked),
-                )
+                self.delay_field(draft, None, &draft.automatic_delay_seconds, blocked, cx)
             }))
             .into_any_element()
     }
@@ -1006,12 +1013,7 @@ impl LegacyMacrosView {
             .flex_wrap()
             .gap_1()
             .children((!draft.automatic_delay).then(|| {
-                div().w(px(62.0)).flex_shrink_0().child(
-                    Input::new(&row.delay)
-                        .with_size(Size::Small)
-                        .aria_label("Step delay (seconds)")
-                        .disabled(blocked),
-                )
+                self.delay_field(draft, Some(index), &row.delay, blocked, cx)
             }))
             .child(
                 Button::new(SharedString::from(format!("legacy-macro-step-up-{index}")))
@@ -1159,6 +1161,7 @@ impl Render for LegacyMacrosView {
             .aria_label(TITLE)
             .track_focus(&self.focus)
             .key_context("LegacyMacrosPane")
+            .children(self.draft.as_ref().map(|draft| delay::press_guard(draft.delay_drag.clone())))
             .flex()
             .flex_col()
             .size_full()

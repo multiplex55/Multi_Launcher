@@ -3,13 +3,16 @@ use super::*;
 use multi_launcher::file_search::preview::{preview_file, PreviewLoadOutcome, PreviewLoadStateMachine, PreviewLoadingState, PreviewRequest, PreviewLine, PreviewCoverage};
 mod floating;
 mod jump;
+mod viewport;
 pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE as FLOATING_DEFAULT_SIZE,
     MAX_SIZE as FLOATING_MAX_SIZE, MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame};
 
 pub(super) const WAIT: &str = "Wait for the File Search preview action to finish.";
 const MISSING_MATCH: &str = "No matching-line text is available to copy.";
-const MAX_LINES: usize = 12;
 const MAX_LINE_CHARS: usize = 240;
+const PREVIEW_ROW_HEIGHT: f32 = 22.0;
+const PREVIEW_HEIGHT: f32 = 360.0;
+const PREVIEW_TEXT_SIZE: f32 = 14.0;
 
 fn column_navigation(offset: usize, last_column: usize, key: &str) -> Option<usize> {
     match key {
@@ -22,11 +25,9 @@ fn column_navigation(offset: usize, last_column: usize, key: &str) -> Option<usi
     }
 }
 
-fn initial_preview_offsets(index: usize, count: usize, match_column: Option<usize>) -> (usize, usize) {
-    let line = index.saturating_sub(MAX_LINES / 2).min(count.saturating_sub(MAX_LINES));
+fn initial_preview_column(match_column: Option<usize>) -> usize {
     // Match columns are one-based. Leave a short prefix visible even in the attached pane.
-    let column = match_column.unwrap_or(1).saturating_sub(1).saturating_sub(12);
-    (line, column)
+    match_column.unwrap_or(1).saturating_sub(1).saturating_sub(12)
 }
 
 fn line_segments(line: &PreviewLine, start: usize) -> Vec<(String, bool)> {
@@ -43,19 +44,27 @@ fn line_segments(line: &PreviewLine, start: usize) -> Vec<(String, bool)> {
         let next = index >= match_start && index < match_end;
         if next != highlighted && !current.is_empty() { result.push((std::mem::take(&mut current), highlighted)); }
         highlighted = next;
-        current.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
+        if ch == '\t' {
+            // Keep source columns and match ranges unchanged while rendering tabs
+            // as explicit spaces for consistent shaping and scrolling.
+            for _ in 0..(4 - index % 4) { current.push(' '); }
+        } else {
+            current.push(if ch == '\n' || ch == '\r' { ' ' } else { ch });
+        }
     }
     if !current.is_empty() { result.push((current, highlighted)); }
     if end < total { result.push(("…".into(), false)); }
     result
 }
 
-fn line_navigation(offset: usize, count: usize, key: &str) -> Option<usize> {
-    let last = count.saturating_sub(MAX_LINES);
+fn line_navigation(offset: usize, count: usize, page: usize, key: &str) -> Option<usize> {
+    let page = page.max(1);
+    let last = count.saturating_sub(page);
+    let offset = offset.min(last);
     Some(match key {
         "up" => offset.saturating_sub(1), "down" => offset.saturating_add(1).min(last),
-        "pageup" => offset.saturating_sub(MAX_LINES), "pagedown" => offset.saturating_add(MAX_LINES).min(last),
-        "home" => 0, "end" => count.saturating_sub(MAX_LINES), _ => return None,
+        "pageup" => offset.saturating_sub(page), "pagedown" => offset.saturating_add(page).min(last),
+        "home" => 0, "end" => last, _ => return None,
     })
 }
 
@@ -143,12 +152,14 @@ pub(super) struct FileSearchPreview {
     admission: Arc<RestartAdmission>,
     state: PreviewLoadStateMachine,
     found: Option<multi_launcher::file_search::model::ContentMatch>,
-    rendered: Vec<(usize, Vec<(String, bool)>)>,
     match_present: bool,
-    line_offset: usize,
     column_offset: usize,
     max_column: usize,
+    measured_width: f32,
+    gutter_width: f32,
+    width_measurement: Option<(u64, usize, usize, usize)>,
     scroll: ScrollHandle,
+    lines_scroll: gpui_kit::UniformListScrollHandle,
     jump: Option<jump::Jump>,
 }
 
@@ -168,7 +179,9 @@ impl FileSearchPreview {
             copy_path_focus: cx.focus_handle(), copy_line_focus: cx.focus_handle(), pending: false,
             effect_lease: None, focus_guard: None, activation_guard: None, feedback: None,
             return_baseline: Some(Some(return_focus.clone())), return_focus: Some(return_focus), return_scroll, host, visibility, native, admission,
-            state: PreviewLoadStateMachine::default(), found, rendered: Vec::new(), match_present: false, line_offset: 0, column_offset: 0, max_column: 0, scroll: ScrollHandle::new() }
+            state: PreviewLoadStateMachine::default(), found, match_present: false, column_offset: 0, max_column: 0,
+            measured_width: 0.0, gutter_width: 0.0, width_measurement: None,
+            scroll: ScrollHandle::new(), lines_scroll: gpui_kit::UniformListScrollHandle::default() }
     }
     pub(super) fn inline_promotion_current(&self) -> bool {
         !self.popup && self.mount.is_current() && !self.admission.is_fenced()
@@ -309,7 +322,7 @@ impl FileSearchPreview {
     }
     pub(super) fn retire(&mut self) {
         self.revoke_effect_lease();
-        self.action_owner.retire(); self.host_owner.retire(); self.owner.retire(); self.state.clear(); self.rendered.clear();
+        self.action_owner.retire(); self.host_owner.retire(); self.owner.retire(); self.state.clear();
     }
     fn start_action(&mut self, action: PreviewAction, issuing: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.action_is_current(issuing) { return; }
@@ -433,35 +446,27 @@ impl FileSearchPreview {
         cx.notify();
     }
 
-    fn refresh_lines(&mut self, new_page: bool) {
-        self.rendered.clear();
-        if let PreviewLoadingState::Loaded { preview, .. } = &self.state.state {
-            self.line_offset = self.line_offset.min(preview.lines.len().saturating_sub(MAX_LINES));
-            if new_page {
-                self.max_column = preview.lines.iter().skip(self.line_offset).take(MAX_LINES)
-                    .map(|line| line.text.chars().count().saturating_sub(1)).max().unwrap_or(0);
-            }
-            self.column_offset = self.column_offset.min(self.max_column);
-            self.rendered = preview.lines.iter().skip(self.line_offset).take(MAX_LINES)
-                .map(|line| (line.line_number, line_segments(line, self.column_offset))).collect();
-        }
-        self.scroll.set_offset(point(px(0.0), px(0.0)));
-    }
-
     fn navigate(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let PreviewLoadingState::Loaded { preview, .. } = &self.state.state else { return false; };
         if preview.lines.is_empty() { return false; }
-        let old_line = self.line_offset;
-        let old_column = self.column_offset;
-        if let Some(offset) = line_navigation(old_line, preview.lines.len(), key) {
-            self.line_offset = offset;
+        let (first, page) = self.visible_lines(preview.lines.len());
+        if let Some(offset) = line_navigation(first, preview.lines.len(), page, key) {
+            let scroll = self.lines_scroll.0.borrow().base_handle.clone();
+            let current = scroll.offset();
+            let y = (-(px(PREVIEW_ROW_HEIGHT) * offset as f32)).clamp(-scroll.max_offset().y, px(0.0));
+            if current.y != y {
+                scroll.set_offset(point(current.x, y));
+                cx.notify();
+            }
         } else {
-            let Some(offset) = column_navigation(old_column, self.max_column, key) else { return false; };
-            self.column_offset = offset;
-        }
-        if old_line != self.line_offset || old_column != self.column_offset {
-            self.refresh_lines(old_line != self.line_offset);
-            cx.notify();
+            let Some(offset) = column_navigation(self.column_offset, self.max_column, key) else { return false; };
+            if offset != self.column_offset {
+                self.column_offset = offset;
+                self.measured_width = 0.0;
+                self.width_measurement = None;
+                self.scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }
         }
         true
     }
@@ -481,8 +486,9 @@ impl FileSearchPreview {
             if !match_present { for line in &mut preview.lines { line.match_ranges.clear(); } }
             let match_column = preview.lines.get(selected_index).and_then(|line| line.match_ranges.first())
                 .map(|range| range.start_column);
-            let (line, column) = initial_preview_offsets(selected_index, preview.lines.len(), match_column);
-            Some((preview, line, column, match_present))
+            let column = initial_preview_column(match_column);
+            let max_column = preview.lines.iter().map(|line| line.text.chars().count().saturating_sub(1)).max().unwrap_or(0);
+            Some((preview, selected_index, column, max_column, match_present))
         });
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -504,13 +510,17 @@ impl FileSearchPreview {
                 let Some(parent) = view.parent.upgrade() else { return; };
                 if !parent.read(cx).preview_is_current(cx.entity_id(), &view.receipt) { return; }
                 let outcome = match result {
-                    Some((preview, line_offset, column_offset, match_present)) => {
-                        view.line_offset = line_offset; view.column_offset = column_offset; view.match_present = match_present;
+                    Some((preview, selected_index, column_offset, max_column, match_present)) => {
+                        view.column_offset = column_offset.min(max_column); view.max_column = max_column; view.match_present = match_present;
+                        view.measured_width = 0.0; view.gutter_width = 0.0; view.width_measurement = None;
+                        view.scroll.set_offset(point(px(0.0), px(0.0)));
+                        view.lines_scroll = gpui_kit::UniformListScrollHandle::default();
+                        view.lines_scroll.scroll_to_item_strict(selected_index, gpui_kit::ScrollStrategy::Center);
                         PreviewLoadOutcome::Loaded(preview)
                     }
                     None => PreviewLoadOutcome::Failed("Preview was cancelled.".into()),
                 };
-                if view.state.complete_request(epoch, outcome) { view.refresh_lines(true); cx.notify(); }
+                if view.state.complete_request(epoch, outcome) { cx.notify(); }
             });
         }).detach();
     }
@@ -578,47 +588,11 @@ impl FileSearchPreview {
             .when_some(line_count, |pane, line_count| {
                 pane.when(line_count > 0, |pane| pane.child(self.jump_target(
                     Label::new("Preview text · Page Up / Page Down").id("file-search-preview-text-heading"),
-                    "content", "Preview text", &self.document_focus, true, cx)))
+                    "content", "Preview text", &self.document_focus, true, cx))
                     .child(self.render_lines(line_count, cx))
-                    .when(line_count > 0, |pane| pane.child(self.render_navigation(line_count, cx)))
+                    .child(self.render_navigation(line_count, cx)))
             })
             .into_any_element()
-    }
-
-    #[inline(never)]
-    fn render_lines(&self, line_count: usize, cx: &mut Context<Self>) -> AnyElement {
-        let receipt = self.action_receipt();
-        let mut lines = div()
-            .id("file-search-preview-lines")
-            .flex()
-            .flex_col()
-            .max_h(px(360.0))
-            .min_w_0()
-            .overflow_scroll()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
-                if view.scope_current() && view.action_is_current(&receipt)
-                    && view.host() == window.window_handle().window_id() && !window.has_active_dialog(cx)
-                {
-                    view.focus(window, cx);
-                }
-            }))
-            .track_scroll(&self.scroll);
-        if line_count > 0 {
-            lines = lines.child(Label::new(format!("Lines {}–{} · {line_count} loaded · Column {}",
-                self.rendered.first().map_or(0, |row| row.0),
-                self.rendered.last().map_or(0, |row| row.0), self.column_offset + 1))
-                .id("file-search-preview-visible-range"));
-        }
-        for (number, segments) in &self.rendered {
-            let mut row = div().id(("file-search-preview-line", *number)).flex().flex_shrink_0()
-                .self_start().min_w_full().font_family("Consolas").whitespace_nowrap()
-                .child(Label::new(format!("{number}")).id("line-number").mr_2().flex_shrink_0());
-            for (text, matched) in segments {
-                row = row.child(div().flex_shrink_0().when(*matched, |segment| segment.bg(rgb(0x8d6b13))).child(text.clone()));
-            }
-            lines = lines.child(row);
-        }
-        lines.vertical_scrollbar(&self.scroll).horizontal_scrollbar(&self.scroll).into_any_element()
     }
 
     #[inline(never)]
@@ -634,17 +608,19 @@ impl FileSearchPreview {
 
     #[inline(never)]
     fn render_line_navigation(&self, line_count: usize, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let (first, page) = self.visible_lines(line_count);
+        let at_end = self.lines_scroll.is_scrolled_to_end().unwrap_or(line_count <= page);
         [
             Button::new("preview-prev")
                 .label("Previous lines")
                 .tab_stop(true)
-                .disabled(self.line_offset == 0)
+                .disabled(first == 0)
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("pageup", cx); }))
                 .into_any_element(),
             Button::new("preview-next")
                 .label("Next lines")
                 .tab_stop(true)
-                .disabled(self.line_offset + MAX_LINES >= line_count)
+                .disabled(at_end)
                 .on_click(cx.listener(|view, _, _, cx| { view.navigate("pagedown", cx); }))
                 .into_any_element(),
         ]
@@ -758,6 +734,7 @@ impl FileSearchPreview {
 
 impl Render for FileSearchPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.measure_preview_width(window);
         let parent_escape = self.parent.clone(); let escape_receipt = self.action_mount.clone(); let child_id = cx.entity_id();
         let publisher = self.begin_jump(window, cx);
         div().id("file-search-preview").key_context("FileSearchPreviewPane").track_focus(&self.focus).flex().flex_col().gap_2().p_3()
@@ -778,7 +755,7 @@ impl Render for FileSearchPreview {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_if_current, line_segments, line_navigation, PreviewAction, MAX_LINE_CHARS, MAX_LINES};
+    use super::{copy_if_current, line_segments, line_navigation, PreviewAction, MAX_LINE_CHARS};
 
     #[test]
     fn preview_copy_distinguishes_missing_and_empty_matching_lines() {
@@ -951,12 +928,11 @@ mod tests {
     }
 
     #[test]
-    fn preview_navigation_centers_matches_and_stops_at_the_last_column_page() {
-        use super::{column_navigation, initial_preview_offsets};
-        assert_eq!(initial_preview_offsets(0, 0, None), (0, 0));
-        assert_eq!(initial_preview_offsets(3, 7, Some(1)), (0, 0));
-        assert_eq!(initial_preview_offsets(40, 100, Some(501)), (40 - MAX_LINES / 2, 488));
-        assert_eq!(initial_preview_offsets(99, 100, None), (100 - MAX_LINES, 0));
+    fn preview_navigation_keeps_matches_visible_and_stops_at_the_last_column_page() {
+        use super::{column_navigation, initial_preview_column};
+        assert_eq!(initial_preview_column(None), 0);
+        assert_eq!(initial_preview_column(Some(1)), 0);
+        assert_eq!(initial_preview_column(Some(501)), 488);
         assert_eq!(column_navigation(0, MAX_LINE_CHARS - 1, "right"), Some(0));
         assert_eq!(column_navigation(0, MAX_LINE_CHARS, "right"), Some(MAX_LINE_CHARS));
         assert_eq!(column_navigation(488, 510, "right"), Some(488));
@@ -967,12 +943,13 @@ mod tests {
 
     #[test]
     fn preview_navigation_reaches_beginning_and_late_lines() {
-        assert_eq!(line_navigation(0, 100, "pagedown"), Some(MAX_LINES));
-        assert_eq!(line_navigation(0, 100, "end"), Some(100 - MAX_LINES));
-        assert_eq!(line_navigation(99, 100, "down"), Some(100 - MAX_LINES));
-        assert_eq!(line_navigation(99, 100, "home"), Some(0));
-        assert_eq!(line_navigation(0, 0, "up"), Some(0));
-        assert_eq!(line_navigation(0, 100, "escape"), None);
+        assert_eq!(line_navigation(0, 100, 16, "pagedown"), Some(16));
+        assert_eq!(line_navigation(0, 100, 16, "end"), Some(84));
+        assert_eq!(line_navigation(99, 100, 16, "down"), Some(84));
+        assert_eq!(line_navigation(99, 100, 16, "home"), Some(0));
+        assert_eq!(line_navigation(20, 100, 10, "pageup"), Some(10));
+        assert_eq!(line_navigation(0, 0, 0, "up"), Some(0));
+        assert_eq!(line_navigation(0, 100, 16, "escape"), None);
     }
 
     #[test]

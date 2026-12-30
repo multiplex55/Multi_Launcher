@@ -272,12 +272,13 @@ fn tree_jump_reserves_both_partial_edges_after_resize() {
 }
 
 const AFTER_BINDINGS: u64 = 20 + 3 * multi_launcher::xml_xpath_model::MAX_NAMESPACE_ROWS as u64;
-// A 280px XPath viewport can intersect ten 32px rows.
-const MAX_FORM_TARGETS: usize = AFTER_BINDINGS as usize + 5 + 10 + 2;
+// A 280px XPath viewport can intersect ten 32px rows, followed by Reveal and two copy actions.
+const MAX_FORM_TARGETS: usize = AFTER_BINDINGS as usize + 5 + 10 + 3;
 
 #[derive(Clone, Copy)]
 pub(super) enum FormControl {
     Result(Option<XmlSourceRevision>, u64, usize, XmlNodeId),
+    Reveal(u64, usize, XmlNodeId),
     CopyNode(
         u64,
         XmlNodeId,
@@ -304,6 +305,12 @@ impl FormControl {
                 "XPath result",
                 TargetKind::Action,
                 AFTER_BINDINGS + 5 + index as u64,
+            ),
+            Self::Reveal(generation, index, node) => (
+                format!("xpath-reveal-{generation}-{index}-{node:?}"),
+                "Reveal in Tree",
+                Button,
+                u64::MAX - 2,
             ),
             Self::CopyNode(generation, node, detail) => {
                 use multi_launcher::xml_toolkit_engine::XmlNodeDetailKind::*;
@@ -731,6 +738,9 @@ impl XmlWorkspace {
                                 visible
                                     && revision == live.revision
                                     && self.xpath_focus_result(index, node, generation, cx)
+                            }
+                            FormControl::Reveal(generation, index, node) => {
+                                super::xml_xpath::reveal_target_current(self, generation, index, node)
                             }
                             _ => true,
                         };

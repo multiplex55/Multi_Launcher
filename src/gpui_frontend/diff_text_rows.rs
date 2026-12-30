@@ -14,6 +14,7 @@ pub(super) struct Viewport {
     right_fixed: gpui_kit::UniformListScrollHandle,
     right_wrapped: OnceCell<gpui_kit::ListState>,
     colors: Rc<RefCell<Colors>>,
+    horizontal_limits: [OnceCell<f32>; 2],
 }
 
 impl Viewport {
@@ -21,6 +22,7 @@ impl Viewport {
         // A file may have been replaced with different text at the same revision.
         // A worker for the previous contents must never publish into this cache.
         self.colors = Rc::default();
+        self.horizontal_limits = Default::default();
         self.fixed.0.borrow_mut().deferred_scroll_to_item = None;
         self.right_fixed.0.borrow_mut().deferred_scroll_to_item = None;
         if let Some(state) = self.wrapped.get() {
@@ -111,21 +113,16 @@ impl Viewport {
         wrap: bool,
         sync_vertical: bool,
         split: f32,
+        target: Option<TextNavigationTarget>,
         mount: MountIdentity,
         cx: &Context<DiffView>,
     ) -> AnyElement {
-        if sync_vertical {
-            return self.list_rows(id, projection, wrap, None, mount, cx);
-        }
         let weights = pane_weights(split);
         let owner = cx.weak_entity();
-        div()
-            .flex()
-            .flex_1()
-            .min_h(px(0.))
-            .w_full()
-            .gap_2()
-            .children((0..2).map(|side| {
+        let body = if sync_vertical {
+            self.list_rows(id, projection, wrap, None, mount, cx)
+        } else {
+            let panes = (0..2).map(|side| {
                 let owner = owner.clone();
                 div()
                     .id(("diff-text-pane", side))
@@ -136,25 +133,78 @@ impl Viewport {
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .on_scroll(move |event, window, app| {
-                        if event.delta.pixel_delta(window.line_height()).y.is_zero() {
-                            return;
-                        }
+                        if event.delta.pixel_delta(window.line_height()).y.is_zero() { return; }
                         let _ = owner.update(app, |view, cx| {
                             if view.callback_current(mount, window, cx)
-                                && view
-                                    .text_control_target()
-                                    .is_some_and(|target| target.id == id)
+                                && view.text_control_target().is_some_and(|target| target.id == id)
                                 && let Some(comparison) = view.comparisons.get_mut(&id)
                             {
-                                comparison
-                                    .model
-                                    .scroll
-                                    .set_driver([DiffSide::Left, DiffSide::Right][side]);
+                                comparison.model.scroll.set_driver([DiffSide::Left, DiffSide::Right][side]);
                             }
                         });
                     })
                     .child(self.list_rows(id, projection.clone(), wrap, Some(side), mount, cx))
-            }))
+                    .into_any_element()
+            }).collect::<Vec<_>>();
+            let mut panes = panes;
+            panes.insert(1, divider(usize::MAX, target, mount, &owner));
+            div().flex().flex_1().min_h(px(0.)).w_full().children(panes).into_any_element()
+        };
+        let moving = owner.clone();
+        let releasing = owner.clone();
+        let pressing = owner.clone();
+        let capture = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let pressing = pressing.clone();
+                window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                    if phase != gpui::DispatchPhase::Capture { return; }
+                    let Some(view) = pressing.upgrade() else { return };
+                    if view.read(cx).comparisons.get(&id)
+                        .is_some_and(|c| c.split_drag.is_some() || c.drag_selection.is_some())
+                    {
+                        view.update(cx, |view, cx| view.end_text_drag(mount, id, cx));
+                    }
+                });
+                let moving = moving.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture { return; }
+                    let Some(view) = moving.upgrade() else { return };
+                    let active = view.read(cx).comparisons.get(&id).is_some_and(|c|
+                        c.split_drag.is_some() || (!event.dragging() && c.drag_selection.is_some()));
+                    if !active { return; }
+                    view.update(cx, |view, cx| {
+                        if event.dragging() {
+                            view.move_text_split(mount, id, bounds, event.position, window, cx);
+                        } else {
+                            view.end_text_drag(mount, id, cx);
+                        }
+                    });
+                });
+                let releasing = releasing.clone();
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase != gpui::DispatchPhase::Capture || event.button != gpui::MouseButton::Left { return; }
+                    let Some(view) = releasing.upgrade() else { return };
+                    let active = view.read(cx).comparisons.get(&id)
+                        .is_some_and(|c| c.split_drag.is_some() || c.drag_selection.is_some());
+                    if active {
+                        view.update(cx, |view, cx| {
+                            view.move_text_split(mount, id, bounds, event.position, window, cx);
+                            view.end_text_drag(mount, id, cx);
+                        });
+                    }
+                });
+            },
+        ).absolute().inset_0();
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .child(body)
+            .child(capture)
             .into_any_element()
     }
 
@@ -229,6 +279,40 @@ fn row_status(kind: DiffRowKind, importance: ChangeImportance) -> &'static str {
     }
 }
 
+fn divider(
+    index: usize, target: Option<TextNavigationTarget>, mount: MountIdentity, owner: &WeakEntity<DiffView>,
+) -> AnyElement {
+    let owner = owner.clone();
+    div()
+        .id(("diff-text-divider", index))
+        .w(px(6.)).min_h(px(25.)).self_stretch().flex_shrink_0()
+        .bg(gpui::rgb(0x73777d))
+        .cursor(gpui::CursorStyle::ResizeLeftRight)
+        .role(Role::Group)
+        .aria_label("Resize comparison panes")
+        .when_some(target, |divider, target| divider.on_mouse_down(gpui::MouseButton::Left, move |_, window, app| {
+            let _ = owner.update(app, |view, cx| view.begin_text_split(mount, target, window, cx));
+        }))
+        .into_any_element()
+}
+
+fn horizontal_extent(source: &str, lines: &[Range<usize>]) -> f32 {
+    let mut widest = 0_f32;
+    for range in lines {
+        // Four columns per tab and wide Unicode glyphs bound the possible width.
+        // Most short lines cannot exceed the largest line already measured.
+        if range.len() as f32 * 36. <= widest { continue; }
+        let Some(line) = source.get(range.clone()) else { continue };
+        let width: f32 = line.chars().map(|c| match c {
+            '\t' => 36.,
+            c if c.is_ascii() => 9.,
+            _ => 16.,
+        }).sum();
+        widest = widest.max(width);
+    }
+    widest + 32.
+}
+
 fn row(
     comparison: &Comparison,
     id: u64,
@@ -247,8 +331,8 @@ fn row(
         revisions: [result.left_revision, result.right_revision],
     };
     let status = row_status(row.kind, row.importance);
-    let weights = pane_weights(comparison.settings.pane_split);
-    let cells = [row.left, row.right]
+    let weights = pane_weights(model.splitter);
+    let mut cells = [row.left, row.right]
         .into_iter()
         .enumerate()
         .filter(|(side, _)| pane.is_none_or(|pane| pane == *side))
@@ -261,27 +345,35 @@ fn row(
                 .unwrap_or("");
             let preview = preview(text);
             let display = if model.visible_whitespace {
-                multi_launcher::diff::text_compare::visible_whitespace(&preview, model.visible_line_endings)
-            } else { preview.clone() };
+                multi_launcher::diff::text_compare::visible_whitespace(text, model.visible_line_endings)
+            } else { text.to_owned() };
             let mut styles = if let Some(line) = line.filter(|_| model.syntax && !model.visible_whitespace && !preview.is_empty()) {
                 comparison
                     .viewport
-                    .highlights(side, line, &preview, model, owner, app)
+                    .highlights(side, line, preview, model, owner, app)
             } else {
                 Vec::new()
             };
             let side_kind = [DiffSide::Left, DiffSide::Right][side];
             let ranges = if side == 0 { &row.left_ranges } else { &row.right_ranges };
-            styles = mark_intraline(styles, ranges, &preview, model.visible_whitespace, model.current_intraline, index, side_kind);
+            styles = mark_intraline(styles, ranges, text, model.visible_whitespace, model.current_intraline, index, side_kind);
             let current_match = model.current_find_match.and_then(|i| model.find_matches.get(i))
                 .is_some_and(|m| m.row == index && m.side == side_kind);
             let styled = StyledText::new(display).with_highlights(styles);
             let selected = line.is_some_and(|line| model.source_line_selection.is_some_and(|s|
-                s.side == side_kind && (s.start..s.end).contains(&line)));
+                s.side == side_kind && s.source_id == document.source_id() && s.revision == document.revision
+                    && (s.start..s.end).contains(&line)));
             let bookmarked = line.is_some_and(|line| document.is_bookmarked(line));
+            let anchored = line.is_some_and(|line| model.manual_alignments.binary_search_by_key(&line, |anchor| {
+                if side == 0 { anchor.left_line } else { anchor.right_line }
+            }).is_ok());
+            let pending_anchor = line.is_some_and(|line| model.pending_alignment.is_some_and(|pending|
+                pending.side == side_kind && pending.source_id == document.source_id()
+                    && pending.revision == document.revision && pending.source_line == line));
             let horizontal = model.scroll.offsets(side_kind).0;
             let scroll_owner = owner.clone();
-            let owner = owner.clone();
+            let down_owner = owner.clone();
+            let move_owner = owner.clone();
             div()
                 .id(["diff-result-left", "diff-result-right"][side])
                 .flex()
@@ -291,6 +383,9 @@ fn row(
                 .overflow_hidden()
                 .gap_1()
                 .when(selected || current_match, |cell| cell.bg(app.theme().list_active))
+                .when_some(line, |cell, line| cell
+                    .role(Role::Group)
+                    .aria_label(format!("{} line {}", if side == 0 { "Left" } else { "Right" }, line + 1)))
                 .when(!model.wrap, |cell| cell.on_scroll(move |event, window, app| {
                     let delta = event.delta.pixel_delta(window.line_height());
                     let dx = if event.modifiers.shift && delta.x.is_zero() { delta.y } else { delta.x };
@@ -300,9 +395,12 @@ fn row(
                             return;
                         }
                         let Some(comparison) = view.comparisons.get_mut(&id) else { return };
+                        let source = if side == 0 { comparison.model.left.source() } else { comparison.model.right.source() };
+                        let limit = *comparison.viewport.horizontal_limits[side].get_or_init(||
+                            horizontal_extent(source, &comparison.lines[side]));
                         let scroll = &mut comparison.model.scroll;
                         let (x, y) = scroll.offsets(side_kind);
-                        let x = (x - dx.as_f32()).clamp(0., 4096.);
+                        let x = (x - dx.as_f32()).clamp(0., limit);
                         scroll.drive(side_kind, x, y, 25., false);
                         cx.notify();
                     });
@@ -310,34 +408,28 @@ fn row(
                         app.stop_propagation();
                     }
                 }))
-                .when_some(line, |cell, line| cell.on_mouse_down(gpui::MouseButton::Left, move |event, window, app| {
-                    let _ = owner.update(app, |view, cx| {
-                        if view.callback_current(mount, window, cx) && !view.composing(cx)
-                            && view.text_control_target() == Some(target)
-                            && let Some(comparison) = view.comparisons.get_mut(&id)
-                        {
-                            let previous_side = comparison.model.active_side;
-                            if comparison.model.select_source_line(side_kind, line, event.modifiers.shift) {
-                                comparison.model.scroll.set_driver(side_kind);
-                                comparison.model.set_current_row(Some(index));
-                                comparison.model.pending_scroll_row = None;
-                                if previous_side != side_kind
-                                    && comparison.model.find_scope == multi_launcher::diff::text_compare::FindScope::CurrentSide
-                                {
-                                    comparison.model.refresh_find();
-                                }
-                                cx.notify();
-                            }
-                        }
-                    });
-                }))
+                .when_some(line, |cell, line| cell
+                    .on_mouse_down(gpui::MouseButton::Left, move |event, window, app| {
+                        let _ = down_owner.update(app, |view, cx| view.select_text_line(
+                            mount, target, index, side_kind, line, event.modifiers.shift, true, window, cx));
+                    })
+                    .on_mouse_move(move |event, window, app| {
+                        if !event.dragging() { return; }
+                        let Some(view) = move_owner.upgrade() else { return };
+                        if !view.read(app).comparisons.get(&id)
+                            .is_some_and(|c| c.drag_selection == Some((target, side_kind))) { return; }
+                        view.update(app, |view, cx| view.select_text_line(
+                            mount, target, index, side_kind, line, true, false, window, cx));
+                    }))
+                .when(side == 0, |cell| cell.child(div().w(px(72.)).flex_shrink_0().child(Label::new(status))))
                 .child(
                     div()
                         .max_w(gpui::relative(0.4))
-                        .w(px(42.))
+                        .w(px(56.))
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .child(Label::new(if bookmarked { format!("★ {number}") } else { number }).truncate()),
+                        .child(Label::new(format!("{}{}{}", if bookmarked { "★" } else { "" },
+                            if anchored || pending_anchor { "↔" } else { "" }, number)).truncate()),
                 )
                 .child(
                     div()
@@ -350,8 +442,11 @@ fn row(
                         .child(div().font_family("Consolas")
                             .when(!model.wrap, |text| text.flex_shrink_0().min_w_full().ml(px(-horizontal)))
                             .child(styled)),
-                )
-        });
+                ).into_any_element()
+        }).collect::<Vec<_>>();
+    if pane.is_none() {
+        cells.insert(1, divider(index, Some(target), mount, owner));
+    }
     Some(
         div()
             .id(("diff-text-row", index))
@@ -363,22 +458,16 @@ fn row(
             .flex()
             .w_full()
             .min_h(px(25.))
-            .gap_2()
             .when(model.wrap, |row| row.items_start())
             .when(!model.wrap, |row| row.items_center().h(px(25.)))
-            .when(pane.is_none_or(|side| side == 0), |row| {
-                row.child(div().w(px(80.)).flex_shrink_0().child(Label::new(status)))
-            })
             .children(cells)
             .into_any_element(),
     )
 }
 
-fn preview(text: &str) -> String {
-    match text.char_indices().nth(512) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
+fn preview(text: &str) -> &str {
+    let end = text.char_indices().nth(512).map_or(text.len(), |(end, _)| end);
+    &text[..end]
 }
 
 fn mark_intraline(
@@ -688,7 +777,16 @@ mod tests {
     fn diff_text_preview_stays_unicode_bounded_before_syntax_layout() {
         let source = "🙂".repeat(512);
         assert_eq!(preview(&source), source);
-        assert_eq!(preview(&format!("{source}more")), format!("{source}…"));
+        assert_eq!(preview(&format!("{source}more")), source);
+    }
+
+    #[::core::prelude::v1::test]
+    fn diff_text_horizontal_extent_includes_long_lines_tabs_and_unicode() {
+        use super::horizontal_extent;
+        let source = format!("a\t🙂\n{}", "x".repeat(1200));
+        let ranges = [0..6, 7..source.len()];
+        assert!(horizontal_extent(&source, &ranges) > 4096.);
+        assert_eq!(horizontal_extent("a\t🙂", &[0..6]), 9. + 36. + 16. + 32.);
     }
 
     #[test]

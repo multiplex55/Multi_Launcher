@@ -90,6 +90,50 @@ pub fn todo_links_usage_action() -> Action {
     usage_action(TODO_LINKS_USAGE, "todo links ")
 }
 
+/// Project the stock Add command without starting the legacy Todo watcher.
+pub fn todo_add_rows(query: &str) -> Option<Vec<Action>> {
+    let trimmed = query.trim();
+    if trimmed.eq_ignore_ascii_case("todo add") {
+        return Some(vec![todo_dialog_action(), usage_action(TODO_ADD_USAGE, "todo add ")]);
+    }
+    let rest = crate::common::strip_prefix_ci(trimmed, "todo add ")?;
+    let args: Vec<&str> = rest.trim().split_whitespace().collect();
+    let actions = match parse_args(&args, TODO_ADD_USAGE, |args| {
+        let mut priority: u8 = 0;
+        let mut tags: Vec<String> = Vec::new();
+        let mut words: Vec<String> = Vec::new();
+        let mut refs: Vec<EntityRef> = Vec::new();
+        for part in args {
+            if let Some(p) = part.strip_prefix("p=") {
+                if let Ok(n) = p.parse::<u8>() { priority = n; }
+            } else if let Some(r) = parse_entity_ref_token(part) {
+                refs.push(r);
+            } else if let Some(tag) = part.strip_prefix('#').or_else(|| part.strip_prefix('@')) {
+                if !tag.is_empty() { tags.push(tag.to_string()); }
+            } else {
+                words.push((*part).to_string());
+            }
+        }
+        let text = words.join(" ");
+        (!text.is_empty()).then_some((text, priority, tags, refs))
+    }) {
+        ParseArgsResult::Parsed((text, priority, tags, refs)) => {
+            let mut suffix = Vec::new();
+            if !tags.is_empty() { suffix.push(format!("Tag: {}", tags.join(", "))); }
+            if priority > 0 { suffix.push(format!("priority: {priority}")); }
+            if !refs.is_empty() { suffix.push(format!("links: {}", refs.len())); }
+            let label = if suffix.is_empty() { format!("Add todo {text}") }
+                else { format!("Add todo {text} {}", suffix.join("; ")) };
+            let payload = TodoAddActionPayload { text, priority, tags, refs };
+            encode_todo_add_action_payload(&payload).map_or_else(Vec::new, |encoded_payload| vec![Action {
+                label, desc: "Todo".into(), action: format!("todo:add:{encoded_payload}"), args: None,
+            }])
+        }
+        ParseArgsResult::Usage(usage) => vec![usage_action(&usage, "todo add ")],
+    };
+    Some(actions)
+}
+
 fn resolve_todo_matches<'a>(entries: &'a [TodoEntry], query: &str) -> Vec<&'a TodoEntry> {
     let q = query.trim();
     if q.is_empty() {
@@ -936,86 +980,7 @@ impl TodoPlugin {
             return vec![usage_action(TODO_CLEAR_USAGE, "todo clear")];
         }
 
-        if trimmed.eq_ignore_ascii_case("todo add") {
-            return vec![
-                todo_dialog_action(),
-                usage_action(TODO_ADD_USAGE, "todo add "),
-            ];
-        }
-
-        const ADD_PREFIX: &str = "todo add ";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, ADD_PREFIX) {
-            let rest = rest.trim();
-            let args: Vec<&str> = rest.split_whitespace().collect();
-            match parse_args(&args, TODO_ADD_USAGE, |args| {
-                let mut priority: u8 = 0;
-                let mut tags: Vec<String> = Vec::new();
-                let mut words: Vec<String> = Vec::new();
-                let mut refs: Vec<EntityRef> = Vec::new();
-                for part in args {
-                    if let Some(p) = part.strip_prefix("p=") {
-                        if let Ok(n) = p.parse::<u8>() {
-                            priority = n;
-                        }
-                    } else if let Some(r) = parse_entity_ref_token(part) {
-                        refs.push(r);
-                    } else if let Some(tag) = part.strip_prefix('#') {
-                        if !tag.is_empty() {
-                            tags.push(tag.to_string());
-                        }
-                    } else if let Some(tag) = part.strip_prefix('@') {
-                        // Keep `@tag` shorthand behavior for tags, while `@kind:id`
-                        // continues to be parsed as an entity reference above.
-                        if !tag.is_empty() {
-                            tags.push(tag.to_string());
-                        }
-                    } else {
-                        words.push((*part).to_string());
-                    }
-                }
-                let text = words.join(" ");
-                if text.is_empty() {
-                    return None;
-                }
-                Some((text, priority, tags, refs))
-            }) {
-                ParseArgsResult::Parsed((text, priority, tags, refs)) => {
-                    let mut label_suffix_parts: Vec<String> = Vec::new();
-                    if !tags.is_empty() {
-                        label_suffix_parts.push(format!("Tag: {}", tags.join(", ")));
-                    }
-                    if priority > 0 {
-                        label_suffix_parts.push(format!("priority: {priority}"));
-                    }
-                    if !refs.is_empty() {
-                        label_suffix_parts.push(format!("links: {}", refs.len()));
-                    }
-                    let label = if label_suffix_parts.is_empty() {
-                        format!("Add todo {text}")
-                    } else {
-                        format!("Add todo {text} {}", label_suffix_parts.join("; "))
-                    };
-                    let payload = TodoAddActionPayload {
-                        text,
-                        priority,
-                        tags,
-                        refs,
-                    };
-                    let Some(encoded_payload) = encode_todo_add_action_payload(&payload) else {
-                        return Vec::new();
-                    };
-                    return vec![Action {
-                        label,
-                        desc: "Todo".into(),
-                        action: format!("todo:add:{encoded_payload}"),
-                        args: None,
-                    }];
-                }
-                ParseArgsResult::Usage(usage) => {
-                    return vec![usage_action(&usage, "todo add ")];
-                }
-            }
-        }
+        if let Some(actions) = todo_add_rows(trimmed) { return actions; }
 
         const PSET_PREFIX: &str = "todo pset ";
         if let Some(rest) = crate::common::strip_prefix_ci(trimmed, PSET_PREFIX) {

@@ -207,7 +207,7 @@ impl RootWindow {
         for (index, action) in rows.iter().enumerate() {
             let checked = home_page.as_ref().and_then(|page| page.origin(index, action))
                 .filter(|origin| origin.folder_command().is_some() || origin.bookmark_command().is_some()
-                    || origin.note_source().is_some());
+                    || origin.note_source().is_some() || origin.static_copy_text().is_some());
             let supported = (config.mode != PluginHomeMode::Search
                 || (!self.plugin_membership_uncertain && !self.pending_search_save.pending_for(&name)))
                 && (checked.is_some() || tile_action(config.mode, &name, config.query_seed.as_deref(), action,
@@ -223,7 +223,12 @@ impl RootWindow {
                         || !origin.current(root, window, cx) { return; }
                     if let Some(checked) = checked.as_ref() {
                         if !checked.current(root, window, cx) || !origin.claim() { return; }
-                        if let Some(command) = checked.folder_command().cloned() {
+                        if let Some(text) = checked.static_copy_text().map(str::to_owned) {
+                            let source = checked.clone();
+                            let query = origin.seed.clone().unwrap_or_default();
+                            root.start_dashboard_query_copy(checked.action().clone(), text, query, checked.clone(),
+                                Arc::new(move || source.layout_current()), window, cx);
+                        } else if let Some(command) = checked.folder_command().cloned() {
                             root.start_dashboard_pinned_folder(command, checked.clone(), window, cx);
                         } else if let Some(command) = checked.bookmark_command().cloned() {
                             root.start_dashboard_pinned_bookmark(command, checked.clone(), window, cx);

@@ -234,8 +234,8 @@ impl Provider {
                 id,
             );
         let engine = match id {
-            "text_case" if enabled && matches!(cfg, Spec::QueryList(_)) => Engine::Static("text_case"),
-            "unit_convert" if enabled && matches!(cfg, Spec::QueryList(_)) => Engine::Static("unit_convert"),
+            "text_case" if enabled && matches!(cfg, Spec::QueryList(_) | Spec::Pinned(_) | Spec::Home { .. }) => Engine::Static("text_case"),
+            "unit_convert" if enabled && matches!(cfg, Spec::QueryList(_) | Spec::Pinned(_) | Spec::Home { .. }) => Engine::Static("unit_convert"),
             "calendar" if enabled && root.calendar_membership_enabled() => Engine::Calendar(
                 root.calendar_membership_epoch.clone(), root.calendar_membership_epoch.load(Ordering::Acquire)),
             "history" => Engine::History {
@@ -606,12 +606,20 @@ fn persisted_bookmarks_match(store: &str, page: &[BookmarkEntry]) -> bool {
 
 fn static_copy(action: &Action) -> Option<String> {
     if action.args.is_some() { return None; }
+    if let Some(text) = text_emoji_search::classify("text_case", action) {
+        return (!text.contains('\0')).then(|| text.to_owned());
+    }
     match multi_launcher::commands::parse_action(action).ok()? {
         multi_launcher::commands::Command::Clipboard(
             multi_launcher::commands::ClipboardCommand::SetText { text }
         ) if !text.contains('\0') && action.action.strip_prefix("clipboard:") == Some(text.as_str()) => Some(text),
         _ => None,
     }
+}
+
+fn static_copy_allowed(config: &Spec) -> bool {
+    matches!(config, Spec::QueryList(_) | Spec::Pinned(_) | Spec::Home { .. })
+        && config.click() == ClickBehavior::RunAction
 }
 
 fn direct_bookmark_source(page: &Arc<[BookmarkEntry]>, action: &Action) -> Option<RowSource> {
@@ -956,7 +964,8 @@ impl HomePage {
         provider: &str, generation: u64, epoch: u64, revision: u64) -> Option<Self>
     {
         let provider = match provider {
-            "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks", _ => return None,
+            "notes" => "notes", "folders" => "folders", "bookmarks" => "bookmarks",
+            "text_case" => "text_case", "unit_convert" => "unit_convert", _ => return None,
         };
         let spec = Arc::new(Spec::Home { plugin: config.plugin.clone(), provider,
             query: config.query_seed.clone()?, limit: config.limit });
@@ -1083,12 +1092,11 @@ impl Origin {
                 .is_some_and(|row| Arc::ptr_eq(row, &self.row))
     }
 
-    fn static_copy_text(&self) -> Option<&str> {
+    pub(in crate::gpui_frontend) fn static_copy_text(&self) -> Option<&str> {
         let RowSource::StaticCopy(text) = self.row.source.as_ref()? else { return None; };
         (self.published_row()
-            && matches!(self.scope.config.as_ref(), Spec::QueryList(_))
+            && static_copy_allowed(&self.scope.config)
             && matches!(self.publication.provider.engine, Engine::Static(_))
-            && self.scope.config.click() == ClickBehavior::RunAction
             && static_copy(self.action()).as_ref() == Some(text))
             .then_some(text.as_str())
     }
@@ -1682,7 +1690,7 @@ impl RootWindow {
                     let scope = origin.scope.clone();
                     let authority = origin.authority.clone();
                     let query = origin.scope.config.query().to_owned();
-                    self.start_dashboard_query_copy(origin.action().clone(), text, query, Arc::new(move ||
+                    self.start_dashboard_query_copy(origin.action().clone(), text, query, origin.clone(), Arc::new(move ||
                         authority.load(Ordering::Acquire) && scope.live()), window, cx);
                 } else if let Some(command) = origin.folder_command().cloned() {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
@@ -1745,6 +1753,19 @@ fn fill_query(action: &Action) -> CommandOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn pinned_static_copy_respects_click_mode() {
+        use multi_launcher::dashboard::widgets::{ClickBehavior, PinnedQueryResultsConfig};
+        let mut config = PinnedQueryResultsConfig { engine: "text_case".into(),
+            query: "case Hello".into(), ..Default::default() };
+        assert!(super::static_copy_allowed(&super::Spec::Pinned(config.clone())));
+        config.click_behavior = ClickBehavior::FillQuery;
+        assert!(!super::static_copy_allowed(&super::Spec::Pinned(config)));
+        let action = super::Action { label: "Hello".into(), desc: "Case".into(),
+            action: "clipboard:Hello".into(), args: None };
+        assert_eq!(super::static_copy(&action).as_deref(), Some("Hello"));
+        assert!(super::static_copy(&super::Action { args: Some("changed".into()), ..action }).is_none());
+    }
     #[test]
     fn plugin_home_scope_rejects_changed_configuration() {
         use multi_launcher::dashboard::widgets::{PluginHomeConfig, PluginHomeMode};

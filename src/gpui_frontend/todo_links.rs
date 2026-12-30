@@ -50,9 +50,9 @@ fn direct_rows(query: &str, todos: &[todo::TodoEntry]) -> Option<Vec<(String, Ac
             let link = parse_link_id(id).map_err(|_| ())?;
             if link.target_type != LinkTarget::Todo { return Err(()); }
             let mut catalog = LinkResolverCatalog::default();
-            // A duplicate ID cannot select a unique Todo. Offer the stock broken-link
-            // retry in that case, just as for a missing or unsupported target.
-            if todos.iter().filter(|todo| todo.id == link.target_id).take(2).count() == 1 {
+            // The Link catalog tracks existence. The destination query resolves
+            // duplicate IDs to its stock candidate guidance without editing a Todo.
+            if todos.iter().any(|todo| todo.id == link.target_id) {
                 catalog.add_target(EntityKey::new(LinkTarget::Todo, link.target_id));
             }
             Ok(project_link_search_actions(request, &catalog))
@@ -121,7 +121,7 @@ impl PartialEq for Receipt {
 
 impl Eq for Receipt {}
 
-fn destination(row: &Action, todos: &[todo::TodoEntry], notes: &[Note]) -> Option<Destination> {
+fn destination(row: &Action, notes: &[Note]) -> Option<Destination> {
     if row.args.is_some() { return None; }
     if let Some(query) = row.action.strip_prefix("query:") {
         // Missing, ambiguous and empty sources only offer stock query guidance.
@@ -137,8 +137,9 @@ fn destination(row: &Action, todos: &[todo::TodoEntry], notes: &[Note]) -> Optio
         }
         LinkTarget::Todo => {
             let query = format!("todo links id:{}", link.target_id);
-            (selector(&query) == Some((link.target_id.as_str(), "", ""))
-                && todos.iter().filter(|todo| todo.id == link.target_id).count() == 1)
+            // Missing and ambiguous IDs belong to the destination query's
+            // guidance. This handoff never opens or mutates a Todo directly.
+            (selector(&query) == Some((link.target_id.as_str(), "", "")))
                 .then_some(Destination::Set(query))
         }
         _ => None,
@@ -166,7 +167,7 @@ impl Request {
             let destination = if action.action == "query:link " && action.args.is_none() {
                 Destination::Set("link ".to_owned())
             } else {
-                destination(&action, &source.request.snapshot.entries, &[])?
+                destination(&action, &[])?
             };
             Some(Arc::new(Receipt { source: source.clone(), action, destination }))
         }).collect();
@@ -187,7 +188,7 @@ impl Request {
         let source = Arc::new(Source { request: self, version, direct: false });
         let routed_count = routed.len();
         let rows: Vec<_> = routed.into_iter().filter_map(|(_, action)| {
-            let destination = destination(&action, &source.request.snapshot.entries, &notes)?;
+            let destination = destination(&action, &notes)?;
             Some(Arc::new(Receipt { source: source.clone(), action, destination }))
         }).collect();
         let complete = rows.len() == routed_count;
@@ -400,7 +401,7 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn direct_todo_link_uses_stock_rows_and_only_hands_off_a_current_unique_id() {
+    fn direct_todo_link_uses_stock_rows_and_hands_off_query_guidance() {
         use multi_launcher::platform::app_data::AppDataRoot;
         let dir = tempfile::tempdir().unwrap();
         let root = AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
@@ -430,7 +431,10 @@ mod tests {
         assert!(!row.durable_current(|| false));
         let filtered = request("link link://todo/other%20task !kind:link").project_for_launcher().unwrap();
         assert!(filtered.rows.is_empty());
-        for id in ["missing", "duplicate", "other%20task#heading"] {
+        let duplicate = request("link link://todo/duplicate").project_for_launcher().unwrap();
+        assert!(matches!(&duplicate.rows[0].destination, Destination::Set(query) if query == "todo links id:duplicate"));
+        assert_eq!(duplicate.rows[0].action.action, "link:open:link://todo/duplicate");
+        for id in ["missing", "other%20task#heading"] {
             let retry = request(&format!("link link://todo/{id}")).project_for_launcher().unwrap();
             assert_eq!(retry.rows.len(), 1);
             assert_eq!(retry.rows[0].action.action, "query:link ");
@@ -500,6 +504,7 @@ mod tests {
                 {"kind":"todo","id":"other task","title":"Owned target"},
                 {"kind":"todo","id":"other task","title":"Owned target"},
                 {"kind":"todo","id":"duplicate"},
+                {"kind":"todo","id":"missing"},
                 {"kind":"event","id":"ignored"}
             ]},
             {"id":"other task","text":"Target","done":false},
@@ -522,10 +527,14 @@ mod tests {
         let before = project(query).unwrap();
         let targets: Vec<_> = before.rows.iter().filter(|row|
             matches!(row.destination, Destination::Set(_))).collect();
-        assert_eq!(targets.len(), 1);
-        let target = targets[0];
+        assert_eq!(targets.len(), 3);
+        let target = targets.iter().copied().find(|row| row.action.action.contains("other%20task")).unwrap();
         assert!(matches!(&target.destination, Destination::Set(query) if query == "todo links id:other task"));
         assert_eq!(target.action.action, "link:open:link://todo/other%20task?text=Owned%20target");
+        for id in ["duplicate", "missing"] {
+            let query = format!("todo links id:{id}");
+            assert!(targets.iter().any(|row| matches!(&row.destination, Destination::Set(target) if target == &query)));
+        }
         assert!(project("todo links id:legacy source !kind:links").unwrap().rows.is_empty());
         assert!(project("!kind:links todo links id:legacy source").unwrap().rows.is_empty());
         assert_eq!(project("kind:links todo links id:legacy source !id:unrelated").unwrap().rows.len(), before.rows.len());
@@ -546,9 +555,9 @@ mod tests {
         let note = links.iter().find(|row| row.action.starts_with("link:open:link://note/")).unwrap();
         assert_eq!(note.action, "link:open:link://note/anchor?text=Owned%20Anchor");
         assert!(note.label.contains("title=Cedar Alias"));
-        assert!(matches!(destination(note, &snapshot.entries, std::slice::from_ref(&linked)),
+        assert!(matches!(destination(note, std::slice::from_ref(&linked)),
             Some(Destination::Note(current)) if current.as_ref() == &linked));
-        assert!(destination(note, &snapshot.entries, &[]).is_none());
+        assert!(destination(note, &[]).is_none());
         let mut results = LauncherSearchResults::default();
         let row = LauncherSearchResult { action: target.action.clone(), origin: LauncherResultOrigin::TodoLink(target.clone()),
             display_label: None, hide_description: false };

@@ -34,7 +34,7 @@ impl RowMenuReceipt {
             && self.mount.is_current()
             && self.mount.matches(mount)
             && self.projection == projection
-            && row == Some(&self.row)
+            && row.is_some_and(|row| self.row.matches_current(row))
     }
 }
 
@@ -348,6 +348,7 @@ impl FileSearchView {
             Shortcut::FocusSearch | Shortcut::FocusRoot => return false,
         };
         let Some(row) = self.selected_receipt(cx.entity_id()) else { return false; };
+        if matches!(shortcut, Shortcut::Editor | Shortcut::Reveal) && !known_result_kind(row.kind) { return false; }
         if matches!(shortcut, Shortcut::CopyLine) && row.content_key.is_none() { return false; }
         self.retire_explorer();
         self.row_menu.serial = self.row_menu.serial.wrapping_add(1);
@@ -468,16 +469,17 @@ impl FileSearchView {
         };
         let inspection_file = self.eligible_inspection_receipt(&receipt.row, cx.entity_id());
         let directory = receipt.row.kind == FileKind::Directory;
+        let known_kind = known_result_kind(receipt.row.kind);
         let choices = [
             (
                 "Show all matches in this file",
                 Choice::AllMatches,
                 receipt.row.content_key.is_some(),
             ),
-            ("Open in configured editor", Choice::Editor, true),
-            ("Preview", Choice::Preview, true),
-            ("Open file or directory", Choice::Explorer, true),
-            ("Reveal in Explorer", Choice::Explorer, true),
+            ("Open in configured editor", Choice::Editor, known_kind),
+            ("Preview", Choice::Preview, known_kind),
+            ("Open file or directory", Choice::Explorer, known_kind),
+            ("Reveal in Explorer", Choice::Explorer, known_kind),
             (
                 "Inspect file users…",
                 Choice::FileUsers,
@@ -891,6 +893,34 @@ mod tests {
         ContentMatch, FileKind, FileSearchResultKey, PathIdentity, SearchId,
     };
     use std::path::Path;
+
+    #[::core::prelude::v1::test]
+    fn unavailable_metadata_preserves_literal_copy_and_rejects_stale_or_file_only_actions() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let row = SelectionReceipt {
+            owner: EntityId::from(5), search: SearchId(7), generation: 3,
+            selection_revision: 4, index: 1, path: "fixtures/Café 雪.txt".into(),
+            kind: FileKind::Other, content_key: None,
+        };
+        let menu = RowMenuReceipt {
+            serial: 8, mount: mount.clone(), projection: (3, 2, 0), row: row.clone(),
+            settings: Default::default(),
+        };
+        assert!(!super::known_result_kind(row.kind));
+        assert!(super::known_result_kind(FileKind::File));
+        assert!(super::known_result_kind(FileKind::Directory));
+        assert_eq!(CopyField::FullPath.payload(&row.path, None), Some(row.path.display().to_string()));
+        assert_eq!(CopyField::Filename.payload(&row.path, None).as_deref(), Some("Café 雪.txt"));
+        assert!(CopyField::MatchingLine.payload(&row.path, None).is_none());
+        assert!(menu.is_current(8, &mount, (3, 2, 0), Some(&row)));
+        let reselected = SelectionReceipt { selection_revision: 5, ..row.clone() };
+        let respelled = SelectionReceipt { path: "fixtures/./Café 雪.txt".into(), ..row.clone() };
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&reselected)));
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&respelled)));
+        owner.retire();
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&row)));
+    }
 
     #[test]
     fn file_search_containing_directory_uses_literal_parent_and_exact_menu() {

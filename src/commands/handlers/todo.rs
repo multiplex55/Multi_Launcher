@@ -1,6 +1,6 @@
 use super::headless_gui::{favorite_log, is_external_favorite};
 use crate::commands::{
-    CommandError, CommandInvocation, CommandOutcome, HeadlessCommandHost, HistoryPolicy,
+    Command, CommandError, CommandInvocation, CommandOutcome, HeadlessCommandHost, HistoryPolicy,
     PendingQueryPolicy, QueryPolicy, ToastPolicy, TodoCommand, TodoCommandHost,
     TodoCompatibilityKind, VisibilityPolicy,
 };
@@ -19,6 +19,27 @@ pub fn checked_todo_done_outcome(invocation: &CommandInvocation, current_query: 
     let mut outcome = CommandOutcome { history: HistoryPolicy::Record, toasts: vec![ToastPolicy::Launched(invocation.original_action.label.clone())], favorite_log: favorite_log(invocation), ..CommandOutcome::default() };
     apply_done_outcome(&mut outcome, invocation, current_query);
     outcome
+}
+
+/// Apply the stock Add policy after a checked write, without executing it again.
+pub(crate) fn checked_todo_add_outcome(
+    invocation: &CommandInvocation, preserve_command: bool,
+    preferences: super::super::LauncherRunPreferences, result: anyhow::Result<()>,
+) -> Result<CommandOutcome, CommandError> {
+    let Command::Todo(TodoCommand::Add { toast_text, .. }) = &invocation.command else {
+        return Err(CommandError::new("launcher", "Invalid checked Todo Add command"));
+    };
+    let mut outcome = super::headless_gui::handle_checked_headless_effect(
+        super::super::LauncherRunPreferences { clear_query_after_run: false, hide_after_run: false, refocus: false },
+        invocation, result,
+    )?;
+    outcome.query = QueryPolicy::Set(if preserve_command { "todo add ".into() } else { String::new() });
+    outcome.search = true;
+    outcome.invalidate_results = true;
+    outcome.focus = true;
+    outcome.toasts.push(ToastPolicy::Success(format!("Added todo {toast_text}")));
+    if preferences.hide_after_run { outcome.visibility = VisibilityPolicy::Hide; }
+    Ok(outcome)
 }
 
 pub(crate) fn handle_todo<H>(
@@ -270,6 +291,25 @@ mod tests {
             query_override: None,
             source: ActivationSource::Enter,
         }
+    }
+
+    #[test]
+    fn checked_add_settles_once_with_stock_policy_and_failure() {
+        use crate::commands::LauncherRunPreferences;
+        let action = crate::plugins::todo::todo_add_rows("todo add Parity Draft p=high #demo @note:alpha")
+            .unwrap().remove(0);
+        let command = crate::commands::parse_action(&action).unwrap();
+        let invocation = CommandInvocation { command: command.clone(), original_action: action, query_override: None, source: ActivationSource::Enter };
+        let Command::Todo(command) = command else { panic!("expected Todo Add"); };
+        let mut host = Host { preserve: true, clear: true, hide: true, refocus: true, ..Host::default() };
+        let expected = handle_todo(&mut host, &command, &invocation).unwrap();
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+        let actual = checked_todo_add_outcome(&invocation, true, preferences, Ok(())).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(host.executed, 1);
+        assert!(checked_todo_add_outcome(&invocation, true, preferences, Err(anyhow::anyhow!("stale"))).is_err());
+        let forged = CommandInvocation { command: Command::Todo(TodoCommand::View), ..invocation };
+        assert!(checked_todo_add_outcome(&forged, true, preferences, Ok(())).is_err());
     }
 
     #[test]

@@ -34,6 +34,19 @@ pub fn normalize_outcome_for_root_policy(
 }
 
 impl CommandBus {
+    /// Settle a checked Todo Add without executing its write again.
+    pub fn complete_checked_todo_add(
+        &self, command: super::TodoCommand, action: &Action, source: ActivationSource,
+        preserve_command: bool, preferences: LauncherRunPreferences, result: anyhow::Result<()>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if !matches!(command, super::TodoCommand::Add { .. })
+            || super::parse_action(action).ok() != Some(Command::Todo(command.clone())) {
+            return Err(CommandError::new("launcher", "Invalid checked Todo Add"));
+        }
+        let invocation = CommandInvocation { command: Command::Todo(command), original_action: action.clone(), query_override: None, source };
+        super::handlers::checked_todo_add_outcome(&invocation, preserve_command, preferences, result)
+    }
+
     /// Complete a restore admitted by the Dashboard's exact saved layout receipt.
     pub fn complete_checked_dashboard_layout(
         &self, receipt: &crate::plugins::layout::LayoutCommandReceipt, action: &Action,

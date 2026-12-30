@@ -601,15 +601,41 @@ impl CheckedTodoOwner {
         priority: u8,
         current: impl Fn() -> bool,
     ) -> anyhow::Result<()> {
+        self.append_inner(None, text, parse_tags(tags), priority, Vec::new(), current)
+    }
+
+    /// Append the exact typed Search payload against the reviewed snapshot.
+    pub fn append_checked(
+        &self,
+        snapshot: &Arc<CheckedTodoSnapshot>,
+        payload: &TodoAddActionPayload,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        self.append_inner(Some(snapshot), payload.text.clone(), payload.tags.clone(),
+            payload.priority, payload.refs.clone(), current)
+    }
+
+    fn append_inner(
+        &self,
+        snapshot: Option<&Arc<CheckedTodoSnapshot>>,
+        text: String,
+        tags: Vec<String>,
+        priority: u8,
+        refs: Vec<EntityRef>,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
         let _mutation = self.begin_mutation();
         let _operation = self.operation_gate.lock()
             .map_err(|_| anyhow::anyhow!("Todo operation unavailable"))?;
         let _permit = crate::common::repair_watch::require_path_read(&self.path)?;
         let _transaction = todo_transaction_guard();
-        let valid = || self.active.load(Ordering::Acquire) && current();
+        let valid = || self.active.load(Ordering::Acquire) && current()
+            && snapshot.is_none_or(|snapshot| snapshot.actionable && Arc::ptr_eq(&self.snapshot(), snapshot));
         anyhow::ensure!(valid(), "Todo creation is no longer current");
         anyhow::ensure!(!text.trim().is_empty(), "New Todo cannot be blank");
         let source = self.read_source()?;
+        anyhow::ensure!(snapshot.is_none_or(|snapshot| source.as_ref() == snapshot.source.as_deref()),
+            "Todo file changed; choose the current result again.");
         let mut raw: Vec<Box<RawValue>> = match source.as_deref() {
             Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => serde_json::from_slice(bytes)?,
             _ => Vec::new(),
@@ -618,7 +644,7 @@ impl CheckedTodoOwner {
         let mut entries: Vec<TodoEntry> = raw.iter()
             .map(|row| serde_json::from_str(row.get()))
             .collect::<Result<_, _>>()?;
-        let entry = new_todo_entry(text, priority, parse_tags(tags), Vec::new());
+        let entry = new_todo_entry(text, priority, tags, refs);
         raw.push(RawValue::from_string(serde_json::to_string(&entry)?)?);
         entries.push(entry);
         let bytes = serde_json::to_vec_pretty(&raw)?;
@@ -1123,6 +1149,39 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn checked_typed_add_preserves_refs_and_rejects_stale_or_revoked_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TODO_FILE);
+        let original = br#"[{"id":"a","text":"Existing","done":false,"opaque":{"keep":7}}]"#;
+        std::fs::write(&path, original).unwrap();
+        let owner = fixture(path.clone());
+        owner.refresh();
+        let snapshot = owner.snapshot();
+        let payload = TodoAddActionPayload {
+            text: "Parity Draft".into(), priority: 5, tags: vec!["demo".into()],
+            refs: vec![EntityRef::new(EntityKind::Note, "note-a", None),
+                EntityRef::new(EntityKind::Todo, "todo-b", None), EntityRef::new(EntityKind::Event, "event-c", None)],
+        };
+        assert!(owner.append_checked(&snapshot, &payload, || false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let changed = br#"[{"id":"external","text":"External","done":false}]"#;
+        std::fs::write(&path, changed).unwrap();
+        assert!(owner.append_checked(&snapshot, &payload, || true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        std::fs::write(&path, original).unwrap();
+        owner.append_checked(&snapshot, &payload, || true).unwrap();
+        let next = owner.snapshot();
+        let added = &next.entries[1];
+        assert_eq!(added.text, payload.text);
+        assert_eq!(added.priority, payload.priority);
+        assert_eq!(added.tags, payload.tags);
+        assert_eq!(added.entity_refs, payload.refs);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"opaque\""));
+        assert!(owner.append_checked(&snapshot, &payload, || true).is_err());
+        assert_eq!(owner.snapshot().entries.len(), 2);
     }
 
     #[test]

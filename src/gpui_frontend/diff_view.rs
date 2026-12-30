@@ -51,6 +51,7 @@ mod comparison_actions;
 mod text_rules;
 mod edit;
 mod text_controls;
+mod text_surface;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Diff;
 
@@ -377,6 +378,8 @@ struct Comparison {
     settings: DiffConfigV1,
     viewport: text_rows::Viewport,
     projection: std::cell::RefCell<Option<(ProjectionKey, Rc<Vec<usize>>)>>,
+    drag_selection: Option<(TextNavigationTarget, DiffSide)>,
+    split_drag: Option<TextNavigationTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,6 +423,7 @@ impl Comparison {
     }
 
     fn retain_view_options(&self, refreshed: &mut TextViewModel) {
+        refreshed.splitter = self.model.splitter;
         refreshed.wrap = self.model.wrap;
         refreshed.scroll.wrapped = refreshed.wrap;
         refreshed.scroll.set_sync(self.model.scroll.sync_vertical, self.model.scroll.sync_horizontal);
@@ -498,6 +502,8 @@ impl Comparison {
             viewport: text_rows::Viewport::default(),
             watch: None,
             projection: Default::default(),
+            drag_selection: None,
+            split_drag: None,
         }
     }
 }
@@ -1358,6 +1364,7 @@ pub(super) struct DiffView {
     path_picker: Option<PathPickerRequest>,
     export: export::State,
     save: save::State,
+    input_read: comparison_actions::InputRead,
     discard: Option<discard::Decision>,
     path_picker_attempt: u64,
     path_draft_revision: u64,
@@ -1371,6 +1378,8 @@ pub(super) struct DiffView {
     watching_files: bool,
     folder_rules: Option<folder_rules::Editor>,
     text_rules: Option<text_rules::Editor>,
+    edit_inputs: Option<comparison_actions::InputEditor>,
+    drag_activation: Option<Subscription>,
     folder_operations: folder::Operations,
     watching_folders: bool,
     error: Option<String>,
@@ -1443,6 +1452,11 @@ impl DiffView {
     }
 
     fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_activation = None;
+        for comparison in self.comparisons.values_mut() {
+            comparison.drag_selection = None;
+            comparison.split_drag = None;
+        }
         let owns_provisional = self.rehosting && self.provisional_open.as_ref()
             .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.receipt));
         let texts = self.inputs.each_ref().map(|input| input.read(cx).value().to_string());
@@ -1486,6 +1500,7 @@ impl DiffView {
             || self.folder_filters_composing(cx)
             || self.folder_rules.is_some()
             || self.text_rules.is_some()
+            || self.edit_inputs.is_some()
     }
 
     fn transfer_ready(&self, cx: &App) -> bool {
@@ -1548,7 +1563,7 @@ impl DiffView {
     }
 
     pub(super) fn picker_pending(&self) -> bool {
-        self.path_picker.is_some() || self.export.pending() || self.save.pending()
+        self.path_picker.is_some() || self.export.pending() || self.save.pending() || self.input_read.pending()
     }
 
     fn new(
@@ -1589,6 +1604,7 @@ impl DiffView {
             path_picker: None,
             export: export::State::default(),
             save: save::State::default(),
+            input_read: Default::default(),
             discard: None,
             path_picker_attempt: 0,
             path_draft_revision: 0,
@@ -1602,6 +1618,8 @@ impl DiffView {
             watching_files: false,
             folder_rules: None,
             text_rules: None,
+            edit_inputs: None,
+            drag_activation: None,
             folder_operations: Default::default(),
             watching_folders: false,
             error: None,
@@ -1729,13 +1747,18 @@ impl DiffView {
     fn compare(&mut self, cx: &mut Context<Self>) {
         if self.binary_busy() { return; }
         if self.dirty() { return; }
-        if self.running.get() || self.picker_pending() || folder::mutation_active() {
+        if self.running.get() || self.picker_pending() || self.text_rules.is_some()
+            || self.edit_inputs.is_some() || folder::mutation_active() {
             return;
         }
         let [left, right] = self
             .inputs
             .each_ref()
             .map(|input| input.read(cx).value().to_string());
+        self.compare_memory_pair(left, right, cx);
+    }
+
+    fn compare_memory_pair(&mut self, left: String, right: String, cx: &mut Context<Self>) {
         let settings = self.workspace.settings.clone();
         let (id, model) = match self.workspace.open_memory_text(left, right) {
             Ok(comparison) => comparison,
@@ -1798,7 +1821,7 @@ impl DiffView {
         let Some(left) = payload.left else {
             return;
         };
-        if self.binary_busy() || self.dirty() || self.text_rules.is_some() || self.save.pending() || (self.running.get() && self.path_request.is_none()) {
+        if self.binary_busy() || self.dirty() || self.text_rules.is_some() || self.edit_inputs.is_some() || self.input_read.pending() || self.save.pending() || (self.running.get() && self.path_request.is_none()) {
             return;
         }
         self.retire_folder_confirmation();
@@ -1806,6 +1829,7 @@ impl DiffView {
         self.path_picker = None;
         self.export.retire();
         self.save.retire();
+        self.input_read.retire();
         self.path_draft_revision = self.path_draft_revision.wrapping_add(1);
         self.folder_rules = None;
         let compare = payload.right.is_some();
@@ -1824,7 +1848,7 @@ impl DiffView {
     }
 
     fn compare_files(&mut self, cx: &mut Context<Self>) {
-        if self.dirty() || self.binary_busy() { return; }
+        if self.dirty() || self.binary_busy() || self.text_rules.is_some() || self.edit_inputs.is_some() { return; }
         if self.running.get() || self.picker_pending() {
             self.error = Some(
                 "Wait for the previous comparison to finish, then compare these paths.".into(),
@@ -1852,7 +1876,7 @@ impl DiffView {
     }
 
     fn start_paths(&mut self, target: PathTarget, cx: &mut Context<Self>) {
-        if self.picker_pending() || self.binary_busy() { return; }
+        if self.picker_pending() || self.binary_busy() || self.text_rules.is_some() || self.edit_inputs.is_some() { return; }
         if folder::mutation_active() {
             self.error = Some("Wait for the folder operation to finish.".into());
             cx.notify();
@@ -2189,7 +2213,7 @@ impl DiffView {
 
     fn poll_file_changes(&mut self, cx: &mut Context<Self>) {
         if self.binary_busy() { return; }
-        if !self.open || self.rehosting || self.text_rules.is_some() || self.picker_pending() || folder::mutation_active() { return; }
+        if !self.open || self.rehosting || self.text_rules.is_some() || self.edit_inputs.is_some() || self.picker_pending() || folder::mutation_active() { return; }
         let id = self.workspace.current_view.id;
         let Some(watched) = self.file_watches.get_mut(&id) else {
             return;
@@ -2338,7 +2362,7 @@ impl DiffView {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.binary_busy() { return; }
-        if self.dirty() || self.workspace.navigation_stack.is_empty() || self.picker_pending()
+        if self.dirty() || self.text_rules.is_some() || self.edit_inputs.is_some() || self.workspace.navigation_stack.is_empty() || self.picker_pending()
             || folder::mutation_active() || (self.running.get() && self.path_request.is_none()) {
             return;
         }
@@ -2347,6 +2371,7 @@ impl DiffView {
 
     fn leave_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.text_rules = None;
+        self.edit_inputs = None;
         self.retire_folder_confirmation();
         self.cancel_paths();
         self.folder_rules = None;
@@ -2381,7 +2406,7 @@ impl DiffView {
     }
 
     fn text_navigation_target(&self) -> Option<TextNavigationTarget> {
-        if self.rehosting || self.folder_rules.is_some() || self.text_rules.is_some() || self.running.get()
+        if self.rehosting || self.folder_rules.is_some() || self.text_rules.is_some() || self.edit_inputs.is_some() || self.running.get()
             || self.pending.is_some() || self.path_request.is_some() || self.picker_pending()
             || !matches!(&self.workspace.current_view.view, DomainView::TextCompare(_))
         {
@@ -2454,7 +2479,7 @@ impl DiffView {
         };
         let rows = comparison.viewport.rows(
             id, comparison.projected_rows(), model.wrap, model.scroll.sync_vertical,
-            comparison.settings.pane_split, self.mount, cx,
+            model.splitter, comparison.control_target(id), self.mount, cx,
         );
         let sources = match &self.workspace.current_view.view {
             DomainView::TextCompare(state) if state.origin == TextCompareOrigin::FileBacked => {
@@ -2485,8 +2510,14 @@ impl DiffView {
                 .children(sources)
                 .children(self.render_text_find(cx))
                 .child(Label::new(summary))
-                .children(model.annotation_notice.clone().map(Label::new))
-                .children(model.projection_notice.clone().map(Label::new))
+                .children(self.render_text_surface_status(id, cx))
+                .children(model.annotation_notice.clone().map(|notice| {
+                    Label::new(notice).id("diff-text-annotation-notice")
+                }))
+                .children(model.projection_notice.clone().map(|notice| {
+                    Label::new(notice).id("diff-text-projection-notice")
+                }))
+                .children(self.render_text_overview(id, cx))
                 .child(rows)
                 .children(self.render_text_details(id, cx))
                 .into_any_element(),
@@ -2499,7 +2530,11 @@ impl Render for DiffView {
         let mount = self.mount;
         let target = self.text_navigation_target();
         let control_target = self.text_control_target();
-        let content = if self.text_rules.is_some() {
+        let content = if self.folder_transfer_blocked() {
+            folder::render_operation_review(self, cx)
+        } else if self.edit_inputs.is_some() {
+            self.render_edit_inputs(cx)
+        } else if self.text_rules.is_some() {
             text_rules::render(self, cx)
         } else if self.folder_rules.is_some() {
             folder_rules::render(self, cx)
@@ -2515,8 +2550,12 @@ impl Render for DiffView {
             .track_focus(&self.focus)
             .key_context("DiffPane")
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if view.text_rules.is_some() { return; }
+                if view.folder_transfer_blocked() || view.text_rules.is_some() || view.edit_inputs.is_some() { return; }
                 if view.handle_text_edit_key(mount, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if view.handle_text_surface_key(mount, event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -2882,6 +2921,9 @@ impl HostedUtility for DiffView {
         self.path_picker = None;
         self.export.retire();
         self.save.retire();
+        self.input_read.retire();
+        self.edit_inputs = None;
+        self.drag_activation = None;
         cx.notify();
     }
     fn pinned(_: &RootWindow) -> bool { false }
@@ -3180,6 +3222,9 @@ impl RootWindow {
                 view.path_picker = None;
                 view.export.retire();
                 view.save.retire();
+                view.input_read.retire();
+                view.edit_inputs = None;
+                view.drag_activation = None;
                 cx.notify();
             });
         }
@@ -3205,16 +3250,23 @@ impl RootWindow {
         {
             return false;
         }
-        let action = diff_escape_action(held, view.folder_rules.is_some() || view.text_rules.is_some(),
+        let review = view.folder_review();
+        let action = diff_escape_action(held, view.folder_rules.is_some() || view.text_rules.is_some() || view.edit_inputs.is_some(),
             self.restart_admission.is_fenced() || view.close_blocked(cx), view.popout);
         if !held {
             self.pane_escape_latched = true;
             match action {
-                DiffEscape::Consume => {}
+                DiffEscape::Consume => {
+                    if let Some(review) = review && let Some(view) = self.diff_view.as_ref() {
+                        view.update(cx, |view, cx| view.cancel_folder_review(review, window, cx));
+                    }
+                }
                 DiffEscape::CancelRules => {
                     if let Some(view) = self.diff_view.as_ref() {
                         view.update(cx, |view, cx| {
-                            if view.text_rules.is_some() {
+                            if view.edit_inputs.is_some() {
+                                view.cancel_edit_inputs(window, cx);
+                            } else if view.text_rules.is_some() {
                                 view.cancel_text_rules(window, cx);
                             } else {
                                 view.cancel_folder_rules(window, cx);

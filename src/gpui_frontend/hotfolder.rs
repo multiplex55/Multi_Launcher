@@ -663,6 +663,7 @@ pub(super) struct HotFolderView {
     preview: Option<HotFolderEnablePreview>,
     paused: bool,
     report: Option<history::RuntimeReport>,
+    show_full_paths: bool,
     snapshot: Option<HotFolderRulesSnapshot>,
     editor: Option<Editor>,
     delete_confirmation: Option<DeleteConfirmation>,
@@ -729,6 +730,7 @@ impl HotFolderView {
             preview: None,
             paused: false,
             report: None,
+            show_full_paths: false,
             snapshot: None,
             editor: None,
             delete_confirmation: None,
@@ -1760,6 +1762,8 @@ impl RootWindow {
         if let Some(view) = &self.hotfolder_view {
             view.update(cx, |view, cx| {
                 view.generation = view.generation.wrapping_add(1);
+                view.show_full_paths = false;
+                view.report = None;
                 cx.notify();
             });
         }
@@ -1966,6 +1970,7 @@ impl RootWindow {
         let mount = if let Some(view) = &self.hotfolder_view {
             view.update(cx, |view, cx| {
                 if !view.open {
+                    view.show_full_paths = false;
                     let next = view.mount.generation.wrapping_add(1).max(1);
                     view.mount = MountIdentity {
                         generation: next,
@@ -2015,6 +2020,8 @@ impl RootWindow {
             }
             view.update(cx, |view, cx| {
                 view.open = false;
+                view.show_full_paths = false;
+                view.report = None;
                 cx.notify();
             });
         }
@@ -2668,7 +2675,7 @@ mod tests {
                 open: true, mount: MountIdentity { generation: 1, session_epoch: 1 },
                 resize_focus: cx.focus_handle(), focus: cx.focus_handle(), root: WeakEntity::new_invalid(),
                 admission: Arc::new(RestartAdmission::default()), runtime: test_runtime,
-                preview: None, paused: false, report: None, snapshot: None, editor: Some(editor),
+                preview: None, paused: false, report: None, show_full_paths: false, snapshot: None, editor: Some(editor),
                 delete_confirmation: None, clear_confirmation: None, last_deleted: None, notice: None, generation: 0, pending: None,
                 macro_picker: None,
                 launcher_picker: None,

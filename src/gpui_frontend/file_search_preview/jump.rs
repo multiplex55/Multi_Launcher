@@ -13,9 +13,9 @@ struct Scope {
     popup: bool,
     request: Option<u64>,
     text: bool,
-    line: usize,
     column: usize,
     scroll: Point<Pixels>,
+    rows_scroll: Point<Pixels>,
     outer_scroll: Point<Pixels>,
 }
 
@@ -180,9 +180,9 @@ impl FileSearchPreview {
             popup: self.popup,
             request: self.state.current_request_id,
             text: matches!(&self.state.state, PreviewLoadingState::Loaded { preview, .. } if !preview.lines.is_empty()),
-            line: self.line_offset,
             column: self.column_offset,
             scroll: self.scroll.offset(),
+            rows_scroll: self.lines_scroll.0.borrow().base_handle.offset(),
             outer_scroll: self.outer_scroll.offset(),
         })
     }

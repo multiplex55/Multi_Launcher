@@ -182,6 +182,32 @@ pub(super) struct Operations {
     feedback: Option<String>,
 }
 
+// Planning and confirmation can share an operation ID. A delayed button
+// from one phase must never cancel the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Review {
+    Checking(u64),
+    Confirm(u64),
+}
+
+impl Operations {
+    fn review(&self) -> Option<Review> {
+        self.planning.map(Review::Checking)
+            .or_else(|| self.preview.as_ref().map(|preview| Review::Confirm(preview.id)))
+    }
+
+    fn cancel_review(&mut self, expected: Review) -> bool {
+        if self.review() != Some(expected) {
+            return false;
+        }
+        match expected {
+            Review::Checking(_) => self.planning = None,
+            Review::Confirm(_) => self.preview = None,
+        }
+        true
+    }
+}
+
 fn report_summary(report: &ExecutionReport) -> String {
     let mut completed = 0;
     let mut failed = 0;
@@ -229,6 +255,27 @@ impl DiffView {
     pub(super) fn retire_folder_confirmation(&mut self) {
         self.folder_operations.planning = None;
         self.folder_operations.preview = None;
+    }
+
+    pub(super) fn folder_review(&self) -> Option<Review> {
+        self.folder_operations.review()
+    }
+
+    pub(super) fn cancel_folder_review(
+        &mut self,
+        expected: Review,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.folder_operations.cancel_review(expected) {
+            return;
+        }
+        if let Some(folder) = self.folders.get(&self.current_view_id()) {
+            folder.table_focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn operation_host(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OperationHost> {
@@ -311,7 +358,7 @@ impl DiffView {
     ) {
         if self.running.get()
             || mutation_active()
-            || self.folder_operations.planning.is_some()
+            || self.folder_transfer_blocked()
             || self.workspace.current_view.id != id
         {
             return;
@@ -361,6 +408,9 @@ impl DiffView {
         self.folder_operations.preview = None;
         self.folder_operations.planning = Some(operation_id);
         self.folder_operations.feedback = None;
+        // Keep keyboard ownership on the persistent pane while its folder
+        // controls are replaced with the operation review.
+        self.focus.focus(window, cx);
         let expected_roots = roots.clone();
         let expected_paths = paths.clone();
         let expected_dirty = dirty.clone();
@@ -490,9 +540,12 @@ impl DiffView {
             cx.notify();
             return;
         }
-        let id = preview.id;
+        // A delayed cancellation from the initial planning screen must not
+        // cancel this second check. The plan keeps its original execution ID.
+        let id = next_operation_id();
         let host_window = preview.host.window.clone();
         self.folder_operations.planning = Some(id);
+        self.focus.focus(window, cx);
         let roots = preview.roots.clone();
         let task = cx
             .background_executor()
@@ -869,6 +922,25 @@ mod tests {
     }
 
     #[test]
+    fn review_cancellation_requires_the_same_phase_and_operation() {
+        use super::{Operations, Review};
+        let mut operations = Operations { planning: Some(12), ..Default::default() };
+        assert!(!operations.cancel_review(Review::Checking(11)));
+        assert!(!operations.cancel_review(Review::Confirm(12)));
+        assert_eq!(operations.review(), Some(Review::Checking(12)));
+        assert!(operations.cancel_review(Review::Checking(12)));
+        assert_eq!(operations.review(), None);
+        assert!(!operations.cancel_review(Review::Checking(12)));
+        let first = super::next_operation_id();
+        let recheck = super::next_operation_id();
+        operations.planning = Some(recheck);
+        assert!(!operations.cancel_review(Review::Checking(first)));
+        assert!(!operations.cancel_review(Review::Confirm(first)));
+        assert_eq!(operations.review(), Some(Review::Checking(recheck)));
+        assert!(operations.cancel_review(Review::Checking(recheck)));
+    }
+
+    #[test]
     fn hosted_confirmation_rejects_a_retired_owner_and_cannot_be_replayed() {
         use super::*;
         let fixture = tempfile::tempdir().unwrap();
@@ -962,6 +1034,33 @@ mod tests {
                     blocked: false,
                     plan: Plan::Copy(plan),
                 });
+                assert!(!view.folder_operations.cancel_review(Review::Checking(42)));
+                assert!(!view.folder_operations.cancel_review(Review::Confirm(41)));
+                cx.notify();
+            })
+            .unwrap();
+        #[cfg(debug_assertions)]
+        {
+            // Test the real pane, including the space taken by its surrounding
+            // controls. The review must not inherit the main toolbar's height.
+            let mut visual = gpui_test::VisualTestContext::from_window(handle.into(), &app);
+            for (width, height) in [(880., 610.), (440., 350.)] {
+                visual.simulate_resize(size(px(width), px(height)));
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                let viewport = visual.update(|window, _| window.viewport_size());
+                let details = visual.debug_bounds("diff-folder-operation-details").unwrap();
+                assert!(details.size.height > px(0.));
+                for name in ["diff-folder-execute", "diff-folder-cancel-preview"] {
+                    let button = visual.debug_bounds(name).unwrap();
+                    assert!(button.size.height > px(0.) && button.size.width > px(0.));
+                    assert!(button.origin.y >= details.origin.y + details.size.height);
+                    assert!(button.origin.y + button.size.height <= viewport.height);
+                    assert!(button.origin.x >= px(0.) && button.origin.x + button.size.width <= viewport.width);
+                }
+            }
+        }
+        handle
+            .update(&mut app, |view, window, cx| {
                 view.execute_folder_operation(41, window, cx);
                 assert!(view.folder_operations.preview.is_some());
                 view.execute_folder_operation(42, window, cx);
@@ -1747,7 +1846,9 @@ pub(super) fn render(
             if view.callback_current(mount, window, cx) { view.folder_selection_key(id, event, window, cx); }
         }))
         .child(render_controls(view, presentation, state, id, cx))
-        .child(render_operation_preview(view, id, cx))
+        .children(view.folder_operations.feedback.as_ref().map(|feedback| {
+            Label::new(feedback.clone()).id("diff-folder-operation-feedback")
+        }))
         .when(presentation.rows.is_empty(), |panel| {
             panel.child(Label::new("No matching entries."))
         })
@@ -2052,34 +2153,40 @@ fn render_operation_actions(
         .into_any_element()
 }
 
-fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) -> AnyElement {
+/// The review owns the available pane height. Only its details scroll, so
+/// neither the normal comparison toolbar nor a long plan can hide the footer.
+#[inline(never)]
+pub(super) fn render_operation_review(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
     let mount = view.mount;
-    let mut panel = div().flex().flex_col().gap_1();
+    let panel = div()
+        .id("diff-folder-review")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .gap_2();
     if let Some(planning) = view.folder_operations.planning {
-        panel = panel.child(Label::new("Checking folder operation…")).child(
+        return panel.child(Label::new("Checking folder operation…")).child(
             Button::new("diff-folder-cancel-planning")
                 .label("Cancel")
                 .small()
+                .tab_stop(true)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !view.callback_current(mount, window, cx) { return; }
-                    if view.folder_operations.planning == Some(planning) {
-                        view.folder_operations.planning = None;
-                        cx.notify();
-                    }
+                    view.cancel_folder_review(Review::Checking(planning), window, cx);
                 })),
-        );
-    }
-    if let Some(feedback) = &view.folder_operations.feedback {
-        panel = panel.child(Label::new(feedback.clone()).id("diff-folder-operation-feedback"));
+        ).into_any_element();
     }
     if let Some(active) = &view.folder_operations.active {
         let operation_id = active.id;
-        panel = panel
+        return panel
             .child(Label::new("Folder operation in progress"))
             .child(
                 Button::new("diff-folder-cancel-operation")
                     .label("Cancel operation")
                     .small()
+                    .tab_stop(true)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !view.callback_current(mount, window, cx) { return; }
                         if let Some(active) = view
@@ -2092,13 +2199,12 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                             handle.cancel();
                         }
                     })),
-            );
+            ).into_any_element();
     }
     let Some(preview) = view
         .folder_operations
         .preview
         .as_ref()
-        .filter(|p| p.view_id == id)
     else {
         return panel.into_any_element();
     };
@@ -2147,15 +2253,16 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                 CopyDirection::LeftToRight => "left to right",
                 CopyDirection::RightToLeft => "right to left",
             };
-            format!(
-                "Confirm copy {direction} · Files {} · Overwrites {} · Directories {} · Conflicts {} · Skipped {} · Errors {}",
+            details.insert(0, format!(
+                "Files {} · Overwrites {} · Directories {} · Conflicts {} · Skipped {} · Errors {}",
                 plan.totals.files_copied,
                 plan.totals.overwrites,
                 plan.totals.directories_created,
                 plan.totals.conflicts,
                 plan.totals.skips,
                 plan.totals.errors
-            )
+            ));
+            format!("Confirm copy {direction}")
         }
         Plan::Delete(plan) => {
             for item in &plan.items {
@@ -2171,12 +2278,12 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                     error.message
                 ));
             }
-            format!(
-                "Confirm delete {} · Paths {} · Errors {}",
-                plan.side,
+            details.insert(0, format!(
+                "Paths {} · Errors {}",
                 plan.items.len(),
                 plan.errors.len()
-            )
+            ));
+            format!("Confirm delete {}", plan.side)
         }
     };
     let blocked = preview.blocked;
@@ -2197,20 +2304,28 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
     }
     let operation_id = preview.id;
     panel
-        .child(Label::new(heading))
+        .child(div().flex_shrink_0().child(Label::new(heading)))
         .child(
             div()
                 .id("diff-folder-operation-details")
+                .debug_selector(|| "diff-folder-operation-details".into())
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
                 .overflow_y_scroll()
-                .max_h(px(160.0))
-                .children(details.into_iter().map(Label::new)),
+                .overflow_x_scroll()
+                .children(details.into_iter().enumerate().map(|(index, detail)| {
+                    Label::new(detail).id(("diff-folder-operation-detail", index))
+                })),
         )
         .child(
             div()
                 .flex()
+                .flex_shrink_0()
                 .gap_1()
                 .child(
                     Button::new("diff-folder-execute")
+                        .debug_selector(|| "diff-folder-execute".into())
                         .label("Execute")
                         .small()
                         .tab_stop(true)
@@ -2226,20 +2341,13 @@ fn render_operation_preview(view: &DiffView, id: u64, cx: &Context<DiffView>) ->
                 )
                 .child(
                     Button::new("diff-folder-cancel-preview")
+                        .debug_selector(|| "diff-folder-cancel-preview".into())
                         .label("Cancel")
                         .small()
                         .tab_stop(true)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.callback_current(mount, window, cx) { return; }
-                            if view
-                                .folder_operations
-                                .preview
-                                .as_ref()
-                                .is_some_and(|p| p.id == operation_id)
-                            {
-                                view.folder_operations.preview = None;
-                                cx.notify();
-                            }
+                            view.cancel_folder_review(Review::Confirm(operation_id), window, cx);
                         })),
                 ),
         )

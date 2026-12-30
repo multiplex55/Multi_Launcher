@@ -511,14 +511,41 @@ fn saved_document_for_row(
     external_launch::saved_document(&row.action)
 }
 
+fn pinned_document(
+    row: &PinnedRow,
+    actions: &ActionIdLookup,
+    favorites: &[FavEntry],
+) -> Option<multi_launcher::commands::ExternalCommand> {
+    if let Some(command) = saved_document_for_row(row, actions) {
+        return Some(command);
+    }
+    // Stock resolution takes the first matching favorite. An ambiguous name
+    // cannot establish a durable document identity.
+    let mut matches = if let Some(label) = row.key.strip_prefix("fav:") {
+        favorites.iter().filter(|fav| fav.label.eq_ignore_ascii_case(label)).collect::<Vec<_>>()
+    } else if actions.get(&row.key).is_none() {
+        favorites.iter().filter(|fav| fav.action == row.key).collect::<Vec<_>>()
+    } else {
+        return None;
+    };
+    let favorite = matches.pop()?;
+    if !matches.is_empty() { return None; }
+    let expected = Action { label: favorite.label.clone(), desc: "Fav".into(),
+        action: favorite.action.clone(), args: favorite.args.clone() };
+    if row.action != expected || resolve_pinned_action(actions, favorites, &row.key).as_ref() != Some(&expected) {
+        return None;
+    }
+    external_launch::saved_document(&expected)
+}
+
 enum PinActivation {
     Query,
     Document(multi_launcher::commands::ExternalCommand),
     Saved(SavedActionKind, multi_launcher::commands::ExternalCommand),
 }
 
-fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, verified: &[Action]) -> Option<PinActivation> {
-    if let Some(command) = saved_document_for_row(row, actions) {
+fn pin_activation(row: &PinnedRow, actions: &ActionIdLookup, favorites: &[FavEntry], verified: &[Action]) -> Option<PinActivation> {
+    if let Some(command) = pinned_document(row, actions, favorites) {
         return Some(PinActivation::Document(command));
     }
     if query_invocation(&row.action).is_some() {
@@ -537,8 +564,9 @@ impl Origin {
         if *revision != self.catalog_revision || root.search_catalog.canonical_revision != *revision {
             return None;
         }
-        let activation = pin_activation(&self.row, lookup, &root.search_catalog.verified_folders)?;
-        if matches!(activation, PinActivation::Saved(..))
+        let activation = pin_activation(&self.row, lookup, &self.favorites, &root.search_catalog.verified_folders)?;
+        if (matches!(activation, PinActivation::Saved(..))
+            || (matches!(activation, PinActivation::Document(..)) && saved_document_for_row(&self.row, lookup).is_none()))
             && !self.saved_favorites_current()
         {
             return None;
@@ -548,6 +576,10 @@ impl Origin {
 
     fn saved_favorites_current(&self) -> bool {
         self.favorites_revision.is_some() && self.favorites_revision == self.source.pinned_choice_revision()
+    }
+
+    fn document_uses_favorites(&self) -> bool {
+        self.row.key.starts_with("fav:") || self.favorites.iter().any(|fav| fav.action == self.row.key)
     }
 
     fn layout_current(&self) -> bool {
@@ -639,7 +671,8 @@ impl DocumentOrigin {
     pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
         let revision = self.catalog_epoch.load(Ordering::Acquire);
         match &self.row {
-            DocumentRow::Pinned(pin) => revision == pin.catalog_revision && pin.layout_current(),
+            DocumentRow::Pinned(pin) => revision == pin.catalog_revision && pin.layout_current()
+                && (!pin.document_uses_favorites() || pin.saved_favorites_current()),
             DocumentRow::Result(row) => row.layout_current(),
             DocumentRow::Frequent(frequent) => revision == frequent.catalog_revision() && frequent.layout_current(),
         }
@@ -657,7 +690,7 @@ impl DocumentOrigin {
             DocumentRow::Pinned(pin) => {
                 let (actions, favorites) = pin.durable_catalog(&self.canonical)?;
                 anyhow::ensure!(row_is_current(&pin.row, &pin.config, &actions, &favorites)
-                    && saved_document_for_row(&pin.row, &actions).as_ref() == Some(command),
+                    && pinned_document(&pin.row, &actions, &favorites).as_ref() == Some(command),
                     "Pinned document changed.");
                 Ok(())
             }
@@ -1276,6 +1309,24 @@ mod tests {
         assert_eq!(painted_target(Some(&frame), 42, &rows, &first), None);
         assert_eq!(painted_target(Some(&frame), 42, &rows, &other_slot), None);
         assert_eq!(painted_target(Some(&frame), 43, &rows, &duplicate), None);
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn favorite_document_requires_unique_exact_persisted_resolution() {
+        use super::pinned_document;
+        let lookup = ActionIdLookup::new(Arc::new(Vec::new()));
+        let favorite = FavEntry { label: "Report".into(),
+            action: r"C:\Pinned fixtures\Report.txt".into(), args: Some("--witness".into()) };
+        let config = PinnedCommandsConfig { action_ids: vec!["fav:Report".into()], ..Default::default() };
+        let rows = project(&config, &lookup, std::slice::from_ref(&favorite));
+        let command = pinned_document(&rows[0], &lookup, std::slice::from_ref(&favorite)).unwrap();
+        assert_eq!(command.target, favorite.action);
+        assert_eq!(command.args, favorite.args);
+        let duplicate = FavEntry { label: "REPORT".into(), ..favorite.clone() };
+        assert!(pinned_document(&rows[0], &lookup, &[favorite.clone(), duplicate]).is_none());
+        let changed = FavEntry { args: Some("--changed".into()), ..favorite };
+        assert!(pinned_document(&rows[0], &lookup, &[changed]).is_none());
     }
 
     #[cfg(windows)]

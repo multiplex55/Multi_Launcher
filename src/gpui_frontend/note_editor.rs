@@ -321,6 +321,13 @@ fn todo_note_anchor_warning(note: &Note, anchor: Option<&str>, check_anchor: boo
     })
 }
 
+fn opened_note_feedback(note: &Note, enabled: bool) -> Option<String> {
+    enabled.then(|| {
+        let words = note.content.split_whitespace().count();
+        format!("Opened note ({words} words) – press Esc or Ctrl+W to close")
+    })
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Identity {
     Existing(String),
@@ -1173,6 +1180,7 @@ pub(super) struct NoteEditor {
     native_host_liveness: Option<(note_editor_host::HostReceipt, Arc<AtomicBool>)>,
     pending_presentation: Option<PreparedPresentation>,
     staged_quick_parent_attempt: Option<u64>,
+    pending_open_feedback: Option<String>,
     gesture_open: Option<Arc<super::gesture_query::GestureNoteReceipt>>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
@@ -2591,6 +2599,7 @@ impl NoteEditor {
             native_host_liveness: None,
             pending_presentation: None,
             staged_quick_parent_attempt: None,
+            pending_open_feedback: None,
             gesture_open: None,
             owner,
             mount,
@@ -6616,6 +6625,12 @@ impl RootWindow {
                         Ok(())
                     }).ok().and_then(Result::ok).is_some();
                     if committed {
+                        let feedback = editor_for_task.update(cx, |view, _| view.pending_open_feedback.take());
+                        if let Some(message) = feedback {
+                            let _ = root_window.update(cx, |_, window, cx| {
+                                let _ = root.update(cx, |root, cx| root.notify_note_opened(message, window, cx));
+                            });
+                        }
                         let _ = update_kit_window_content(candidate_window, &editor_for_task, cx, |view, window, cx| {
                             if view.host_window().window_id() == window.window_handle().window_id() {
                                 view.focus_existing(source_focus, window, cx);
@@ -7006,6 +7021,15 @@ impl RootWindow {
         cx.notify();
     }
 
+    fn notify_note_opened(&self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.external_launch_preferences.enable_toasts { return; }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.external_notification(
+            NEXT.fetch_add(1, Ordering::Relaxed) | (1 << 61), 0, message, false,
+            self.external_launch_preferences.toast_duration, window, cx,
+        );
+    }
+
     fn mount_note_destination(
         &mut self,
         destination: Destination,
@@ -7105,6 +7129,10 @@ impl RootWindow {
         }
         let floating_mount = self.note_editors.allocate_mount();
         let save_reservations = self.note_editors.save_reservation_registry();
+        let feedback = opened_note_feedback(
+            &destination.note,
+            self.external_launch_preferences.enable_toasts,
+        );
         if native_parent.is_none() {
             self.mount_note_editor_with_size(window_key, floating_mount, None);
         }
@@ -7157,6 +7185,13 @@ impl RootWindow {
             view.update(cx, |view, cx| view.focus_content(window, cx));
         }
         self.note_editors.insert(identity, view.clone());
+        if let Some(message) = feedback {
+            if inherited_source.is_some() || native_parent.is_some() {
+                view.update(cx, |view, _| view.pending_open_feedback = Some(message));
+            } else {
+                self.notify_note_opened(message, window, cx);
+            }
+        }
         #[cfg(windows)]
         {
             let preference = multi_launcher::settings::UtilityToolKey::parse("note-editor")
@@ -7970,6 +8005,16 @@ mod tests {
         assert!(!markdown_source_menu_shortcut(".", control, true));
         assert!(markdown_source_menu_shortcut("f10", shift, false));
         assert!(!markdown_source_menu_shortcut("f10", shift, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn opened_note_feedback_counts_words_and_respects_toast_preference() {
+        use super::opened_note_feedback;
+        let mut note = note("feedback", "feedback.md");
+        note.content = "One two\nthree".into();
+        assert_eq!(opened_note_feedback(&note, true).as_deref(),
+            Some("Opened note (3 words) – press Esc or Ctrl+W to close"));
+        assert!(opened_note_feedback(&note, false).is_none());
     }
 
     #[test]

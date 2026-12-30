@@ -173,7 +173,7 @@ mod tests {
                 key: raw.into(),
                 action,
             };
-            pin_activation(&row, &lookup, &[])
+            pin_activation(&row, &lookup, &[], &[])
         };
         let literal = "HTTPS://Example.COM:443/a.txt?query=Mixed%2fValue#Part";
         assert!(matches!(classify(literal, Some("  ")),
@@ -225,16 +225,16 @@ mod tests {
         let row = &rows[2];
         assert_eq!((row.index, row.occurrence), (2, 1));
         assert!(
-            matches!(pin_activation(row, &actions, &verified), Some(PinActivation::Saved(actual, command))
+            matches!(pin_activation(row, &actions, &favorites, &verified), Some(PinActivation::Saved(actual, command))
                 if actual == kind && command.target == first.action && command.args == first.args)
         );
         if kind == SavedActionKind::Folder {
-            assert!(pin_activation(row, &actions, &[]).is_none());
+            assert!(pin_activation(row, &actions, &favorites, &[]).is_none());
         }
-        assert!(pin_activation(&rows[3], &actions, &[rows[3].action.clone()]).is_none());
+        assert!(pin_activation(&rows[3], &actions, &favorites, &[rows[3].action.clone()]).is_none());
         let missing = ActionIdLookup::new(Arc::new(vec![]));
         let fallback = project(&config, &missing, &favorites);
-        assert!(pin_activation(&fallback[0], &missing, &[fallback[0].action.clone()]).is_none());
+        assert!(pin_activation(&fallback[0], &missing, &favorites, &[fallback[0].action.clone()]).is_none());
         let mut changed = config.clone();
         changed.action_ids.swap(1, 2);
         assert!(!row_is_current(row, &changed, &actions, &favorites));
@@ -245,7 +245,7 @@ mod tests {
             replaced[0].label.push('x');
         }
         let replacement = ActionIdLookup::new(Arc::new(replaced.clone()));
-        assert!(pin_activation(row, &replacement, &verified).is_none());
+        assert!(pin_activation(row, &replacement, &favorites, &verified).is_none());
 
         let layout = temp.path().join("dashboard.json");
         let write = |config: &PinnedCommandsConfig| {
