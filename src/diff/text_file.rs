@@ -4,7 +4,7 @@
 //! BOM) and BOM-marked UTF-16 are editable; other undecodable data is retained
 //! as a binary digest/length, rather than being reported as an I/O failure.
 
-use crate::common::atomic_file::save_atomic;
+use crate::common::atomic_file::{save_atomic, save_atomic_inspected};
 use crate::diff::text_compare::{IgnoredLineRange, normalize_ignored_ranges};
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
@@ -45,6 +45,36 @@ pub struct FileIdentity {
     pub device: u64,
     #[cfg(unix)]
     pub inode: u64,
+}
+
+/// Save arbitration also needs the native file ID on Windows, where the
+/// lightweight watch identity contains only length and modification time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveIdentity {
+    pub file: FileIdentity,
+    native: Option<super::folder_compare::EntryIdentity>,
+}
+
+impl SaveIdentity {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let source = super::source::CheckedSource::open(path)?;
+        let file = identity(source.metadata());
+        let native = source.folder_metadata().identity;
+        Ok(Self { file, native })
+    }
+
+    /// A dangling link isn't a vacant destination. Do not replace a link
+    /// when the user reviewed the contents of the file it points at.
+    pub fn destination(path: &Path) -> io::Result<Option<Self>> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && !super::folder_scan::is_reparse_point(&metadata) => {
+                Self::read(path).map(Some)
+            }
+            Ok(_) => Err(io::Error::other("Expected a regular file as the save destination.")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +655,37 @@ impl TextDocument {
         self.saved_revision = self.revision;
         Ok(())
     }
+
+    pub(super) fn save_checked(
+        &mut self,
+        path: &Path,
+        exact_utf8: bool,
+        expected: Option<&SaveIdentity>,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<SaveIdentity> {
+        anyhow::ensure!(!self.read_only, "document is read-only");
+        anyhow::ensure!(current(), "the save is no longer active");
+        let encoded;
+        let bytes = if exact_utf8 {
+            self.source.as_bytes()
+        } else {
+            encoded = self.encoded()?;
+            &encoded[..]
+        };
+        let produced = save_atomic_inspected(
+            path,
+            bytes,
+            expected.is_some(),
+            |staged| Ok(SaveIdentity::read(staged)?),
+            |staged, produced| {
+                SaveIdentity::read(staged).is_ok_and(|found| &found == produced)
+                    && current()
+                    && SaveIdentity::destination(path).is_ok_and(|found| found.as_ref() == expected)
+            },
+        )?;
+        self.saved_revision = self.revision;
+        Ok(produced)
+    }
     fn encoded(&self) -> anyhow::Result<Vec<u8>> {
         let newline = match self.line_ending {
             LineEnding::CrLf => "\r\n",
@@ -1022,6 +1083,37 @@ mod tests {
         let debug = format!("{document:?}");
         assert!(!debug.contains(sentinel));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn checked_save_revalidates_at_publication_and_returns_the_staged_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.txt");
+        fs::write(&path, "reviewed").unwrap();
+        let expected = SaveIdentity::read(&path).unwrap();
+        let mut doc = TextDocument::from_memory_source("first".into());
+        doc.replace_source("changed".into()).unwrap();
+        let first = std::cell::Cell::new(true);
+        let result = doc.save_checked(&path, true, Some(&expected), || first.replace(false));
+        assert!(result.is_err() && doc.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "reviewed");
+
+        let first = std::cell::Cell::new(true);
+        let result = doc.save_checked(&path, true, Some(&expected), || {
+            if !first.replace(false) {
+                fs::write(&path, "external writer").unwrap();
+            }
+            true
+        });
+        assert!(result.is_err() && doc.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external writer");
+
+        let reviewed = SaveIdentity::read(&path).unwrap();
+        let produced = doc.save_checked(&path, true, Some(&reviewed), || true).unwrap();
+        assert_eq!(produced, SaveIdentity::read(&path).unwrap());
+        assert!(!doc.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

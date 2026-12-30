@@ -13,6 +13,9 @@ use multi_launcher::{
     plugin::Plugin,
     plugins::ExplorerTabsManager,
 };
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+mod jump;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ExplorerTabs;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -140,6 +143,8 @@ struct SavedFolderPicker {
     snapshot: Option<SavedFoldersSnapshot>,
     selected: Option<usize>,
     error: Option<String>,
+    result_focus: Rc<RefCell<HashMap<usize, FocusHandle>>>,
+    navigation_focus: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -193,6 +198,31 @@ fn picker_position(matches: &[usize], selected: Option<usize>, delta: isize) -> 
         None => 0,
     };
     Some(matches[position])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerKey {
+    Move(isize),
+    Choose,
+}
+
+fn picker_result_key(
+    key: &str,
+    held: bool,
+    focused: Option<usize>,
+    matches: &[usize],
+) -> Option<PickerKey> {
+    if !focused.is_some_and(|index| matches.contains(&index)) {
+        return None;
+    }
+    match key {
+        "down" => Some(PickerKey::Move(1)),
+        "up" => Some(PickerKey::Move(-1)),
+        "pagedown" => Some(PickerKey::Move(8)),
+        "pageup" => Some(PickerKey::Move(-8)),
+        "enter" if !held => Some(PickerKey::Choose),
+        _ => None,
+    }
 }
 
 fn picker_current(current: Option<u64>, captured: u64) -> bool {
@@ -521,6 +551,8 @@ pub(super) struct ExplorerTabsView {
     starting: bool,
     job: Box<dyn RunDriver>,
     run: Option<Run>,
+    jump: jump::Paint,
+    body_scroll: ScrollHandle,
 }
 
 impl ExplorerTabsView {
@@ -551,6 +583,8 @@ impl ExplorerTabsView {
             starting: false,
             job: Box::new(ExplorerTabsJob::default()),
             run: None,
+            jump: jump::Paint::default(),
+            body_scroll: ScrollHandle::new(),
         };
         view.load(window, cx);
         view
@@ -924,6 +958,7 @@ impl ExplorerTabsView {
             {
                 if let Some(picker) = &mut view.picker {
                     picker.selected = None;
+                    picker.navigation_focus = None;
                 }
                 view.revision = view.revision.wrapping_add(1);
                 cx.notify();
@@ -946,6 +981,8 @@ impl ExplorerTabsView {
             snapshot,
             selected: None,
             error,
+            result_focus: Rc::new(RefCell::new(HashMap::new())),
+            navigation_focus: None,
         });
         query.read(cx).focus_handle(cx).focus(window, cx);
     }
@@ -1030,6 +1067,8 @@ impl ExplorerTabsView {
                     revision: self.draft_revision,
                 };
                 picker.selected = None;
+                picker.navigation_focus = None;
+                picker.result_focus.borrow_mut().clear();
                 match folders::saved_folders_snapshot(folders::FOLDERS_FILE) {
                     Ok(snapshot) => {
                         picker.snapshot = Some(snapshot);
@@ -1202,6 +1241,18 @@ impl ExplorerTabsView {
 
 impl Render for ExplorerTabsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let publisher = self.prepare_jump(cx);
+        let jump = self.jump.clone();
+        macro_rules! finish {
+            ($body:expr) => {
+                $body.children(publisher).into_any_element()
+            };
+        }
+        macro_rules! jb {
+            ($button:expr, $name:expr, $label:expr, $order:expr, $enabled:expr) => {
+                jump.button($button, $name, $label, $order as u64, $enabled, cx)
+            };
+        }
         let body = div()
             .id("explorer-tabs-editor")
             .role(Role::Group)
@@ -1215,15 +1266,16 @@ impl Render for ExplorerTabsView {
             .min_h(px(0.))
             .min_w(px(0.))
             .p_2()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.body_scroll);
         if self.loading || self.saving || self.starting {
-            return body.child(Label::new(if self.loading {
+            return finish!(body.child(Label::new(if self.loading {
                 "Loading folder lists…"
             } else if self.starting {
                 "Preparing saved folder list…"
             } else {
                 "Saving folder list…"
-            }));
+            })));
         }
         let body = body.when_some(self.notice.clone(), |body, message| {
             body.child(Label::new(message))
@@ -1286,8 +1338,12 @@ impl Render for ExplorerTabsView {
             let snapshot = picker.snapshot.clone();
             let selected = picker.selected;
             let owner = cx.weak_entity();
-            let rows =
-                gpui_kit::uniform_list("explorer-tabs-saved-folders", count, move |range, _, _| {
+            let row_jump = jump.clone();
+            let result_focus = picker.result_focus.clone();
+            let rows = gpui_kit::uniform_list(
+                "explorer-tabs-saved-folders",
+                count,
+                move |range, _, app| {
                     range
                         .filter_map(|position| {
                             let index = *matches.get(position)?;
@@ -1303,77 +1359,128 @@ impl Render for ExplorerTabsView {
                                 entry.path
                             );
                             let owner = owner.clone();
-                            Some(
-                                div().h(px(30.)).flex().items_center().min_w(px(0.)).child(
-                                    Button::new(("explorer-tabs-saved-folder", index))
-                                        .small()
-                                        .label(label)
-                                        .selected(selected == Some(index))
-                                        .tooltip(entry.path.clone())
-                                        .on_click(move |_, window, app| {
-                                            let _ = owner.update(app, |view, cx| {
-                                                view.act(
-                                                    receipt,
-                                                    Intent::PickFolder(incarnation, index),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
+                            let focus = result_focus
+                                .borrow_mut()
+                                .entry(index)
+                                .or_insert_with(|| app.focus_handle())
+                                .clone();
+                            let button = Button::new(("explorer-tabs-saved-folder", index))
+                                .small()
+                                .label(label.clone())
+                                .selected(selected == Some(index))
+                                .tooltip(entry.path.clone())
+                                .on_click(move |_, window, app| {
+                                    let _ = owner.update(app, |view, cx| {
+                                        view.act(
+                                            receipt,
+                                            Intent::PickFolder(incarnation, index),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                });
+                            Some(div().h(px(30.)).flex().items_center().min_w(px(0.)).child(
+                                row_jump.result(
+                                    button,
+                                    index,
+                                    &label,
+                                    3 + position as u64,
+                                    focus,
+                                    app,
                                 ),
-                            )
+                            ))
                         })
                         .collect::<Vec<_>>()
-                })
-                .track_scroll(&picker.scroll)
-                .w_full()
-                .h(px(30. * count.min(6) as f32))
-                .flex_shrink_0();
-            return body
-                .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers != Modifiers::default()
-                        || !key_query.read(cx).focus_handle(cx).is_focused(window)
-                    {
-                        return;
-                    }
-                    let intent = match event.keystroke.key.as_str() {
-                        "down" => Some(Intent::MovePicker(incarnation, 1)),
-                        "up" => Some(Intent::MovePicker(incarnation, -1)),
-                        "pagedown" => Some(Intent::MovePicker(incarnation, 8)),
-                        "pageup" => Some(Intent::MovePicker(incarnation, -8)),
-                        "enter" if !event.is_held => view
+                },
+            )
+            .track_scroll(&picker.scroll)
+            .w_full()
+            .h(px(30. * count.min(6) as f32))
+            .flex_shrink_0();
+            return finish!(
+                body.capture_key_down(cx.listener(
+                    move |view, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers != Modifiers::default() {
+                            return;
+                        }
+                        let focused = view
                             .picker
                             .as_ref()
-                            .and_then(|p| p.selected)
-                            .map(|index| Intent::PickFolder(incarnation, index)),
-                        _ => None,
-                    };
-                    if let Some(intent) = intent {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        view.act(receipt, intent, window, cx);
+                            .filter(|p| p.incarnation == incarnation)
+                            .and_then(|p| {
+                                p.result_focus.borrow().iter().find_map(|(index, focus)| {
+                                    focus.is_focused(window).then_some(*index)
+                                })
+                            });
+                        let Some(key) = picker_result_key(
+                            event.keystroke.key.as_str(),
+                            event.is_held,
+                            focused,
+                            &view.picker_matches(cx),
+                        ) else {
+                            return;
+                        };
+                        let Some(focused) = focused else {
+                            return;
+                        };
+                        if let Some(picker) = view.picker.as_mut() {
+                            if picker.navigation_focus != Some(focused) {
+                                picker.navigation_focus = Some(focused);
+                                picker.selected = Some(focused);
+                            }
+                        }
+                        let intent = match key {
+                            PickerKey::Move(delta) => Some(Intent::MovePicker(incarnation, delta)),
+                            PickerKey::Choose => view
+                                .picker
+                                .as_ref()
+                                .and_then(|p| p.selected)
+                                .map(|index| Intent::PickFolder(incarnation, index)),
+                        };
+                        if let Some(intent) = intent {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            view.act(receipt, intent, window, cx);
+                        }
                     }
-                }))
+                ))
                 .child(Label::new("Saved folders"))
                 .child(Label::new("Search label, alias or path"))
-                .child(
+                .child(jump.field(
                     Input::new(&query).aria_label("Search saved folders by label, alias or path"),
-                )
+                    "picker-query",
+                    "Search saved folders",
+                    0,
+                    key_query.read(cx).focus_handle(cx),
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
                         .gap_1()
-                        .child(self.button(
-                            "refresh-saved-folders",
+                        .child(jb!(
+                            self.button(
+                                "refresh-saved-folders",
+                                "Refresh",
+                                Intent::RefreshPicker(incarnation),
+                                cx,
+                            ),
+                            "picker-refresh",
                             "Refresh",
-                            Intent::RefreshPicker(incarnation),
-                            cx,
+                            1,
+                            true
                         ))
-                        .child(self.button(
-                            "cancel-saved-folders",
+                        .child(jb!(
+                            self.button(
+                                "cancel-saved-folders",
+                                "Cancel",
+                                Intent::ClosePicker(incarnation),
+                                cx,
+                            ),
+                            "picker-cancel",
                             "Cancel",
-                            Intent::ClosePicker(incarnation),
-                            cx,
+                            2,
+                            true
                         )),
                 )
                 .when_some(picker.error.clone(), |body, error| {
@@ -1382,44 +1489,82 @@ impl Render for ExplorerTabsView {
                 .when(count == 0 && picker.snapshot.is_some(), |body| {
                     body.child(Label::new("No matching saved folders"))
                 })
-                .child(rows);
+                .child(rows)
+            );
         }
         if let Some(Replacement::Delete(id)) = self.editor.decision.0
             && !self.editor.dirty(cx)
         {
-            return body
-                .child(Label::new("Delete this saved folder list?"))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(self.button(
-                            "confirm-delete-list",
-                            "Delete list",
-                            Intent::ConfirmDelete(id),
-                            cx,
-                        ))
-                        .child(self.button("cancel-delete-list", "Cancel", Intent::Cancel, cx)),
-                );
+            return finish!(
+                body.child(Label::new("Delete this saved folder list?"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(jb!(
+                                self.button(
+                                    "confirm-delete-list",
+                                    "Delete list",
+                                    Intent::ConfirmDelete(id),
+                                    cx,
+                                ),
+                                "confirm-delete",
+                                "Delete list",
+                                0,
+                                true
+                            ))
+                            .child(jb!(
+                                self.button("cancel-delete-list", "Cancel", Intent::Cancel, cx),
+                                "cancel-delete",
+                                "Cancel",
+                                1,
+                                true
+                            )),
+                    )
+            );
         }
         if self.editor.decision.0.is_some() {
-            return body
-                .child(Label::new("Save changes before switching or deleting?"))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(self.button("decision-save", "Save", Intent::Save, cx))
-                        .child(self.button("decision-discard", "Discard", Intent::Discard, cx))
-                        .child(self.button("decision-cancel", "Cancel", Intent::Cancel, cx)),
-                );
+            return finish!(
+                body.child(Label::new("Save changes before switching or deleting?"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(jb!(
+                                self.button("decision-save", "Save", Intent::Save, cx),
+                                "decision-save",
+                                "Save",
+                                0,
+                                true
+                            ))
+                            .child(jb!(
+                                self.button("decision-discard", "Discard", Intent::Discard, cx),
+                                "decision-discard",
+                                "Discard",
+                                1,
+                                true
+                            ))
+                            .child(jb!(
+                                self.button("decision-cancel", "Cancel", Intent::Cancel, cx),
+                                "decision-cancel",
+                                "Cancel",
+                                2,
+                                true
+                            )),
+                    )
+            );
         }
-        let mut lists = div()
-            .flex()
-            .flex_wrap()
-            .flex_shrink_0()
-            .gap_1()
-            .child(self.button("new-list", "New", Intent::Replace(Replacement::New), cx));
+        let list_count = self.store.as_ref().map_or(0, |store| store.lists().len());
+        let name_order = 1 + list_count * 3;
+        let folder_order = name_order + 1;
+        let action_order = folder_order + self.editor.folders.len() * 4;
+        let mut lists = div().flex().flex_wrap().flex_shrink_0().gap_1().child(jb!(
+            self.button("new-list", "New", Intent::Replace(Replacement::New), cx),
+            "new-list",
+            "New",
+            0,
+            true
+        ));
         if let Some(store) = &self.store {
             for (index, list) in store.lists().iter().enumerate() {
                 let id = list.id();
@@ -1430,21 +1575,27 @@ impl Render for ExplorerTabsView {
                         .items_center()
                         .gap_1()
                         .child(
-                            self.button(
-                                ("explorer-tabs-list", id.get() as usize),
-                                list.name().to_owned(),
-                                Intent::Replace(Replacement::Select(id)),
+                            jump.selectable(
+                                self.button(
+                                    ("explorer-tabs-list", id.get() as usize),
+                                    list.name().to_owned(),
+                                    Intent::Replace(Replacement::Select(id)),
+                                    cx,
+                                )
+                                .ghost()
+                                .selected(
+                                    self.editor
+                                        .baseline
+                                        .as_ref()
+                                        .is_some_and(|saved| saved.id() == id),
+                                ),
+                                format!("list/{}", id.get()),
+                                list.name(),
+                                1 + index as u64 * 3,
                                 cx,
-                            )
-                            .ghost()
-                            .selected(
-                                self.editor
-                                    .baseline
-                                    .as_ref()
-                                    .is_some_and(|saved| saved.id() == id),
                             ),
                         )
-                        .child(
+                        .child(jb!(
                             self.button(
                                 "list-up",
                                 "↑",
@@ -1458,8 +1609,12 @@ impl Render for ExplorerTabsView {
                             )
                             .accessibility_label(format!("Move {} up", list.name()))
                             .disabled(index == 0),
-                        )
-                        .child(
+                            format!("list/{}/up", id.get()),
+                            "Move list up",
+                            2 + index * 3,
+                            index > 0
+                        ))
+                        .child(jb!(
                             self.button(
                                 "list-down",
                                 "↓",
@@ -1473,103 +1628,166 @@ impl Render for ExplorerTabsView {
                             )
                             .accessibility_label(format!("Move {} down", list.name()))
                             .disabled(index + 1 == store.lists().len()),
-                        ),
+                            format!("list/{}/down", id.get()),
+                            "Move list down",
+                            3 + index * 3,
+                            index + 1 < store.lists().len()
+                        )),
                 );
             }
         }
         let mut body = body.child(lists).child(Label::new("List name")).child(
-            div()
-                .max_w(px(280.))
-                .flex_shrink_0()
-                .child(Input::new(&self.editor.name).aria_label("List name")),
+            div().max_w(px(280.)).flex_shrink_0().child(jump.field(
+                Input::new(&self.editor.name).aria_label("List name"),
+                "name",
+                "List name",
+                name_order as u64,
+                self.editor.name.read(cx).focus_handle(cx),
+                cx,
+            )),
         );
         for (index, field) in self.editor.folders.iter().enumerate() {
-            body =
-                body.child(
-                    div()
-                        .id(gpui::ElementId::View(field.entity_id()))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div().flex_1().min_w(px(0.)).max_w(px(280.)).child(
+            body = body.child(
+                div()
+                    .id(gpui::ElementId::View(field.entity_id()))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .max_w(px(280.))
+                            .child(jump.field(
                                 Input::new(field).aria_label(format!("Folder {}", index + 1)),
-                            ),
-                        )
-                        .child(
-                            self.button("remove-folder", "Remove", Intent::Remove(index), cx)
-                                .accessibility_label(format!("Remove folder {}", index + 1)),
-                        )
-                        .child(
-                            self.button(
-                                "folder-up",
-                                "↑",
-                                Intent::Move(index, index.saturating_sub(1)),
+                                &format!("folder/{index}"),
+                                "Folder path",
+                                (folder_order + index * 4) as u64,
+                                field.read(cx).focus_handle(cx),
                                 cx,
-                            )
-                            .accessibility_label(format!("Move folder {} up", index + 1))
-                            .disabled(index == 0),
+                            )),
+                    )
+                    .child(jb!(
+                        self.button("remove-folder", "Remove", Intent::Remove(index), cx)
+                            .accessibility_label(format!("Remove folder {}", index + 1)),
+                        format!("folder/{index}/remove"),
+                        "Remove folder",
+                        folder_order + index * 4 + 1,
+                        true
+                    ))
+                    .child(jb!(
+                        self.button(
+                            "folder-up",
+                            "↑",
+                            Intent::Move(index, index.saturating_sub(1)),
+                            cx,
                         )
-                        .child(
-                            self.button("folder-down", "↓", Intent::Move(index, index + 1), cx)
-                                .accessibility_label(format!("Move folder {} down", index + 1))
-                                .disabled(index + 1 == self.editor.folders.len()),
-                        ),
-                );
+                        .accessibility_label(format!("Move folder {} up", index + 1))
+                        .disabled(index == 0),
+                        format!("folder/{index}/up"),
+                        "Move folder up",
+                        folder_order + index * 4 + 2,
+                        index > 0
+                    ))
+                    .child(jb!(
+                        self.button("folder-down", "↓", Intent::Move(index, index + 1), cx)
+                            .accessibility_label(format!("Move folder {} down", index + 1))
+                            .disabled(index + 1 == self.editor.folders.len()),
+                        format!("folder/{index}/down"),
+                        "Move folder down",
+                        folder_order + index * 4 + 3,
+                        index + 1 < self.editor.folders.len()
+                    )),
+            );
         }
-        body.child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .gap_1()
-                .child(
-                    self.button("add-folder", "Add folder", Intent::Add, cx)
+        finish!(
+            body.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(jb!(
+                        self.button("add-folder", "Add folder", Intent::Add, cx)
+                            .disabled(self.editor.folders.len() >= 32),
+                        "add-folder",
+                        "Add folder",
+                        action_order,
+                        self.editor.folders.len() < 32
+                    ),)
+                    .child(jb!(
+                        self.button(
+                            "add-saved-folder",
+                            "Add saved folder",
+                            Intent::OpenPicker,
+                            cx,
+                        )
                         .disabled(self.editor.folders.len() >= 32),
-                )
-                .child(
-                    self.button(
                         "add-saved-folder",
                         "Add saved folder",
-                        Intent::OpenPicker,
-                        cx,
+                        action_order + 1,
+                        self.editor.folders.len() < 32
+                    ),),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(jb!(
+                        self.button("save-list", "Save list", Intent::Save, cx),
+                        "save-list",
+                        "Save list",
+                        action_order + 2,
+                        true
+                    ))
+                    .child(jb!(
+                        self.button("delete-list", "Delete list", Intent::Delete, cx)
+                            .disabled(self.editor.baseline.is_none()),
+                        "delete-list",
+                        "Delete list",
+                        action_order + 3,
+                        self.editor.baseline.is_some()
+                    ),)
+                    .when_some(
+                        self.editor.baseline.as_ref().map(SavedFolderList::id),
+                        |row, id| {
+                            row.child(jb!(
+                                self.button("run-list", "Run saved list", Intent::Run(id), cx)
+                                    .disabled(
+                                        self.editor.dirty(cx)
+                                            || self.run.as_ref().is_some_and(|run| run.active),
+                                    ),
+                                "run-list",
+                                "Run saved list",
+                                action_order + 4,
+                                !self.editor.dirty(cx)
+                                    && !self.run.as_ref().is_some_and(|run| run.active)
+                            ))
+                        },
                     )
-                    .disabled(self.editor.folders.len() >= 32),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .flex_wrap()
-                .gap_1()
-                .child(self.button("save-list", "Save list", Intent::Save, cx))
-                .child(
-                    self.button("delete-list", "Delete list", Intent::Delete, cx)
-                        .disabled(self.editor.baseline.is_none()),
-                )
-                .when_some(
-                    self.editor.baseline.as_ref().map(SavedFolderList::id),
-                    |row, id| {
-                        row.child(
-                            self.button("run-list", "Run saved list", Intent::Run(id), cx)
-                                .disabled(
-                                    self.editor.dirty(cx)
-                                        || self.run.as_ref().is_some_and(|run| run.active),
-                                ),
-                        )
-                    },
-                )
-                .when_some(
-                    self.run.as_ref().filter(|run| run.active).map(|run| run.id),
-                    |row, id| {
-                        row.child(
-                            self.button("cancel-run", "Cancel run", Intent::CancelRun(id), cx)
-                                .disabled(self.run.as_ref().is_some_and(|run| run.cancelling)),
-                        )
-                    },
-                )
-                .child(self.button("reload-storage", "Reload storage", Intent::Reload, cx)),
+                    .when_some(
+                        self.run.as_ref().filter(|run| run.active).map(|run| run.id),
+                        |row, id| {
+                            row.child(jb!(
+                                self.button("cancel-run", "Cancel run", Intent::CancelRun(id), cx)
+                                    .disabled(self.run.as_ref().is_some_and(|run| run.cancelling)),
+                                "cancel-run",
+                                "Cancel run",
+                                action_order + 5,
+                                !self.run.as_ref().is_some_and(|run| run.cancelling)
+                            ))
+                        },
+                    )
+                    .child(jb!(
+                        self.button("reload-storage", "Reload storage", Intent::Reload, cx),
+                        "reload-storage",
+                        "Reload storage",
+                        action_order + 6,
+                        true
+                    )),
+            )
         )
     }
 }
@@ -1871,6 +2089,31 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
+    #[::core::prelude::v1::test]
+    fn picker_navigation_requires_a_current_result_focus() {
+        use super::{PickerKey, picker_position, picker_result_key};
+
+        let matches = [1, 4, 7];
+        assert_eq!(picker_result_key("down", false, None, &matches), None);
+        assert_eq!(picker_result_key("enter", false, Some(2), &matches), None);
+        assert_eq!(picker_result_key("left", false, Some(4), &matches), None);
+        assert_eq!(
+            picker_result_key("down", true, Some(4), &matches),
+            Some(PickerKey::Move(1))
+        );
+        assert_eq!(
+            picker_result_key("pageup", false, Some(4), &matches),
+            Some(PickerKey::Move(-8))
+        );
+        assert_eq!(picker_result_key("enter", true, Some(4), &matches), None);
+        assert_eq!(
+            picker_result_key("enter", false, Some(4), &matches),
+            Some(PickerKey::Choose)
+        );
+        assert_eq!(picker_position(&matches, Some(4), 1), Some(7));
+        assert_eq!(picker_position(&matches, Some(4), -8), Some(1));
+    }
+
     #[test]
     fn explorer_tabs_hosted_close_retires_picker_and_preserves_draft() {
         use super::*;
@@ -1910,6 +2153,8 @@ mod tests {
             starting: false,
             job: Box::new(ExplorerTabsJob::default()),
             run: None,
+            jump: jump::Paint::default(),
+            body_scroll: ScrollHandle::new(),
         });
         handle
             .update(&mut app, |view, window, cx| {

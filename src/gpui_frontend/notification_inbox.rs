@@ -16,6 +16,7 @@ use multi_launcher::plugins::{
         InboxCategory, InboxFlag, InboxSource, TimerSession, InboxAction, InboxPreferences, InboxWriteOutcome,
     },
 };
+use multi_launcher::plugins::timer_session::InboxWindowsConsent;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use multi_launcher::settings::PluginMembershipTarget;
 
@@ -95,6 +96,15 @@ impl Retirements {
 fn membership_enabled(enabled: Option<&HashSet<String>>, pending: Option<PluginMembershipTarget>) -> bool {
     pending != Some(PluginMembershipTarget::NotificationInbox)
         && enabled.is_none_or(|set| set.contains(PluginMembershipTarget::NotificationInbox.id()))
+}
+
+fn mounted_provider_enabled(
+    enabled: Option<&HashSet<String>>,
+    pending: Option<PluginMembershipTarget>,
+    uncertain: bool,
+) -> bool {
+    // Search controls discovery. Mounted controls depend on provider membership.
+    !uncertain && membership_enabled(enabled, pending)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +265,7 @@ pub(super) struct InboxView {
     write_pending: Option<InboxWriteRequest>,
     settings: Option<SettingsEditor>,
     settings_revision: u64,
+    windows_consent: InboxWindowsConsent,
     notice: Option<String>,
     filter: ReadFilter,
     filters: Filters,
@@ -312,6 +323,7 @@ impl InboxView {
             write_pending: None,
             settings: None,
             settings_revision: 0,
+            windows_consent: InboxWindowsConsent::default(),
             notice: None,
             filter: ReadFilter::All,
             filters: Filters::default(),
@@ -340,6 +352,7 @@ impl InboxView {
     pub(super) fn retire(&mut self) {
         self.jump.retire();
         self.lifetime.retire();
+        self.windows_consent.stop();
         self.settings = None;
         self.open = false;
         self.pending = None;
@@ -354,6 +367,9 @@ impl InboxView {
         let Some(snapshot) = self.session.try_inbox_snapshot() else {
             return;
         };
+        if !snapshot.windows_capture_enabled() {
+            self.windows_consent.stop();
+        }
         if let Some(outcome) = self.write_pending.as_ref().and_then(|request| snapshot.write_outcome(request)) {
             self.write_pending = None;
             self.notice = commands::write_notice(outcome).map(str::to_owned);
@@ -393,9 +409,7 @@ impl InboxView {
         let root = root.read(cx);
         !root.restart_admission.is_fenced()
             && (self.presentation.popout || root.floating_workspace.focused_window() == Some(KEY))
-            && !plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending)
-                .is_some_and(|enabled| !enabled.contains("notification_inbox"))
-            && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "notification_inbox")
+            && mounted_provider_enabled(root.enabled_plugins.as_ref(), root.plugin_membership_pending, root.plugin_membership_uncertain)
     }
 
     fn begin_clear(&mut self, mount: MountIdentity, target: InboxClearTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -449,6 +463,7 @@ impl InboxView {
         };
         let root = owner.read(cx);
         self.host_current(root) && !root.restart_admission.is_fenced()
+            && mounted_provider_enabled(root.enabled_plugins.as_ref(), root.plugin_membership_pending, root.plugin_membership_uncertain)
             && root
                 .notification_inbox_view
                 .as_ref()
@@ -485,15 +500,7 @@ impl InboxView {
         };
         let root = owner.read(cx);
         if (!self.presentation.popout && root.floating_workspace.focused_window() != Some(KEY))
-            || plugin_editor::effective_membership(
-                root.enabled_plugins.as_ref(),
-                root.plugin_membership_pending,
-            )
-            .is_some_and(|enabled| !enabled.contains("notification_inbox"))
-            || !multi_launcher::settings::provider_search_capability_enabled(
-                root.enabled_capabilities.as_ref(),
-                "notification_inbox",
-            )
+            || !mounted_provider_enabled(root.enabled_plugins.as_ref(), root.plugin_membership_pending, root.plugin_membership_uncertain)
         {
             return;
         }
@@ -531,7 +538,7 @@ impl InboxView {
 
 impl RootWindow {
     pub(super) fn inbox_direct_current(&self, query: &str, action: &Action) -> bool {
-        membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+        mounted_provider_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending, self.plugin_membership_uncertain)
             && current_provider(query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
     }
 
@@ -546,7 +553,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if !self.notification_inbox_retirements.current(receipt)
-            || !membership_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending)
+            || !mounted_provider_enabled(self.enabled_plugins.as_ref(), self.plugin_membership_pending, self.plugin_membership_uncertain)
             || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notification_inbox")
             || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -646,7 +653,8 @@ impl Render for InboxView {
                 .child(self.jump.fixed_button(Button::new("inbox-presentation").small()
                     .debug_selector(|| "inbox-presentation".to_owned())
                     .label(if self.presentation.popout { "Dock" } else { "Pop Out" })
-                    .disabled(self.presentation.rehosting || self.composing(cx))
+                    .disabled(self.presentation.rehosting || self.composing(cx)
+                        || self.windows_consent.access() == multi_launcher::plugins::timer_session::InboxWindowsAccess::Requesting)
                     .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(mount, window, cx))),
                     "presentation", if self.presentation.popout { "Dock" } else { "Pop Out" }, &self.presentation_focus, cx))
                 .child(self.jump.button(
@@ -704,7 +712,7 @@ impl Render for InboxView {
             .child(
                 Label::new(format!(
                     "Windows notifications · {}",
-                    snapshot.windows_access_label()
+                    commands::windows_access(snapshot, &self.windows_consent).label()
                 ))
                 .id("inbox-windows"),
             )
@@ -1335,6 +1343,23 @@ mod tests {
         let reopened = super::ClearConfirmation { generation: 2, target: "same target" };
         assert_ne!(Some(&old), Some(&reopened));
         assert!(Some(&reopened) == Some(&reopened));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mounted_inbox_controls_survive_search_disabled_but_require_provider_membership() {
+        use super::{mounted_provider_enabled, PluginMembershipTarget};
+        use std::collections::{HashMap, HashSet};
+
+        let members = HashSet::from(["notification_inbox".to_owned()]);
+        let capabilities = HashMap::from([("notification_inbox".to_owned(), Vec::new())]);
+        let action = NotificationInboxPlugin.search("inbox").pop().unwrap();
+        assert!(!current_provider("inbox", &action, Some(&members), Some(&capabilities)));
+        assert!(mounted_provider_enabled(Some(&members), None, false));
+        assert!(!mounted_provider_enabled(Some(&HashSet::new()), None, false));
+        assert!(!mounted_provider_enabled(Some(&members), Some(PluginMembershipTarget::NotificationInbox), false));
+        assert!(!mounted_provider_enabled(None, Some(PluginMembershipTarget::NotificationInbox), false));
+        assert!(!mounted_provider_enabled(Some(&members), None, true));
+        assert!(mounted_provider_enabled(Some(&members), Some(PluginMembershipTarget::System), false));
     }
 
     #[test]

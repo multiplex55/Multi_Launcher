@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 pub(super) struct Viewport {
     fixed: gpui_kit::UniformListScrollHandle,
     wrapped: OnceCell<gpui_kit::ListState>,
+    right_fixed: gpui_kit::UniformListScrollHandle,
+    right_wrapped: OnceCell<gpui_kit::ListState>,
     colors: Rc<RefCell<Colors>>,
 }
 
@@ -20,15 +22,21 @@ impl Viewport {
         // A worker for the previous contents must never publish into this cache.
         self.colors = Rc::default();
         self.fixed.0.borrow_mut().deferred_scroll_to_item = None;
+        self.right_fixed.0.borrow_mut().deferred_scroll_to_item = None;
         if let Some(state) = self.wrapped.get() {
+            state.remeasure();
+        }
+        if let Some(state) = self.right_wrapped.get() {
             state.remeasure();
         }
     }
 
     fn wrapped_state(&self, count: usize) -> &ListState {
-        let state = self
-            .wrapped
-            .get_or_init(|| ListState::new(count, ListAlignment::Top, px(150.)));
+        Self::side_wrapped_state(&self.wrapped, count)
+    }
+
+    fn side_wrapped_state(cell: &OnceCell<ListState>, count: usize) -> &ListState {
+        let state = cell.get_or_init(|| ListState::new(count, ListAlignment::Top, px(150.)));
         if state.item_count() != count {
             let mut anchor = state.logical_scroll_top();
             if anchor.item_ix >= count {
@@ -47,9 +55,38 @@ impl Viewport {
         }
         if !wrap {
             self.fixed.scroll_to_item(index, ScrollStrategy::Nearest);
+            self.right_fixed
+                .scroll_to_item(index, ScrollStrategy::Nearest);
             return;
         }
-        let state = self.wrapped_state(count);
+        Self::reveal_wrapped(self.wrapped_state(count), index);
+        Self::reveal_wrapped(Self::side_wrapped_state(&self.right_wrapped, count), index);
+    }
+
+    pub(super) fn align_vertical(&self, enabled: bool, driver: DiffSide, wrap: bool, count: usize) {
+        // The shared list is the left viewport. When separating, start the
+        // right viewport at the same position. When joining, keep the driver.
+        let right_to_left = enabled && driver == DiffSide::Right;
+        if wrap {
+            let left = self.wrapped_state(count);
+            let right = Self::side_wrapped_state(&self.right_wrapped, count);
+            if right_to_left {
+                left.scroll_to(right.logical_scroll_top());
+            } else {
+                right.scroll_to(left.logical_scroll_top());
+            }
+        } else {
+            let left = self.fixed.0.borrow().base_handle.clone();
+            let right = self.right_fixed.0.borrow().base_handle.clone();
+            if right_to_left {
+                left.set_offset(right.offset());
+            } else {
+                right.set_offset(left.offset());
+            }
+        }
+    }
+
+    fn reveal_wrapped(state: &ListState, index: usize) {
         let viewport = state.viewport_bounds();
         if let Some(bounds) = state.bounds_for_item(index)
             && bounds.size.height <= viewport.size.height
@@ -70,18 +107,80 @@ impl Viewport {
     pub(super) fn rows(
         &self,
         id: u64,
-        count: usize,
+        projection: Rc<Vec<usize>>,
         wrap: bool,
+        sync_vertical: bool,
+        split: f32,
+        mount: MountIdentity,
         cx: &Context<DiffView>,
     ) -> AnyElement {
+        if sync_vertical {
+            return self.list_rows(id, projection, wrap, None, mount, cx);
+        }
+        let weights = pane_weights(split);
+        let owner = cx.weak_entity();
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .gap_2()
+            .children((0..2).map(|side| {
+                let owner = owner.clone();
+                div()
+                    .id(("diff-text-pane", side))
+                    .flex()
+                    .flex_col()
+                    .flex_basis(px(0.))
+                    .flex_grow(weights[side])
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .on_scroll(move |event, window, app| {
+                        if event.delta.pixel_delta(window.line_height()).y.is_zero() {
+                            return;
+                        }
+                        let _ = owner.update(app, |view, cx| {
+                            if view.callback_current(mount, window, cx)
+                                && view
+                                    .text_control_target()
+                                    .is_some_and(|target| target.id == id)
+                                && let Some(comparison) = view.comparisons.get_mut(&id)
+                            {
+                                comparison
+                                    .model
+                                    .scroll
+                                    .set_driver([DiffSide::Left, DiffSide::Right][side]);
+                            }
+                        });
+                    })
+                    .child(self.list_rows(id, projection.clone(), wrap, Some(side), mount, cx))
+            }))
+            .into_any_element()
+    }
+
+    fn list_rows(
+        &self,
+        id: u64,
+        projection: Rc<Vec<usize>>,
+        wrap: bool,
+        side: Option<usize>,
+        mount: MountIdentity,
+        cx: &Context<DiffView>,
+    ) -> AnyElement {
+        let count = projection.len();
         let owner = cx.weak_entity();
         let render = move |index, app: &App| {
             let view = owner.upgrade()?;
             let comparison = view.read(app).comparisons.get(&id)?;
-            row(comparison, index, &owner, app)
+            let index = *projection.get(index)?;
+            row(comparison, id, index, side, mount, &owner, app)
         };
         if wrap {
-            let state = self.wrapped_state(count);
+            let state = if side == Some(1) {
+                Self::side_wrapped_state(&self.right_wrapped, count)
+            } else {
+                self.wrapped_state(count)
+            };
             gpui_kit::list(state.clone(), move |index, _, app| {
                 render(index, app).unwrap_or_else(|| Empty.into_any_element())
             })
@@ -90,12 +189,17 @@ impl Viewport {
             .w_full()
             .into_any_element()
         } else {
-            gpui_kit::uniform_list("diff-text-rows", count, move |range, _, app| {
+            let (identity, handle) = if side == Some(1) {
+                ("diff-text-right-rows", &self.right_fixed)
+            } else {
+                ("diff-text-rows", &self.fixed)
+            };
+            gpui_kit::uniform_list(identity, count, move |range, _, app| {
                 range
                     .filter_map(|index| render(index, app))
                     .collect::<Vec<_>>()
             })
-            .track_scroll(&self.fixed)
+            .track_scroll(handle)
             .flex_1()
             .min_h(px(0.))
             .w_full()
@@ -127,17 +231,27 @@ fn row_status(kind: DiffRowKind, importance: ChangeImportance) -> &'static str {
 
 fn row(
     comparison: &Comparison,
+    id: u64,
     index: usize,
+    pane: Option<usize>,
+    mount: MountIdentity,
     owner: &WeakEntity<DiffView>,
     app: &App,
 ) -> Option<AnyElement> {
     let model = &comparison.model;
     let row = model.comparison.as_ref()?.rows.get(index)?;
+    let result = model.comparison.as_ref()?;
+    let target = TextNavigationTarget {
+        id,
+        sources: [result.left_source_id, result.right_source_id],
+        revisions: [result.left_revision, result.right_revision],
+    };
     let status = row_status(row.kind, row.importance);
     let weights = pane_weights(comparison.settings.pane_split);
     let cells = [row.left, row.right]
         .into_iter()
         .enumerate()
+        .filter(|(side, _)| pane.is_none_or(|pane| pane == *side))
         .map(|(side, line)| {
             let document = [&model.left, &model.right][side];
             let number = line.map_or_else(String::new, |i| (i + 1).to_string());
@@ -146,38 +260,96 @@ fn row(
                 .and_then(|range| document.source().get(range.clone()))
                 .unwrap_or("");
             let preview = preview(text);
-            let styles = if let Some(line) = line.filter(|_| model.syntax && !preview.is_empty()) {
+            let display = if model.visible_whitespace {
+                multi_launcher::diff::text_compare::visible_whitespace(&preview, model.visible_line_endings)
+            } else { preview.clone() };
+            let mut styles = if let Some(line) = line.filter(|_| model.syntax && !model.visible_whitespace && !preview.is_empty()) {
                 comparison
                     .viewport
                     .highlights(side, line, &preview, model, owner, app)
             } else {
                 Vec::new()
             };
-            let styled = StyledText::new(preview).with_highlights(styles);
+            let side_kind = [DiffSide::Left, DiffSide::Right][side];
+            let ranges = if side == 0 { &row.left_ranges } else { &row.right_ranges };
+            styles = mark_intraline(styles, ranges, &preview, model.visible_whitespace, model.current_intraline, index, side_kind);
+            let current_match = model.current_find_match.and_then(|i| model.find_matches.get(i))
+                .is_some_and(|m| m.row == index && m.side == side_kind);
+            let styled = StyledText::new(display).with_highlights(styles);
+            let selected = line.is_some_and(|line| model.source_line_selection.is_some_and(|s|
+                s.side == side_kind && (s.start..s.end).contains(&line)));
+            let bookmarked = line.is_some_and(|line| document.is_bookmarked(line));
+            let horizontal = model.scroll.offsets(side_kind).0;
+            let scroll_owner = owner.clone();
+            let owner = owner.clone();
             div()
                 .id(["diff-result-left", "diff-result-right"][side])
                 .flex()
                 .flex_basis(px(0.))
-                .flex_grow(weights[side])
+                .flex_grow(if pane.is_some() { 1. } else { weights[side] })
                 .min_w(px(0.))
                 .overflow_hidden()
                 .gap_1()
+                .when(selected || current_match, |cell| cell.bg(app.theme().list_active))
+                .when(!model.wrap, |cell| cell.on_scroll(move |event, window, app| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let dx = if event.modifiers.shift && delta.x.is_zero() { delta.y } else { delta.x };
+                    if dx.is_zero() { return; }
+                    let _ = scroll_owner.update(app, |view, cx| {
+                        if !view.callback_current(mount, window, cx) || view.text_control_target() != Some(target) {
+                            return;
+                        }
+                        let Some(comparison) = view.comparisons.get_mut(&id) else { return };
+                        let scroll = &mut comparison.model.scroll;
+                        let (x, y) = scroll.offsets(side_kind);
+                        let x = (x - dx.as_f32()).clamp(0., 4096.);
+                        scroll.drive(side_kind, x, y, 25., false);
+                        cx.notify();
+                    });
+                    if event.modifiers.shift || dx.as_f32().abs() >= delta.y.as_f32().abs() {
+                        app.stop_propagation();
+                    }
+                }))
+                .when_some(line, |cell, line| cell.on_mouse_down(gpui::MouseButton::Left, move |event, window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if view.callback_current(mount, window, cx) && !view.composing(cx)
+                            && view.text_control_target() == Some(target)
+                            && let Some(comparison) = view.comparisons.get_mut(&id)
+                        {
+                            let previous_side = comparison.model.active_side;
+                            if comparison.model.select_source_line(side_kind, line, event.modifiers.shift) {
+                                comparison.model.scroll.set_driver(side_kind);
+                                comparison.model.set_current_row(Some(index));
+                                comparison.model.pending_scroll_row = None;
+                                if previous_side != side_kind
+                                    && comparison.model.find_scope == multi_launcher::diff::text_compare::FindScope::CurrentSide
+                                {
+                                    comparison.model.refresh_find();
+                                }
+                                cx.notify();
+                            }
+                        }
+                    });
+                }))
                 .child(
                     div()
                         .max_w(gpui::relative(0.4))
                         .w(px(42.))
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .child(Label::new(number).truncate()),
+                        .child(Label::new(if bookmarked { format!("★ {number}") } else { number }).truncate()),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .overflow_hidden()
+                        .flex()
                         .when(model.wrap, |cell| cell.whitespace_normal())
-                        .when(!model.wrap, |cell| cell.whitespace_nowrap().text_ellipsis())
-                        .child(styled),
+                        .when(!model.wrap, |cell| cell.whitespace_nowrap())
+                        .child(div().font_family("Consolas")
+                            .when(!model.wrap, |text| text.flex_shrink_0().min_w_full().ml(px(-horizontal)))
+                            .child(styled)),
                 )
         });
     Some(
@@ -194,7 +366,9 @@ fn row(
             .gap_2()
             .when(model.wrap, |row| row.items_start())
             .when(!model.wrap, |row| row.items_center().h(px(25.)))
-            .child(div().w(px(80.)).flex_shrink_0().child(Label::new(status)))
+            .when(pane.is_none_or(|side| side == 0), |row| {
+                row.child(div().w(px(80.)).flex_shrink_0().child(Label::new(status)))
+            })
             .children(cells)
             .into_any_element(),
     )
@@ -205,6 +379,65 @@ fn preview(text: &str) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+fn mark_intraline(
+    styles: Vec<(Range<usize>, HighlightStyle)>,
+    ranges: &[multi_launcher::diff::text_compare::IntralineRange],
+    text: &str,
+    visible_whitespace: bool,
+    current: Option<multi_launcher::diff::text_compare::IntralineLocation>,
+    row: usize,
+    side: DiffSide,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let changes: Vec<_> = ranges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, range)| {
+            let mut bytes = range.byte_start..range.byte_end.min(text.len());
+            if visible_whitespace {
+                let start = text.get(..bytes.start)?;
+                let end = text.get(..bytes.end)?;
+                bytes = multi_launcher::diff::text_compare::visible_whitespace(start, false).len()
+                    ..multi_launcher::diff::text_compare::visible_whitespace(end, false).len();
+            }
+            (!bytes.is_empty() && (visible_whitespace || text.get(bytes.clone()).is_some()))
+                .then_some((index, bytes))
+        })
+        .collect();
+    let mut boundaries = Vec::new();
+    for (range, _) in &styles {
+        boundaries.extend([range.start, range.end]);
+    }
+    for (_, range) in &changes {
+        boundaries.extend([range.start, range.end]);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|pair| {
+            let range = pair[0]..pair[1];
+            let style = styles
+                .iter()
+                .find(|(span, _)| span.start <= range.start && span.end >= range.end)
+                .map(|(_, style)| *style);
+            let change = changes
+                .iter()
+                .find(|(_, span)| span.start <= range.start && span.end >= range.end);
+            if style.is_none() && change.is_none() {
+                return None;
+            }
+            let mut style = style.unwrap_or_default();
+            if let Some((index, _)) = change {
+                let active = current
+                    .is_some_and(|loc| loc.row == row && loc.side == side && loc.range == *index);
+                style.background_color =
+                    Some(gpui::rgba(if active { 0xf2a43a99 } else { 0xd08d4055 }).into());
+            }
+            Some((range, style))
+        })
+        .collect()
 }
 
 type Key = (usize, usize, bool);
@@ -352,7 +585,53 @@ fn highlight(
 
 #[cfg(test)]
 mod tests {
-    use super::{SyntaxCache, Viewport, highlight, pane_weights, preview};
+    use super::{SyntaxCache, Viewport, highlight, mark_intraline, pane_weights, preview};
+
+    #[test]
+    fn intraline_marks_preserve_utf8_boundaries_and_visible_whitespace() {
+        use multi_launcher::diff::model::DiffSide;
+        use multi_launcher::diff::text_compare::{IntralineLocation, IntralineRange};
+
+        let ranges = [IntralineRange {
+            grapheme_start: 1,
+            grapheme_end: 4,
+            byte_start: 1,
+            byte_end: 4,
+        }];
+        let source = "a \tbé";
+        let display = multi_launcher::diff::text_compare::visible_whitespace(source, false);
+        let styles = mark_intraline(
+            Vec::new(),
+            &ranges,
+            source,
+            true,
+            Some(IntralineLocation {
+                row: 3,
+                side: DiffSide::Left,
+                range: 0,
+            }),
+            3,
+            DiffSide::Left,
+        );
+        assert_eq!(styles.len(), 1);
+        assert_eq!(&display[styles[0].0.clone()], "·→   b");
+        assert!(styles[0].1.background_color.is_some());
+    }
+
+    #[test]
+    fn intraline_drops_ranges_outside_the_preview() {
+        use multi_launcher::diff::model::DiffSide;
+        use multi_launcher::diff::text_compare::IntralineRange;
+        let ranges = [IntralineRange {
+            grapheme_start: 0,
+            grapheme_end: 1,
+            byte_start: 1,
+            byte_end: 2,
+        }];
+        assert!(
+            mark_intraline(Vec::new(), &ranges, "é", false, None, 0, DiffSide::Left).is_empty()
+        );
+    }
 
     #[test]
     fn diff_text_reveal_anchors_unmeasured_rows_across_count_changes() {

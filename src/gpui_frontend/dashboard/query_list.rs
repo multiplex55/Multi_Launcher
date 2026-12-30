@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions and todo edit.";
+const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case and unit conversion.";
 const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
 const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
@@ -21,6 +21,7 @@ pub(super) enum Route {
     Omni,
     Notes,
     Todos,
+    Static(&'static str),
 }
 
 impl Route {
@@ -31,6 +32,7 @@ impl Route {
             Self::Omni => "omni_search",
             Self::Notes => "notes",
             Self::Todos => "todo",
+            Self::Static(id) => id,
         }
     }
 
@@ -41,6 +43,7 @@ impl Route {
             Self::Omni => OMNI_DISABLED,
             Self::Notes => NOTES_DISABLED,
             Self::Todos => TODOS_DISABLED,
+            Self::Static(_) => "Provider search is disabled in plugin settings.",
         }
     }
 
@@ -51,6 +54,7 @@ impl Route {
             Self::Omni => OMNI_UNAVAILABLE,
             Self::Notes => NOTES_UNAVAILABLE,
             Self::Todos => TODOS_UNAVAILABLE,
+            Self::Static(_) => "Provider search is unavailable.",
         }
     }
 }
@@ -59,6 +63,12 @@ fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let (clean, filters) = split_action_filters(query.trim());
     let mut tokens = clean.split_whitespace();
     let provider = tokens.next()?;
+    if provider.eq_ignore_ascii_case("case") || provider.eq_ignore_ascii_case("conv")
+        || provider.eq_ignore_ascii_case("convert")
+    {
+        let id = if provider.eq_ignore_ascii_case("case") { "text_case" } else { "unit_convert" };
+        return Some((Route::Static(id), clean, filters));
+    }
     let verb = tokens.next()?;
     let (route, prefix) = match (provider.to_ascii_lowercase().as_str(), verb.to_ascii_lowercase().as_str()) {
         ("bm", "list") => (Route::Bookmarks, "bm list"),
@@ -230,6 +240,21 @@ mod tests {
     };
     use multi_launcher::dashboard::widgets::RefreshMode;
     use std::time::Duration;
+
+    #[test]
+    fn static_searches_keep_filters_and_never_admit_other_prefixes() {
+        let config = QueryListConfig { query: " CaSe Hello !kind:other ".into(), ..Default::default() };
+        let (rows, ()) = read(&config, true, |provider, query| {
+            assert_eq!(provider, "text_case");
+            assert_eq!(query, "CaSe Hello");
+            Ok((vec![Action { label: "Hello".into(), desc: "Case".into(),
+                action: "clipboard:Hello".into(), args: None }], ()))
+        }).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(super::route("conv 1 m to cm").map(super::Route::engine), Some("unit_convert"));
+        assert!(super::route("cases something").is_none());
+        assert!(read::<()>(&config, false, |_, _| panic!("disabled")).is_err());
+    }
 
     #[test]
     fn query_list_badge_clears_button_only_when_the_snapped_badge_fits_the_card() {

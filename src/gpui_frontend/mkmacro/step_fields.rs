@@ -678,6 +678,11 @@ impl Manager {
         ordinary_row_index(&item.steps, &self.step_folds, receipt.key)
     }
 
+    pub(super) fn jump_to_step(&mut self, key: (u64, u64), window: &mut Window, cx: &mut Context<Self>) {
+        let receipt = self.step_row_receipt(key);
+        self.select_step_row(&receipt, RowSelectionInput::Click(Modifiers::default()), window, cx);
+    }
+
     fn select_step_row(
         &mut self,
         receipt: &RowReceipt,
@@ -1293,6 +1298,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         let content_has_disclosure = projection.block.is_some();
         let mut content = div().flex().items_center().gap(px(2.));
         if let Some(disclosure) = projection.block {
+            let target = format!("fold/{}/{}", receipt.key.0, receipt.key.1);
             let receipt = receipt.clone();
             let (glyph, label) = if disclosure.collapsed {
                 ("▶", "Expand block")
@@ -1300,7 +1306,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                 ("▼", "Collapse block")
             };
             content = content.child(
-                Button::new("mkmacro-step-fold")
+                self.jump.button(Button::new(format!("mkmacro-step-fold-{}-{}", receipt.key.0, receipt.key.1))
                     .small()
                     .w(px(19.))
                     .h(px(22.))
@@ -1326,7 +1332,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                             view.step_table_epoch = Arc::new(());
                             cx.notify();
                         }
-                    })),
+                    })), target, label, !locked, cx),
             );
         }
         let shares_disclosure_and_badge = content_has_disclosure && diagnostic.is_some();
@@ -1383,6 +1389,8 @@ Normal Run and macro hotkeys ignore breakpoints."
         };
         let number = self.step_drag_handle(&receipt, projection.source_index + 1, selection,
             !locked && !self.preserves_numeric_text(cx), cx);
+        let number = self.jump.target(number, format!("step/{owner}/{}", step.id), "Step",
+            TargetKind::Action, commands.then(|| self.step_table_focus.clone()), cx);
         let striped = projection.visible_index % 2 == 0;
         let action = if flat && diagnostic.is_none() {
             Self::step_cell(

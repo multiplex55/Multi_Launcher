@@ -1,5 +1,7 @@
 //! Retained File Operations Center. Draft editing and shared read-only transfer review.
 use super::*;
+mod job_details;
+mod jump;
 use gpui_kit::{base::RadioGroup, component::radio::Radio};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
@@ -12,6 +14,7 @@ use multi_launcher::{
         PreparedReceiptRetry, PreparedReceiptUndo, ReceiptDetail, ReceiptEntryDetail,
         ReceiptEntryStatus, ReceiptEvidenceRole, ReceiptHealth, ReceiptObservation, ReceiptSummary,
         InterruptedTransfer, ReceiptTarget, TransferHistoryError, TransferHistoryQuery, TransferHistoryValue, TransferReceiptId,
+        TransferJobInfo, TransferJobStatus, TransferQueueSnapshot,
     },
     plugin::Plugin,
     plugins::file_operations::FileOperationsPlugin,
@@ -465,6 +468,9 @@ pub(super) struct FileOperationsCenterView {
     reveal_job: Option<TransferJobId>,
     body_scroll: ScrollHandle,
     reorder_pending: bool,
+    result_pages: HashMap<TransferJobId, usize>,
+    expanded_sources: HashSet<TransferJobId>,
+    jump: jump::Paint,
 }
 
 impl FileOperationsCenterView {
@@ -489,6 +495,7 @@ impl FileOperationsCenterView {
             draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), reorder_pending: false, reveal_job: None,
             body_scroll: ScrollHandle::new(),
+            result_pages: HashMap::new(), expanded_sources: HashSet::new(), jump: jump::Paint::default(),
         };
         view.watch_queue(cx);
         view
@@ -862,6 +869,7 @@ impl FileOperationsCenterView {
         let Some(permit) = self.admission.admit() else { return; };
         let client = {
             let jobs = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !queue_command_current(&jobs.snapshot(), &command) { return; }
             match command {
                 QueueCommand::Pause(id) => { jobs.pause(id); cx.notify(); return; }
                 QueueCommand::Resume(id) => { jobs.resume(id); cx.notify(); return; }
@@ -896,6 +904,35 @@ impl FileOperationsCenterView {
         }).detach();
     }
 
+    fn inspect_job_receipt(&mut self, mount: MountIdentity, job: TransferJobId, receipt: TransferReceiptId, cx: &mut Context<Self>) {
+        if self.mount != mount || self.history.busy() { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        if !snapshot.history.iter().any(|row| row.id == job && row.receipt_id == Some(receipt)) { return; }
+        self.history_action(mount, HistoryIntent::Detail(receipt), cx);
+    }
+
+    fn result_page(&mut self, ticket: Ticket, id: TransferJobId, result: Arc<multi_launcher::file_transfer::TransferJobResult>, displayed_page: usize, page: usize, cx: &mut Context<Self>) {
+        if !self.current(ticket, cx) { return; }
+        if self.result_pages.get(&id).copied().unwrap_or(0) != displayed_page { return; }
+        let (_, Some(report)) = job_details::report(&result) else { return; };
+        if page >= report.rows.len().div_ceil(job_details::RESULT_PAGE_ROWS).max(1) { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        if !snapshot.history.iter().any(|row| row.id == id && row.result.as_ref().is_some_and(|r| Arc::ptr_eq(r, &result))) { return; }
+        self.result_pages.insert(id, page);
+        cx.notify();
+    }
+
+    fn toggle_job_sources(&mut self, ticket: Ticket, id: TransferJobId, expanded: bool, cx: &mut Context<Self>) {
+        if !self.current(ticket, cx) || self.expanded_sources.contains(&id) != expanded { return; }
+        let Some(root) = self.root.upgrade() else { return; };
+        let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
+        if !snapshot.queued.iter().any(|job| job.id == id && job.roots.len() > 1) { return; }
+        if expanded { self.expanded_sources.remove(&id); } else { self.expanded_sources.insert(id); }
+        cx.notify();
+    }
+
     fn ensure_history(&mut self, cx: &mut Context<Self>) {
         if !self.history.initialized && !self.history.busy() && self.current(self.draft.ticket(self.mount), cx) {
             self.history_query(HistoryIntent::Interrupted, cx);
@@ -912,7 +949,9 @@ impl FileOperationsCenterView {
     fn history_query(&mut self, intent: HistoryIntent, cx: &mut Context<Self>) {
         if !self.current(self.draft.ticket(self.mount), cx) || self.history.busy() { return; }
         match intent {
-            HistoryIntent::Detail(id) if !self.history.summaries.iter().any(|s| s.id == Some(id)) => return,
+            HistoryIntent::Detail(id) if !self.history.summaries.iter().any(|s| s.id == Some(id))
+                && !self.root.upgrade().is_some_and(|root| root.read(cx).transfer_jobs.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner).snapshot().history.iter().any(|job| job.receipt_id == Some(id))) => return,
             HistoryIntent::Recover(id, node, verb) if !self.history.detail.as_ref().is_some_and(|d|
                 d.summary.id == Some(id) && d.entries.iter().any(|e| e.index == node && recovery_eligible(d, e, verb))) => return,
             _ => {}
@@ -1103,6 +1142,26 @@ impl FileOperationsCenterView {
 
 enum QueueCommand { Pause(TransferJobId), Resume(TransferJobId), Cancel(TransferJobId), Reorder(QueueMove) }
 
+fn can_pause(status: TransferJobStatus) -> bool {
+    matches!(status, TransferJobStatus::Preparing | TransferJobStatus::Running)
+}
+fn can_resume(status: TransferJobStatus) -> bool {
+    matches!(status, TransferJobStatus::PauseRequested | TransferJobStatus::Paused)
+}
+fn can_cancel_active(status: TransferJobStatus) -> bool {
+    can_pause(status) || can_resume(status)
+}
+fn queue_command_current(snapshot: &TransferQueueSnapshot, command: &QueueCommand) -> bool {
+    match command {
+        QueueCommand::Pause(id) => snapshot.active.as_ref().is_some_and(|job| job.id == *id && can_pause(job.status)),
+        QueueCommand::Resume(id) => snapshot.active.as_ref().is_some_and(|job| job.id == *id && can_resume(job.status)),
+        QueueCommand::Cancel(id) => snapshot.active.as_ref().is_some_and(|job| job.id == *id && can_cancel_active(job.status))
+            || snapshot.queued.iter().any(|job| job.id == *id && job.status == TransferJobStatus::Queued),
+        QueueCommand::Reorder(step) => snapshot.queued.iter().map(|job| (job.id, job.armed))
+            .eq(step.displayed.iter().copied()),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MoveDirection { Up, Down }
 
@@ -1139,7 +1198,7 @@ impl QueueMove {
 }
 
 impl Render for FileOperationsCenterView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ticket = self.draft.ticket(self.mount);
         let scope = self.draft.review.as_ref().map(|review| (ticket, review.generation()));
         if self.selection_scope != scope {
@@ -1147,6 +1206,8 @@ impl Render for FileOperationsCenterView {
             self.alternative = None;
             self.selection_scope = scope;
         }
+        let publisher = self.prepare_jump(window, cx);
+        let jump = self.jump.clone();
         let busy = self.draft.pending.is_some() || self.close_blocked();
         let root = self.root.clone();
         let action = self.draft.action;
@@ -1159,11 +1220,11 @@ impl Render for FileOperationsCenterView {
                 (ActionKind::Duplicate, "Duplicate", "file-operations-duplicate"),
             ].into_iter().map(|(kind, label, id)| {
                 let weak = cx.weak_entity();
-                Radio::new(id).checked(action == kind).disabled(busy)
+                jump.radio(Radio::new(id).checked(action == kind).disabled(busy)
                     .accessibility_label(label).child(Label::new(label))
                     .on_change(move |_, _, app| {
                         let _ = weak.update(app, |view, cx| view.edit(ticket, kind, verify, cx));
-                    })
+                    }), id, label, !busy, cx)
             }));
         let weak = cx.weak_entity();
         let verification = Checkbox::new("file-operations-verify")
@@ -1175,13 +1236,14 @@ impl Render for FileOperationsCenterView {
                     view.edit(ticket, action, state == CheckboxState::Checked, cx);
                 });
             });
+        let verification = jump.checkbox(verification, "verify", "Verify copied data", !busy, cx);
         let pickers = div().flex().flex_wrap().gap_2().children([
             (PickerKind::Files, "Choose files…", "file-operations-choose"),
             (PickerKind::Folder, "Choose folder…", "file-operations-folder"),
             (PickerKind::Destination, "Choose destination…", "file-operations-destination"),
         ].into_iter().map(|(kind, label, id)| {
-            Button::new(id).label(label).disabled(busy)
-                .on_click(cx.listener(move |view, _, window, cx| view.choose(ticket, kind, window, cx)))
+            jump.button(!(busy), id, label, Button::new(id).label(label).disabled(busy)
+                .on_click(cx.listener(move |view, _, window, cx| view.choose(ticket, kind, window, cx))), cx)
         }));
         let mut body = div()
             .id("file-operations-body")
@@ -1196,7 +1258,7 @@ impl Render for FileOperationsCenterView {
             .child(actions)
             .child(verification)
             .child(pickers)
-            .child(Button::new("file-operations-clear-draft").label("Clear draft")
+            .child(jump.button(!(busy || self.draft.sources.is_empty()), "file-operations-clear-draft", "Clear draft", Button::new("file-operations-clear-draft").label("Clear draft")
                 .disabled(busy || self.draft.sources.is_empty())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if view.current(ticket, cx) && view.draft.pending.is_none() && view.draft.picker.is_none() {
@@ -1207,7 +1269,7 @@ impl Render for FileOperationsCenterView {
                         view.draft.destination = None;
                         cx.notify();
                     }
-                })))
+                })), cx))
             .child(Label::new(format!("Sources: {}", self.draft.sources.len())));
         for (index, source) in self.draft.sources.iter().enumerate() {
             body = body.child(Label::new(source.display().to_string())
@@ -1218,14 +1280,14 @@ impl Render for FileOperationsCenterView {
                 .id("file-operations-destination-path").whitespace_normal());
         }
         let mut controls = div().flex().flex_wrap().gap_2().child(
-            Button::new("file-operations-review")
+            jump.button(!(busy || self.draft.sources.is_empty() || self.draft.transfer().is_none()), "file-operations-review", "Review", Button::new("file-operations-review")
                 .label("Review")
                 .disabled(busy || self.draft.sources.is_empty() || self.draft.transfer().is_none())
-                .on_click(cx.listener(move |view, _, _, cx| view.review(ticket, cx))),
+                .on_click(cx.listener(move |view, _, _, cx| view.review(ticket, cx))), cx),
         );
         if self.draft.pending.is_some() || self.draft.review.is_some() {
             controls = controls.child(
-                Button::new("file-operations-cancel")
+                jump.button(!(self.draft.picker.is_some()), "file-operations-cancel", "Cancel review", Button::new("file-operations-cancel")
                     .label("Cancel review")
                     .disabled(self.draft.picker.is_some())
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1234,7 +1296,7 @@ impl Render for FileOperationsCenterView {
                             view.draft.notice = Some("Review cancelled.".into());
                             cx.notify();
                         }
-                    })),
+                    })), cx),
             );
         }
         body = body.child(controls);
@@ -1257,7 +1319,7 @@ impl Render for FileOperationsCenterView {
             let pages = review.rows().len().div_ceil(PAGE_ROWS).max(1);
             let page = self.draft.review_page.min(pages - 1);
             let page_button = |id: &'static str, label: &'static str, target: Option<usize>| {
-                Button::new(id).label(label).disabled(busy || target.is_none())
+                jump.button(!(busy || target.is_none()), id, label, Button::new(id).label(label).disabled(busy || target.is_none())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(target) = target
                             && view.current(ticket, cx) && view.draft.picker.is_none()
@@ -1266,7 +1328,7 @@ impl Render for FileOperationsCenterView {
                             view.draft.review_page = target;
                             cx.notify();
                         }
-                    }))
+                    })), cx)
             };
             body = body.child(div().flex().flex_wrap().gap_2()
                 .child(page_button("file-operations-prev", "Previous review page", page.checked_sub(1)))
@@ -1307,7 +1369,7 @@ impl Render for FileOperationsCenterView {
                     let mut choices = div().flex().flex_wrap().gap_2();
                     if matches!(row.state(), ReviewState::Conflict(_)) {
                         let selected = self.selected.contains(&node);
-                        choices = choices.child(Button::new(format!("select-{index}"))
+                        choices = choices.child(jump.button(!(busy), format!("select-{index}"), if selected { "Deselect" } else { "Select" }, Button::new(format!("select-{index}"))
                             .label(if selected { "Deselect" } else { "Select" }).disabled(busy)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if view.current(ticket, cx) && view.draft.pending.is_none()
@@ -1315,7 +1377,7 @@ impl Render for FileOperationsCenterView {
                                     if !view.selected.remove(&node) { view.selected.insert(node); }
                                     cx.notify();
                                 }
-                            })));
+                            })), cx));
                     }
                     for (label, allowed, choice) in [
                         ("Reset", true, ReviewChoice::Reset),
@@ -1323,14 +1385,14 @@ impl Render for FileOperationsCenterView {
                         ("Replace", source_kind == Some(EntryKind::File) && target_kind == Some(EntryKind::File), ReviewChoice::Replace),
                         ("Merge", source_kind == Some(EntryKind::Directory) && target_kind == Some(EntryKind::Directory), ReviewChoice::Merge),
                     ] {
-                        choices = choices.child(Button::new(format!("{label}-{index}")).label(label)
+                        choices = choices.child(jump.button(!(busy || !allowed), format!("{label}-{index}"), label, Button::new(format!("{label}-{index}")).label(label)
                             .disabled(busy || !allowed)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 let choice = choice.clone();
                                 view.review_choice(ticket, generation, move |review, cancel| review.choose(generation, node, choice, cancel).map_err(|e| e.to_string()), cx);
-                            })));
+                            })), cx));
                     }
-                    choices = choices.child(Button::new(format!("keep-{index}")).label("Keep both…").disabled(busy || !matches!(row.state(), ReviewState::Conflict(_)))
+                    choices = choices.child(jump.button(!(busy || !matches!(row.state(), ReviewState::Conflict(_))), format!("keep-{index}"), "Keep both…", Button::new(format!("keep-{index}")).label("Keep both…").disabled(busy || !matches!(row.state(), ReviewState::Conflict(_)))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.current(ticket, cx) && view.draft.pending.is_none()
                                 && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation) {
@@ -1338,12 +1400,12 @@ impl Render for FileOperationsCenterView {
                                 view.alternative = Some((node, input));
                                 cx.notify();
                             }
-                        })));
+                        })), cx));
                     body = body.child(choices);
                     if let Some((_, input)) = self.alternative.as_ref().filter(|(id, _)| *id == node) {
                         let input = input.clone();
-                        body = body.child(div().flex().gap_2().child(Input::new(&input).disabled(busy))
-                            .child(Button::new(format!("confirm-keep-{index}")).label("Use name").disabled(busy)
+                        body = body.child(div().flex().gap_2().child(jump.input(Input::new(&input).disabled(busy), format!("input/row/{node:?}"), "Alternative filename", input.focus_handle(cx), cx))
+                            .child(jump.button(!(busy), format!("confirm-keep-{index}"), "Use name", Button::new(format!("confirm-keep-{index}")).label("Use name").disabled(busy)
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     let name = input.read(cx).value();
                                     match TransferLeaf::new(std::ffi::OsStr::new(name.as_ref())) {
@@ -1351,7 +1413,7 @@ impl Render for FileOperationsCenterView {
                                             review.choose(generation, node, ReviewChoice::KeepBoth(leaf), cancel).map_err(|e| e.to_string()), cx),
                                         Err(error) => { view.draft.notice = Some(error.to_string()); cx.notify(); }
                                     }
-                                }))));
+                                })), cx)));
                     }
                 }
             }
@@ -1375,16 +1437,16 @@ impl Render for FileOperationsCenterView {
             for (label, choice) in [("Skip selected", GroupChoice::Skip), ("Replace selected", GroupChoice::Replace)] {
                 let nodes: Vec<_> = self.selected.iter().copied().collect();
                 let allowed = compatible && (matches!(choice, GroupChoice::Skip) || selected_class == Some((EntryKind::File, EntryKind::File)));
-                group = group.child(Button::new(label).label(label).disabled(busy || nodes.is_empty() || !allowed)
+                group = group.child(jump.button(!(busy || nodes.is_empty() || !allowed), label, label, Button::new(label).label(label).disabled(busy || nodes.is_empty() || !allowed)
                     .on_click(cx.listener(move |view, _, _, cx| {
                         let nodes = nodes.clone();
                         view.review_choice(ticket, generation, move |review, cancel|
                             review.choose_group(generation, &nodes, choice, cancel).map_err(|e| e.to_string()), cx);
-                    })));
+                    })), cx));
             }
-            body = body.child(group).child(Button::new("queue-reviewed-transfer").label("Queue reviewed transfer")
+            body = body.child(group).child(jump.button(!(busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_)))), "queue-reviewed-transfer", "Queue reviewed transfer", Button::new("queue-reviewed-transfer").label("Queue reviewed transfer")
                 .disabled(busy || review.rows().iter().any(|r| matches!(r.state(), ReviewState::Conflict(_) | ReviewState::WaitingParent { .. } | ReviewState::Blocked(_))))
-                .on_click(cx.listener(move |view, _, _, cx| view.queue(ticket, generation, cx))));
+                .on_click(cx.listener(move |view, _, _, cx| view.queue(ticket, generation, cx))), cx));
         }
         if let Some(root) = self.root.upgrade() {
             let snapshot = root.read(cx).transfer_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot();
@@ -1394,9 +1456,9 @@ impl Render for FileOperationsCenterView {
             let awaiting_start = snapshot.queued.iter().any(|job| !job.armed);
             body = body.child(Label::new("Transfer queue"))
                 .when(awaiting_start, |body| body.child(Label::new("Queued. Select Start to run the job.").id("transfer-start-hint")))
-                .child(Button::new("start-transfers").label("Start")
+                .child(jump.button(!(order_busy || !awaiting_start), "start-transfers", "Start", Button::new("start-transfers").label("Start")
                     .disabled(order_busy || !awaiting_start)
-                    .on_click(cx.listener(move |view, _, window, cx| view.start_queue(ticket, &start_order, window, cx))));
+                    .on_click(cx.listener(move |view, _, window, cx| view.start_queue(ticket, &start_order, window, cx))), cx));
             if snapshot.persistence_uncertain || snapshot.newer_snapshot_incomplete {
                 body = body.child(Label::new("Transfer history persistence needs attention."));
             }
@@ -1425,47 +1487,96 @@ impl Render for FileOperationsCenterView {
                     });
                 })
             });
+            self.result_pages.retain(|id, _| snapshot.history.iter().any(|job| job.id == *id));
+            self.expanded_sources.retain(|id| snapshot.queued.iter().any(|job| job.id == *id));
             if let Some(job) = &snapshot.active {
                 let id = job.id;
-                body = body.child(job_row(id).child(Label::new(format!("{}Active #{} · {:?} · {} / {} files", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), job.status, job.progress.completed_files, job.progress.total_files)).id(format!("active-transfer-label-{}", id.get()))))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("pause-transfer").label("Pause")
-                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Pause(id), cx))))
-                        .child(Button::new("resume-transfer").label("Resume")
-                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Resume(id), cx))))
-                        .child(Button::new("cancel-active-transfer").label("Cancel")
-                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx)))));
+                let mut controls = div().flex().gap_2();
+                if can_resume(job.status) {
+                    controls = controls.child(jump.button(true, format!("resume-transfer-{}", id.get()), "Resume", Button::new(format!("resume-transfer-{}", id.get())).label("Resume")
+                        .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Resume(id), cx))), cx));
+                } else {
+                    controls = controls.child(jump.button(!(!can_pause(job.status)), format!("pause-transfer-{}", id.get()), "Pause", Button::new(format!("pause-transfer-{}", id.get())).label("Pause")
+                        .disabled(!can_pause(job.status))
+                        .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Pause(id), cx))), cx));
+                }
+                controls = controls.child(jump.button(!(!can_cancel_active(job.status)), format!("cancel-active-transfer-{}", id.get()), "Cancel", Button::new(format!("cancel-active-transfer-{}", id.get())).label("Cancel")
+                    .disabled(!can_cancel_active(job.status))
+                    .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))), cx));
+                body = body.child(job_row(id).child(job_details::details(job, self.activity_job == Some(id), true)).child(controls));
             }
             for (index, job) in snapshot.queued.iter().enumerate() {
                 let id = job.id;
                 let up = QueueMove::new(&displayed, index, MoveDirection::Up);
                 let down = QueueMove::new(&displayed, index, MoveDirection::Down);
-                let name = job.roots.first().map(|p| p.display().to_string()).unwrap_or_default();
-                body = body.child(job_row(id).child(Label::new(format!("{}#{} · {} · {}", if self.activity_job == Some(id) { "▶ " } else { "" }, id.get(), name, if job.armed { "Starting" } else { "Queued" })).id(format!("queued-transfer-label-{}", id.get()))))
-                    .child(div().flex().gap_2()
-                        .child(Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
-                            .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))))
-                        .child(Button::new(format!("move-queued-{}", id.get())).label("Move up").disabled(order_busy || up.is_none())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if !view.order_current(ticket, window, cx) { return; }
-                                if let Some(step) = &up { view.queue_command(ticket, QueueCommand::Reorder(step.clone()), cx); }
-                            })))
-                        .child(Button::new(format!("move-down-queued-{}", id.get())).label("Move down").disabled(order_busy || down.is_none())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if !view.order_current(ticket, window, cx) { return; }
-                                if let Some(step) = &down { view.queue_command(ticket, QueueCommand::Reorder(step.clone()), cx); }
-                            }))));
+                let mut controls = div().flex().gap_2()
+                    .child(jump.button(true, format!("cancel-queued-{}", id.get()), "Cancel", Button::new(format!("cancel-queued-{}", id.get())).label("Cancel")
+                        .on_click(cx.listener(move |view, _, _, cx| view.queue_command(ticket, QueueCommand::Cancel(id), cx))), cx));
+                if up.is_some() {
+                    controls = controls.child(jump.button(!(order_busy), format!("move-up-queued-{}", id.get()), "Move up", Button::new(format!("move-up-queued-{}", id.get())).label("Move up").disabled(order_busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.order_current(ticket, window, cx) { return; }
+                            if let Some(step) = &up { view.queue_command(ticket, QueueCommand::Reorder(step.clone()), cx); }
+                        })), cx));
+                }
+                if down.is_some() {
+                    controls = controls.child(jump.button(!(order_busy), format!("move-down-queued-{}", id.get()), "Move down", Button::new(format!("move-down-queued-{}", id.get())).label("Move down").disabled(order_busy)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if !view.order_current(ticket, window, cx) { return; }
+                            if let Some(step) = &down { view.queue_command(ticket, QueueCommand::Reorder(step.clone()), cx); }
+                        })), cx));
+                }
+                let expanded = self.expanded_sources.contains(&id);
+                let mut row = job_row(id).child(job_details::details(job, self.activity_job == Some(id), expanded));
+                if job.roots.len() > 1 {
+                    let label = if expanded { "Hide sources".to_owned() } else { format!("All {} sources", job.roots.len()) };
+                    let button = Button::new(format!("transfer-{}-sources", id.get())).label(label.clone())
+                        .on_click(cx.listener(move |view, _, _, cx| view.toggle_job_sources(ticket, id, expanded, cx)));
+                    row = row.child(jump.button(true, format!("transfer-{}-sources", id.get()), &label, button, cx));
+                }
+                body = body.child(row.child(controls));
             }
             body = body.child(Label::new("Transfer job history"));
             for job in &snapshot.history {
-                body = body.child(job_row(job.id).child(Label::new(format!("{}#{} · {:?}", if self.activity_job == Some(job.id) { "▶ " } else { "" }, job.id.get(), job.status)).id(format!("history-transfer-label-{}", job.id.get()))));
+                let id = job.id;
+                body = body.child(job_row(id).child(job_details::details(job, self.activity_job == Some(id), true)));
+                if let Some(result) = &job.result {
+                    let (messages, report) = job_details::report(result);
+                    for (index, message) in messages.into_iter().enumerate() {
+                        body = body.child(Label::new(message).id(format!("transfer-{}-outcome-{index}", id.get())).whitespace_normal());
+                    }
+                    if let Some(report) = report {
+                        let pages = report.rows.len().div_ceil(job_details::RESULT_PAGE_ROWS).max(1);
+                        let page = self.result_pages.get(&id).copied().unwrap_or(0).min(pages - 1);
+                        if pages > 1 {
+                            let previous = result.clone();
+                            let next = result.clone();
+                            body = body.child(div().flex().gap_2()
+                                .child(jump.button(!(page == 0), format!("transfer-{}-previous", id.get()), "Previous results", Button::new(format!("transfer-{}-previous", id.get())).label("Previous results").disabled(page == 0)
+                                    .on_click(cx.listener(move |view, _, _, cx| view.result_page(ticket, id, previous.clone(), page, page.saturating_sub(1), cx))), cx))
+                                .child(Label::new(format!("Results {} / {pages}", page + 1)))
+                                .child(jump.button(!(page + 1 >= pages), format!("transfer-{}-next", id.get()), "Next results", Button::new(format!("transfer-{}-next", id.get())).label("Next results").disabled(page + 1 >= pages)
+                                    .on_click(cx.listener(move |view, _, _, cx| view.result_page(ticket, id, next.clone(), page, page + 1, cx))), cx)));
+                        }
+                        for (row_index, row) in report.rows.iter().enumerate().skip(page * job_details::RESULT_PAGE_ROWS).take(job_details::RESULT_PAGE_ROWS) {
+                            for (line_index, line) in job_details::row_lines(&row.state).into_iter().enumerate() {
+                                body = body.child(Label::new(line)
+                                    .id(format!("transfer-{}-result-{row_index}-{line_index}", id.get())).whitespace_normal());
+                            }
+                        }
+                    }
+                }
+                if let Some(receipt) = job.receipt_id {
+                    body = body.child(jump.button(!(self.history.busy()), format!("transfer-{}-receipt", id.get()), "Inspect receipt", Button::new(format!("transfer-{}-receipt", id.get())).label("Inspect receipt").disabled(self.history.busy())
+                        .on_click(cx.listener(move |view, _, _, cx| view.inspect_job_receipt(mount, id, receipt, cx))), cx));
+                }
             }
         }
         let history_busy = self.history.busy();
         let history_mount = self.mount;
         body = body.child(Label::new("Durable receipt history"))
-            .child(Button::new("receipt-history-refresh").label("Refresh history").disabled(history_busy)
-                .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Interrupted, cx))));
+            .child(jump.button(!(history_busy), "receipt-history-refresh", "Refresh history", Button::new("receipt-history-refresh").label("Refresh history").disabled(history_busy)
+                .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Interrupted, cx))), cx));
         if history_busy { body = body.child(Label::new("Reading or reviewing receipt evidence…")); }
         if let Some(message) = &self.history.notice {
             body = body.child(Label::new(message.clone()).id("receipt-history-notice").whitespace_normal());
@@ -1476,8 +1587,8 @@ impl Render for FileOperationsCenterView {
             let selected = row.clone();
             body = body.child(Label::new(format!("{id} · {:?} · {} items", row.action, row.item_count))
                 .id(format!("interrupted-transfer-{id}")))
-                .child(Button::new(format!("interrupted-preview-{id}")).label("Preview discard").disabled(history_busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.preview_interrupted(history_mount, &selected, cx))));
+                .child(jump.button(!(history_busy), format!("interrupted-preview-{id}"), "Preview discard", Button::new(format!("interrupted-preview-{id}")).label("Preview discard").disabled(history_busy)
+                    .on_click(cx.listener(move |view, _, _, cx| view.preview_interrupted(history_mount, &selected, cx))), cx));
         }
         if let Some(preview) = &self.history.interrupted_preview {
             let row = &preview.row;
@@ -1490,10 +1601,10 @@ impl Render for FileOperationsCenterView {
                 .child(Label::new(format!("Source: {}", row.source)).id(format!("interrupted-source-{id}")).whitespace_normal())
                 .child(Label::new(format!("Destination: {}", row.destination)).id(format!("interrupted-destination-{id}")).whitespace_normal())
                 .child(Label::new("Discard removes this interrupted queue entry. Files are unchanged."))
-                .child(Button::new(format!("interrupted-confirm-{id}")).label("Confirm Discard").disabled(history_busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.confirm_discard(&confirm, cx))))
-                .child(Button::new(format!("interrupted-cancel-{id}")).label("Cancel")
-                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_interrupted(&cancel, cx))));
+                .child(jump.button(!(history_busy), format!("interrupted-confirm-{id}"), "Confirm Discard", Button::new(format!("interrupted-confirm-{id}")).label("Confirm Discard").disabled(history_busy)
+                    .on_click(cx.listener(move |view, _, _, cx| view.confirm_discard(&confirm, cx))), cx))
+                .child(jump.button(true, format!("interrupted-cancel-{id}"), "Cancel", Button::new(format!("interrupted-cancel-{id}")).label("Cancel")
+                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_interrupted(&cancel, cx))), cx));
         }
         if self.history.discarding.is_some() {
             body = body.child(Label::new("Discarding interrupted entry…").id("interrupted-discarding"));
@@ -1506,8 +1617,8 @@ impl Render for FileOperationsCenterView {
             };
             body = body.child(Label::new(format!("{id} · {:?} · {} completed / {} remaining",
                 summary.health, summary.completed, summary.remaining)).id(format!("receipt-summary-{id}")))
-                .child(Button::new(format!("receipt-detail-{id}")).label("Receipt details").disabled(history_busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Detail(id), cx))));
+                .child(jump.button(!(history_busy), format!("receipt-detail-{id}"), "Receipt details", Button::new(format!("receipt-detail-{id}")).label("Receipt details").disabled(history_busy)
+                    .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Detail(id), cx))), cx));
         }
         if let Some(detail) = &self.history.detail {
             if let Some(id) = detail.summary.id {
@@ -1516,11 +1627,11 @@ impl Render for FileOperationsCenterView {
                 body = body.child(Label::new(format!("Receipt {id} · {:?} · trusted: {} · complete outline: {}",
                     detail.summary.health, detail.trusted_prefix, detail.outline_complete)))
                     .child(div().flex().gap_2()
-                        .child(Button::new(format!("receipt-prev-{id}")).label("Previous receipt page").disabled(page == 0)
-                            .on_click(cx.listener(move |view, _, _, cx| view.history_page(history_mount, id, page.saturating_sub(1), cx))))
+                        .child(jump.button(!(page == 0), format!("receipt-prev-{id}"), "Previous receipt page", Button::new(format!("receipt-prev-{id}")).label("Previous receipt page").disabled(page == 0)
+                            .on_click(cx.listener(move |view, _, _, cx| view.history_page(history_mount, id, page.saturating_sub(1), cx))), cx))
                         .child(Label::new(format!("Page {} / {pages}", page + 1)))
-                        .child(Button::new(format!("receipt-next-{id}")).label("Next receipt page").disabled(page + 1 >= pages)
-                            .on_click(cx.listener(move |view, _, _, cx| view.history_page(history_mount, id, page + 1, cx)))));
+                        .child(jump.button(!(page + 1 >= pages), format!("receipt-next-{id}"), "Next receipt page", Button::new(format!("receipt-next-{id}")).label("Next receipt page").disabled(page + 1 >= pages)
+                            .on_click(cx.listener(move |view, _, _, cx| view.history_page(history_mount, id, page + 1, cx))), cx)));
                 for entry in detail.entries.iter().skip(page * 50).take(50) {
                     let node = entry.index;
                     let target = match &entry.intended_target {
@@ -1536,9 +1647,9 @@ impl Render for FileOperationsCenterView {
                             .id(format!("receipt-{id}-node-{node}-evidence-{index}")).whitespace_normal());
                     }
                     for (verb, label, key) in [(RecoveryVerb::Retry, "Retry", "retry"), (RecoveryVerb::Undo, "Undo", "undo")] {
-                        body = body.child(Button::new(format!("receipt-{id}-node-{node}-{key}")).label(label)
+                        body = body.child(jump.button(!(history_busy || !recovery_eligible(detail, entry, verb)), format!("receipt-{id}-node-{node}-{key}"), label, Button::new(format!("receipt-{id}-node-{node}-{key}")).label(label)
                             .disabled(history_busy || !recovery_eligible(detail, entry, verb))
-                            .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Recover(id, node, verb), cx))));
+                            .on_click(cx.listener(move |view, _, _, cx| view.history_action(history_mount, HistoryIntent::Recover(id, node, verb), cx))), cx));
                     }
                 }
             }
@@ -1553,18 +1664,18 @@ impl Render for FileOperationsCenterView {
             body = body.child(Label::new(description))
                 .child(Label::new(format!("Source: {}", source.display())).whitespace_normal())
                 .child(Label::new(format!("Destination: {}", destination.display())).whitespace_normal())
-                .child(Button::new("receipt-recovery-queue").label("Queue recovery")
-                    .on_click(cx.listener(move |view, _, _, cx| view.queue_recovery(ticket, cx))))
-                .child(Button::new("receipt-recovery-cancel").label("Cancel recovery")
-                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_recovery(ticket, cx))));
+                .child(jump.button(true, "receipt-recovery-queue", "Queue recovery", Button::new("receipt-recovery-queue").label("Queue recovery")
+                    .on_click(cx.listener(move |view, _, _, cx| view.queue_recovery(ticket, cx))), cx))
+                .child(jump.button(true, "receipt-recovery-cancel", "Cancel recovery", Button::new("receipt-recovery-cancel").label("Cancel recovery")
+                    .on_click(cx.listener(move |view, _, _, cx| view.cancel_recovery(ticket, cx))), cx));
         }
         if self.history.enqueuing.is_some() {
             body = body.child(Label::new("Queueing recovery…").id("receipt-recovery-enqueuing"));
         }
         if let Some((ticket, _)) = &self.history.approving {
             let ticket = *ticket;
-            body = body.child(Button::new("receipt-recovery-cancel-approval").label("Cancel recovery")
-                .on_click(cx.listener(move |view, _, _, cx| view.cancel_recovery(ticket, cx))));
+            body = body.child(jump.button(true, "receipt-recovery-cancel-approval", "Cancel recovery", Button::new("receipt-recovery-cancel-approval").label("Cancel recovery")
+                .on_click(cx.listener(move |view, _, _, cx| view.cancel_recovery(ticket, cx))), cx));
         }
         div()
             .id("file-operations-pane")
@@ -1581,12 +1692,12 @@ impl Render for FileOperationsCenterView {
             .p_2()
             .child(
                 div().flex().flex_shrink_0().gap_2().child(
-                    Button::new("file-operations-rehost")
+                    jump.button(!(busy), "file-operations-rehost", if self.popout() { "Dock" } else { "Pop Out" }, Button::new("file-operations-rehost")
                         .label(if self.popout() { "Dock" } else { "Pop Out" })
                         .disabled(busy)
-                        .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(ticket, window, cx))),
+                        .on_click(cx.listener(move |view, _, window, cx| view.request_rehost(ticket, window, cx))), cx),
                 ).child(
-                    Button::new("file-operations-close")
+                    jump.button(!(self.close_blocked()), "file-operations-close", "Close", Button::new("file-operations-close")
                         .label("Close")
                         .disabled(self.close_blocked())
                         .on_click(move |_, window, app| {
@@ -1596,10 +1707,11 @@ impl Render for FileOperationsCenterView {
                                     root.close_file_operations_center_view(ticket, window, cx)
                                 });
                             });
-                        }),
+                        }), cx),
                 ),
             )
             .child(body)
+            .children(publisher)
     }
 }
 
@@ -2118,6 +2230,51 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn transfer_controls_follow_current_status_and_job_identity() {
+        use super::{can_cancel_active, can_pause, can_resume, queue_command_current, Draft, QueueCommand};
+        use multi_launcher::file_transfer::{TransferJobStatus::*, TransferJobs};
+
+        for status in [Queued, Preparing, Running, PauseRequested, Paused, Cancelling, Completed, Partial, Cancelled, Failed] {
+            assert_eq!(can_pause(status), matches!(status, Preparing | Running));
+            assert_eq!(can_resume(status), matches!(status, PauseRequested | Paused));
+            assert_eq!(can_cancel_active(status), matches!(status, Preparing | Running | PauseRequested | Paused));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let jobs = TransferJobs::new(multi_launcher::activity::ActivityCenter::new());
+        let client = jobs.queue_client();
+        let enqueue = |name: &str| {
+            let source = dir.path().join(name);
+            std::fs::write(&source, name).unwrap();
+            let mut draft = Draft::default();
+            draft.select(source);
+            draft.destination = Some(destination.clone());
+            let (_, request, cancel) = draft.begin_review(mount(1)).unwrap();
+            let review = super::review_draft(&request, &cancel).unwrap();
+            client.enqueue(review.approve(review.generation(), &cancel).unwrap()).unwrap()
+        };
+        let first = enqueue("first");
+        let second = enqueue("second");
+        let mut snapshot = jobs.snapshot();
+        assert!(queue_command_current(&snapshot, &QueueCommand::Cancel(first)));
+        assert!(!queue_command_current(&snapshot, &QueueCommand::Pause(first)));
+        let mut active = snapshot.queued.remove(0);
+        active.status = Running;
+        snapshot.active = Some(active);
+        assert!(queue_command_current(&snapshot, &QueueCommand::Pause(first)));
+        assert!(!queue_command_current(&snapshot, &QueueCommand::Resume(first)));
+        assert!(!queue_command_current(&snapshot, &QueueCommand::Pause(second)));
+        snapshot.active.as_mut().unwrap().status = Paused;
+        assert!(!queue_command_current(&snapshot, &QueueCommand::Pause(first)));
+        assert!(queue_command_current(&snapshot, &QueueCommand::Resume(first)));
+        snapshot.active.as_mut().unwrap().status = Cancelling;
+        assert!(!queue_command_current(&snapshot, &QueueCommand::Cancel(first)));
+        assert!(!queue_command_current(&snapshot, &QueueCommand::Resume(first)));
+        assert!(queue_command_current(&snapshot, &QueueCommand::Cancel(second)));
+    }
+
     #[test]
     fn inbox_transfer_resolves_only_exact_live_or_retained_job_ids() {
         let resolve = |job| super::related_transfer(job, Some(&17u64), &[29, 38], &[41, 55], |id| *id).copied();

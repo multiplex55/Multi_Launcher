@@ -135,6 +135,7 @@ impl Apps {
 
 #[derive(Clone)]
 enum Engine {
+    Static(&'static str),
     Calendar(Arc<AtomicU64>, u64),
     History {
         canonical: Arc<[Action]>,
@@ -156,6 +157,7 @@ enum Engine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stamp {
+    Static,
     Calendar(u64),
     History(u64),
     Disabled,
@@ -216,6 +218,8 @@ impl Provider {
                 id,
             );
         let engine = match id {
+            "text_case" if enabled && matches!(cfg, Spec::QueryList(_)) => Engine::Static("text_case"),
+            "unit_convert" if enabled && matches!(cfg, Spec::QueryList(_)) => Engine::Static("unit_convert"),
             "calendar" if enabled && root.calendar_membership_enabled() => Engine::Calendar(
                 root.calendar_membership_epoch.clone(), root.calendar_membership_epoch.load(Ordering::Acquire)),
             "history" => Engine::History {
@@ -267,6 +271,7 @@ impl Provider {
         }
         let folders = || self.watch.folders_revision.load(Ordering::Acquire);
         match &self.engine {
+            Engine::Static(_) => Stamp::Static,
             Engine::Calendar(epoch, revision) if epoch.load(Ordering::Acquire) == *revision =>
                 Stamp::Calendar(multi_launcher::plugins::calendar::calendar_version()),
             Engine::Calendar(..) => Stamp::Unavailable,
@@ -350,6 +355,10 @@ impl Provider {
         let mut history = Vec::new();
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
+                Engine::Static("text_case") if id == "text_case" => Ok((
+                    multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::text_case::TextCasePlugin, query), None)),
+                Engine::Static("unit_convert") if id == "unit_convert" => Ok((
+                    multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::unit_convert::UnitConvertPlugin, query), None)),
                 Engine::Calendar(epoch, revision) if id == "calendar" && epoch.load(Ordering::Acquire) == *revision => {
                     Ok((multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::calendar::CalendarPlugin, query), None))
                 }
@@ -446,6 +455,10 @@ impl Provider {
                     .map(RowSource::Omni)
                     .or_else(|| direct_folder_source(folders.as_ref()?, &action))
                     .or_else(|| direct_bookmark_source(bookmarks.as_ref()?, &action));
+                let source = source.or_else(|| {
+                    let Engine::Static(_) = self.engine else { return None; };
+                    static_copy(&action).map(RowSource::StaticCopy)
+                });
                 let source = source.or_else(|| {
                     let (_, snapshot, receipt) = history.iter().find(|(row, _, _)| row == &action)?;
                     Some(RowSource::History { snapshot: snapshot.clone(), receipt: receipt.clone().map(Arc::new) })
@@ -547,6 +560,7 @@ impl std::fmt::Debug for QueryCalendar {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
+    StaticCopy(String),
     CalendarOpen,
     QueryCalendar(QueryCalendar),
     History {
@@ -572,6 +586,16 @@ enum RowSource {
 
 fn persisted_bookmarks_match(store: &str, page: &[BookmarkEntry]) -> bool {
     matches!(bookmarks::load_bookmarks_typed(store), Ok(LoadState::Loaded(rows)) if rows == page)
+}
+
+fn static_copy(action: &Action) -> Option<String> {
+    if action.args.is_some() { return None; }
+    match multi_launcher::commands::parse_action(action).ok()? {
+        multi_launcher::commands::Command::Clipboard(
+            multi_launcher::commands::ClipboardCommand::SetText { text }
+        ) if !text.contains('\0') && action.action.strip_prefix("clipboard:") == Some(text.as_str()) => Some(text),
+        _ => None,
+    }
 }
 
 fn direct_bookmark_source(page: &Arc<[BookmarkEntry]>, action: &Action) -> Option<RowSource> {
@@ -989,6 +1013,7 @@ impl Origin {
                 || self.calendar_source_current()
                 || self.query_calendar().is_some()
                 || self.history_receipt().is_some()
+                || self.static_copy_text().is_some()
                 || (matches!(
                     self.row.source,
                     Some(RowSource::Omni(OmniSource::App { .. }))
@@ -1002,6 +1027,16 @@ impl Origin {
                 .visible()
                 .get(self.index)
                 .is_some_and(|row| Arc::ptr_eq(row, &self.row))
+    }
+
+    fn static_copy_text(&self) -> Option<&str> {
+        let RowSource::StaticCopy(text) = self.row.source.as_ref()? else { return None; };
+        (self.published_row()
+            && matches!(self.scope.config.as_ref(), Spec::QueryList(_))
+            && matches!(self.publication.provider.engine, Engine::Static(_))
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && static_copy(self.action()).as_ref() == Some(text))
+            .then_some(text.as_str())
     }
 
     fn query_calendar(&self) -> Option<(&QueryCalendar, CalendarCommand)> {
@@ -1584,7 +1619,13 @@ impl RootWindow {
         }
         match origin.scope.config.click() {
             ClickBehavior::RunAction => {
-                if let Some(command) = origin.folder_command().cloned() {
+                if let Some(text) = origin.static_copy_text().map(str::to_owned) {
+                    let scope = origin.scope.clone();
+                    let authority = origin.authority.clone();
+                    let query = origin.scope.config.query().to_owned();
+                    self.start_dashboard_query_copy(origin.action().clone(), text, query, Arc::new(move ||
+                        authority.load(Ordering::Acquire) && scope.live()), window, cx);
+                } else if let Some(command) = origin.folder_command().cloned() {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
                 } else if let Some(command) = origin.bookmark_command().cloned() {
                     self.start_dashboard_pinned_bookmark(command, origin, window, cx);
@@ -1645,6 +1686,19 @@ fn fill_query(action: &Action) -> CommandOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn static_copy_accepts_only_exact_plain_clipboard_actions() {
+        let mut action = super::Action { label: "Hello".into(), desc: "Case".into(),
+            action: "clipboard:Hello".into(), args: None };
+        assert_eq!(super::static_copy(&action).as_deref(), Some("Hello"));
+        action.args = Some("{}".into());
+        assert!(super::static_copy(&action).is_none());
+        action.args = None;
+        action.action = "query:Hello".into();
+        assert!(super::static_copy(&action).is_none());
+        action.action = "clipboard:bad\0text".into();
+        assert!(super::static_copy(&action).is_none());
+    }
     use super::{
         Card, Engine, Provider, Publication, Spec, Stamp, Ticket, checked_document, fill_query,
         omni_search, query_set_outcome_text,

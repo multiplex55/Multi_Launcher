@@ -241,27 +241,7 @@ pub(super) struct SourcePositions<'a> {
 }
 
 /// Return the matching parenthesis/bracket at the caret, excluding comments and braced names.
-pub(super) fn matching_delimiters(source: &str, caret: usize) -> Option<(usize, usize)> {
-    if !source.is_char_boundary(caret) {
-        return None;
-    }
-    let candidate = source
-        .get(caret..)?
-        .chars()
-        .next()
-        .filter(|character| matches!(character, '(' | ')' | '[' | ']'))
-        .map(|_| caret)
-        .or_else(|| {
-            source[..caret]
-                .char_indices()
-                .next_back()
-                .filter(|(_, character)| matches!(character, '(' | ')' | '[' | ']'))
-                .map(|(byte, _)| byte)
-        })?;
-    crate::calculation_pad::SourceAnalysis::new(source).pairs
-        .into_iter()
-        .find(|(left, right)| *left == candidate || *right == candidate)
-}
+pub(super) use crate::calculation_pad::matching_delimiters;
 
 impl<'a> SourcePositions<'a> {
     pub fn new(source: &'a str) -> Self {

@@ -1,6 +1,17 @@
 use super::*;
 use gpui_kit::base::Selectable as _;
-use multi_launcher::plugins::timer_session::InboxRecord;
+use multi_launcher::plugins::timer_session::{InboxRecord, InboxWindowsAccess, InboxWindowsFlag};
+
+pub(super) fn windows_access(snapshot: &InboxSnapshot, consent: &InboxWindowsConsent) -> InboxWindowsAccess {
+    match (snapshot.windows_access(), consent.access()) {
+        (InboxWindowsAccess::PermissionNotGranted, access @ (InboxWindowsAccess::Requesting | InboxWindowsAccess::Denied | InboxWindowsAccess::Allowed)) => access,
+        (access, _) => access,
+    }
+}
+
+fn can_request_windows_access(draft_enabled: bool, saved_enabled: bool, access: InboxWindowsAccess) -> bool {
+    draft_enabled && saved_enabled && access == InboxWindowsAccess::PermissionNotGranted
+}
 
 pub(super) struct SettingsEditor {
     pub(super) draft: InboxPreferences,
@@ -55,6 +66,7 @@ enum Edit {
     Cancel,
     Source(InboxSource, bool),
     App(InboxFactId, String, bool),
+    Windows(InboxWindowsFlag),
     Apply,
 }
 
@@ -63,6 +75,41 @@ fn editor_current(expected: u64, revision: u64, editing: bool, starting: bool) -
 }
 
 impl InboxView {
+    fn request_windows_access(&mut self, mount: MountIdentity, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.clear_action_current(mount, window, cx) || self.clear.is_some()
+            || self.settings_revision != revision
+        { return; }
+        let Some(editor) = &self.settings else { return; };
+        let Some(snapshot) = self.session.try_inbox_snapshot() else { return; };
+        if !editor.draft.current(&snapshot)
+            || !can_request_windows_access(editor.draft.windows_flags().0, snapshot.windows_capture_enabled(),
+                windows_access(&snapshot, &self.windows_consent))
+        { return; }
+
+        // This listener runs on the foreground UI thread. Only an explicit click requests consent.
+        match self.windows_consent.request(snapshot.windows_capture_enabled(), || {}) {
+            Ok(()) => {
+                self.notice = None;
+                cx.spawn(async move |view, cx| {
+                    let mut delay = std::time::Duration::from_millis(100);
+                    loop {
+                        cx.background_executor().timer(delay).await;
+                        let Ok(Some(next)) = view.update(cx, |view, cx| {
+                            if !view.is_current(mount) { return None; }
+                            let Some(snapshot) = view.session.try_inbox_snapshot() else { return Some(delay); };
+                            let next = view.windows_consent.tick(snapshot.windows_capture_enabled());
+                            cx.notify();
+                            next
+                        }) else { break; };
+                        delay = next;
+                    }
+                }).detach();
+            }
+            Err(error) => self.notice = Some(error.into()),
+        }
+        cx.notify();
+    }
+
     pub(super) fn write_busy(&self) -> bool {
         self.write_pending.is_some() || self.pending.is_some() || self.clear.is_some()
     }
@@ -201,6 +248,11 @@ impl InboxView {
                     editor.draft.toggle_app(app, *exclude);
                 }
             }
+            Edit::Windows(flag) => {
+                if let Some(editor) = &mut self.settings {
+                    editor.draft.toggle_windows_flag(*flag);
+                }
+            }
             Edit::Apply => {
                 let Some(editor) = &self.settings else {
                     return;
@@ -243,7 +295,7 @@ impl InboxView {
         let revision = self.settings_revision;
         let busy = self.write_busy() || snapshot.persistence() == InboxPersistence::Loading;
         let button = |key: String, label: &'static str, selected: bool, edit: Edit| {
-            let selectable = matches!(edit, Edit::Source(..) | Edit::App(..));
+            let selectable = matches!(edit, Edit::Source(..) | Edit::App(..) | Edit::Windows(..));
             let control = Button::new(SharedString::from(key.clone()))
                 .small()
                 .label(label)
@@ -326,6 +378,33 @@ impl InboxView {
                     )),
             );
         }
+        let (capture, text, persist) = editor.draft.windows_flags();
+        let access = windows_access(snapshot, &self.windows_consent);
+        let request_enabled = !busy && editor.draft.current(snapshot)
+            && can_request_windows_access(capture, snapshot.windows_capture_enabled(), access);
+        controls = controls
+            .child(Label::new("Windows notifications").id("inbox-settings-windows-heading"))
+            .child(Label::new("Coverage includes current toasts exposed by Windows and changes observed during collection.").id("inbox-settings-windows-help"))
+            .child(button("settings/windows/capture".into(), "Capture Windows notifications", capture, Edit::Windows(InboxWindowsFlag::Capture)))
+            .child(button("settings/windows/text".into(), "Keep notification title and body in this session", text, Edit::Windows(InboxWindowsFlag::RetainText)))
+            .child(button("settings/windows/persist".into(), "Keep Windows records across restarts", persist, Edit::Windows(InboxWindowsFlag::Persist)));
+        if text && persist {
+            controls = controls.child(Label::new("Windows notification text can be saved to this profile.").id("inbox-settings-windows-privacy"));
+        }
+        if matches!(access, InboxWindowsAccess::Off | InboxWindowsAccess::SetupRequired | InboxWindowsAccess::Unsupported) {
+            controls = controls.child(Label::new("Windows capture setup is documented in docs/notification-inbox-windows.md.").id("inbox-settings-windows-setup"));
+        }
+        if access == InboxWindowsAccess::Denied {
+            controls = controls.child(Label::new("You can review notification access in Windows privacy settings.").id("inbox-settings-windows-denied"));
+        }
+        controls = controls
+            .child(Label::new(format!("Windows access · {}", access.label())).id("inbox-settings-windows-access"))
+            .child(self.jump.button(
+                Button::new("inbox-request-windows-access").small().label("Request Windows access")
+                    .disabled(!request_enabled)
+                    .on_click(cx.listener(move |view, _, window, cx| view.request_windows_access(mount, revision, window, cx))),
+                "settings/windows/request", "Request Windows access", request_enabled, cx,
+            ));
         controls
             .child(
                 line()
@@ -348,6 +427,19 @@ impl InboxView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_access_requires_saved_opt_in_and_an_ungranted_permission() {
+        use super::{can_request_windows_access, InboxWindowsAccess as Access};
+
+        assert!(can_request_windows_access(true, true, Access::PermissionNotGranted));
+        assert!(!can_request_windows_access(false, true, Access::PermissionNotGranted));
+        assert!(!can_request_windows_access(true, false, Access::PermissionNotGranted));
+        for access in [Access::Off, Access::SetupRequired, Access::Requesting, Access::Denied,
+            Access::Allowed, Access::Active, Access::Disconnected, Access::Unsupported, Access::Error] {
+            assert!(!can_request_windows_access(true, true, access));
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn inbox_settings_source_rows_have_unique_stable_node_ids() {
         use super::{InboxSource, source_control_ids};
@@ -414,6 +506,10 @@ mod tests {
                 for source in InboxSource::ALL {
                     editor.draft.toggle_source(source, false);
                 }
+                for flag in [InboxWindowsFlag::Capture, InboxWindowsFlag::RetainText, InboxWindowsFlag::Persist] {
+                    editor.draft.toggle_windows_flag(flag);
+                }
+                assert_eq!(editor.draft.windows_flags(), (true, true, true));
                 cx.notify();
             });
             window.draw(cx).clear(cx);

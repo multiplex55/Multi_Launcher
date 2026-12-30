@@ -10,6 +10,8 @@ use multi_launcher::mkmacro::{
 
 mod action_draft;
 mod diagnostics;
+mod jump;
+use multi_launcher::launcher::jump_mode::TargetKind;
 mod else_authoring;
 mod outline;
 mod authoring;
@@ -330,6 +332,7 @@ pub(super) struct Manager {
     step_reveal: Option<step_fields::RowReveal>,
     step_table_epoch: Arc<()>,
     step_drag: Option<step_fields::reorder::Session>,
+    jump: jump::Paint,
     step_table_focus: FocusHandle,
     marker_menu: step_fields::marker_menu::State,
     subscriptions: Vec<Subscription>,
@@ -455,6 +458,7 @@ impl Manager {
             step_reveal: None,
             step_table_epoch: Arc::new(()),
             step_drag: None,
+            jump: jump::Paint::default(),
             step_table_focus: cx.focus_handle(),
             marker_menu: Default::default(),
             subscriptions: Vec::new(),
@@ -2237,17 +2241,17 @@ impl Manager {
             .items_center()
             .gap_1()
             .child(
-                self.button(
+                self.jump.button(self.button(
                     "mkmacro-duplicate",
                     "Duplicate",
                     blocked,
                     cx,
                     |view, window, cx| view.duplicate_draft(window, cx),
                 )
-                .small(),
+                .small(), "duplicate", "Duplicate", !blocked, cx),
             )
             .child(
-                self.button(
+                self.jump.target(self.button(
                     "mkmacro-delete",
                     "Delete",
                     blocked,
@@ -2255,7 +2259,8 @@ impl Manager {
                     |view, window, cx| view.request_delete(window, cx),
                 )
                 .small()
-                .track_focus(&self.delete_trigger_focus),
+                .track_focus(&self.delete_trigger_focus), "delete", "Delete", TargetKind::Button,
+                    (!blocked).then(|| self.delete_trigger_focus.clone()), cx),
             )
             .into_any_element()
     }
@@ -2305,7 +2310,7 @@ impl Manager {
             }
             for item in rows {
                 let id = item.id;
-                group = group.child(
+                group = group.child(self.jump.button(
                     self.button(
                         ("mkmacro-row", id),
                         item.name.clone(),
@@ -2322,7 +2327,8 @@ impl Manager {
                         },
                     )
                     .selected(self.selected == Some(id)),
-                );
+                    format!("macro/{id}"), &item.name, !pending_number, cx,
+                ));
             }
             list = list.child(group);
         }
@@ -2341,7 +2347,11 @@ impl Manager {
             .child(
                 div()
                     .id("mkmacro-filter-field")
-                    .child(self.filter_field().disabled(!self.authoring_unblocked(cx))),
+                    .child(self.jump.target(
+                        self.filter_field().disabled(!self.authoring_unblocked(cx)),
+                        "input/filter", "Search", TargetKind::TextEntry,
+                        self.authoring_unblocked(cx).then(|| self.fields[FILTER].focus_handle(cx)), cx,
+                    )),
             )
             .child(list)
             .into_any_element()
@@ -2678,9 +2688,10 @@ impl Manager {
                         .child(Label::new("Name").id("mkmacro-name-label"))
                         .child(
                             div().id("mkmacro-name-field").w(px(280.)).child(
-                                Input::new(&self.fields[NAME])
+                                self.jump.target(Input::new(&self.fields[NAME])
                                     .aria_label("Name")
-                                    .disabled(locked),
+                                    .disabled(locked), "input/name", "Name", TargetKind::TextEntry,
+                                    (!locked).then(|| self.fields[NAME].focus_handle(cx)), cx),
                             ),
                         ),
                 )
@@ -2691,9 +2702,10 @@ impl Manager {
                         .w_full()
                         .min_h(px(54.))
                         .child(
-                            Textarea::new(&self.description)
+                            self.jump.target(Textarea::new(&self.description)
                                 .aria_label("Description")
-                                .disabled(locked),
+                                .disabled(locked), "input/description", "Description", TargetKind::TextEntry,
+                                (!locked).then(|| self.description.focus_handle(cx)), cx),
                         ),
                 )
                 .child(self.enabled_control(item.id, item.enabled, locked, cx))
@@ -2750,6 +2762,7 @@ impl Manager {
             .iter()
             .find_map(|(folder, name)| (*folder == effective_current).then(|| name.clone()))
             .unwrap_or_else(|| "Unfiled".into());
+        let focus = self.jump.handle("folder", cx).filter(|_| !locked);
         div()
             .id("mkmacro-folder-assignment")
             .flex()
@@ -2757,7 +2770,8 @@ impl Manager {
             .gap_2()
             .child(Label::new("Folder").id("mkmacro-folder-assignment-label"))
             .child(
-                Button::new("mkmacro-folder-selector")
+                self.jump.target(Button::new("mkmacro-folder-selector")
+                    .when_some(focus.as_ref(), |button, focus| button.track_focus(focus))
                     .label(caption)
                     .small()
                     .disabled(locked)
@@ -2790,7 +2804,7 @@ impl Manager {
                             );
                         }
                         menu
-                    }),
+                    }), "folder", "Folder", TargetKind::ComboBox, focus, cx),
             )
             .into_any_element()
     }
@@ -2823,7 +2837,9 @@ impl Manager {
             .items_center()
             .justify_center()
             .child(if enabled { "✓" } else { "" });
-        Checkbox::new("mkmacro-macro-enabled")
+        let focus = self.jump.handle("enabled", cx).filter(|_| !locked);
+        self.jump.target(Checkbox::new("mkmacro-macro-enabled")
+            .when_some(focus.as_ref(), |control, focus| control.track_focus(focus).tab_stop(true))
             .checked(enabled)
             .disabled(locked)
             .accessibility_label("Enabled")
@@ -2854,8 +2870,7 @@ impl Manager {
                     .gap_2()
                     .child(indicator)
                     .child(Label::new("Enabled").id("mkmacro-macro-enabled-label")),
-            )
-            .into_any_element()
+            ), "enabled", "Enabled", TargetKind::Checkbox, focus, cx)
     }
 
     #[inline(never)]
@@ -2995,8 +3010,13 @@ impl Manager {
             .into_any_element()
     }
 
+    fn save_enabled(&self, cx: &App) -> bool {
+        self.authoring_unblocked(cx) && self.baseline.is_some() && self.dirty(cx) && self.rows_valid(cx)
+    }
+
     #[inline(never)]
     fn toolbar(&self, record: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let save_enabled = self.save_enabled(cx);
         let subsets = self.normal_subsets(cx);
         let scoped = self.child_blocks_manager(cx) || self.close_prompt;
         let recording_review_blocks_playback = self.recording_review_block_reason().is_some();
@@ -3017,20 +3037,21 @@ impl Manager {
             .flex_wrap()
             .gap_1()
             .child(self.rehost_button(cx))
-            .child(self.button(
+            .child(self.jump.button(self.button(
                 "mkmacro-refresh-checks",
                 "Refresh checks",
                 !self.can_refresh_environment(cx),
                 cx,
                 |view, window, cx| view.request_environment_refresh(window, cx),
-            ).tooltip("Check external image files and connected monitors"))
-            .child(self.button(
+            ).tooltip("Check external image files and connected monitors"),
+                "refresh", "Refresh checks", self.can_refresh_environment(cx), cx))
+            .child(self.jump.button(self.button(
                 "mkmacro-save",
                 "Save",
-                scoped || self.baseline.is_none() || !self.dirty(cx) || !self.rows_valid(cx),
+                !save_enabled,
                 cx,
                 |view, window, cx| view.save(false, None, window, cx),
-            ))
+            ), "save", "Save", save_enabled, cx))
             .children(recording_review_available.then(|| {
                 Button::new("mkmacro-open-recording-review")
                     .label(if self.has_recording_review() { "Open Recording Review" } else { "Open queued Recording Review" })
@@ -3041,13 +3062,13 @@ impl Manager {
             }))
             .child(self.step_search_menu(cx))
             .child(self.package_toolbar(cx))
-            .child(self.button(
+            .child(self.jump.button(self.button(
                 "mkmacro-add-action",
                 "+ Action",
                 self.child != Child::None || scoped || self.selected.is_none() || self.preserves_numeric_text(cx),
                 cx,
                 |view, window, cx| view.open_catalog(window, cx),
-            ))
+            ), "add-action", "Add Action", self.selected.is_some() && !self.preserves_numeric_text(cx), cx))
             .child(
                 self.button(
                     "mkmacro-run",
@@ -3118,6 +3139,11 @@ impl Render for Manager {
             return Empty.into_any_element();
         }
         self.drain_pending_recordings(window, cx);
+        if self.field_host != window.window_handle().window_id() || self.playback_hotkey.is_some()
+            || self.invocation_parameters.is_some() || self.package_panel.is_some()
+        {
+            self.jump = jump::Paint::default();
+        }
         if self.field_host != window.window_handle().window_id() {
             return div()
                 .id("mkmacro-transfer")
@@ -3172,6 +3198,7 @@ impl Render for Manager {
             .is_some_and(|status| status.starts_with("Command failed:"));
         let unsaved = self.dirty(cx);
         self.publish_recorder_shortcuts();
+        let jump = self.prepare_jump(window, cx);
         let (record, recording_strip) = self.recording_controls.toolbar(self, cx);
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
@@ -3300,6 +3327,7 @@ impl Render for Manager {
             .children(self.authoring_confirmation_panel(cx))
             .children(self.folder_delete_panel(cx))
             .children(self.render_marker_menu(window, cx))
+            .children(jump)
             .into_any_element()
     }
 }

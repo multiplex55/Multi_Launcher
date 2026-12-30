@@ -43,6 +43,14 @@ mod text_rows;
 mod folder;
 #[path = "diff_folder_rules.rs"]
 mod folder_rules;
+mod export;
+mod save;
+mod discard;
+mod text_watch;
+mod comparison_actions;
+mod text_rules;
+mod edit;
+mod text_controls;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Diff;
 
@@ -170,11 +178,12 @@ struct LoadedPaths {
 enum LoadedComparison {
     Text {
         model: Box<TextViewModel>,
+        watch: text_watch::TextWatch,
         settings: DiffConfigV1,
         lines: [Vec<Range<usize>>; 2],
     },
     Binary(Box<LoadedBinary>),
-    Folder(Vec<folder::Row>),
+    Folder(folder::LoadedFolder),
 }
 
 #[cfg(test)]
@@ -215,11 +224,18 @@ fn load_with_progress(
         ))
     .then(|| prepared.watch_files());
     let comparison = match prepared.view() {
-        DomainView::TextCompare(_) => {
+        DomainView::TextCompare(state) => {
+            // Capture disk identity before the checked read. A later stat could
+            // bless an intervening external edit as the source we displayed.
+            let watch = text_watch::TextWatch::new(
+                multi_launcher::diff::watch::WatchTag { workspace: 0, view: 0, generation: 0 },
+                state.left.clone(), state.right.clone(),
+            );
             let model = prepared.load_text(&settings, cancellation)?;
             let lines = Comparison::index_sources(&model);
             LoadedComparison::Text {
                 model: Box::new(model),
+                watch,
                 settings,
                 lines,
             }
@@ -236,7 +252,7 @@ fn load_with_progress(
             let DomainView::FolderCompare(state) = prepared.view() else {
                 return Err("Expected a Folder comparison.".into());
             };
-            LoadedComparison::Folder(folder::project(state))
+            LoadedComparison::Folder(folder::LoadedFolder::new(state))
         }
         DomainView::Start => return Err("Choose two text files to compare.".into()),
     };
@@ -330,6 +346,7 @@ fn diff_side_index(side: DiffSide) -> usize {
 struct TextNavigationTarget {
     id: u64,
     sources: [u64; 2],
+    revisions: [u64; 2],
 }
 
 fn back_key(key: &str, modifiers: Modifiers, held: bool) -> bool {
@@ -355,15 +372,68 @@ enum TextOption {
 
 struct Comparison {
     model: TextViewModel,
+    watch: Option<text_watch::TextWatch>,
     lines: [Vec<Range<usize>>; 2],
     settings: DiffConfigV1,
     viewport: text_rows::Viewport,
+    projection: std::cell::RefCell<Option<(ProjectionKey, Rc<Vec<usize>>)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProjectionKey {
+    sources: [u64; 2],
+    revisions: [u64; 2],
+    rules: u64,
+    annotations: u64,
+    mode: multi_launcher::diff::text_compare::RowProjectionMode,
+    context: usize,
 }
 
 impl Comparison {
+    fn projected_rows(&self) -> Rc<Vec<usize>> {
+        let model = &self.model;
+        let Some(result) = &model.comparison else { return Rc::default() };
+        let key = ProjectionKey {
+            sources: [result.left_source_id, result.right_source_id],
+            revisions: [result.left_revision, result.right_revision],
+            rules: result.rules_revision,
+            annotations: result.annotation_revision,
+            mode: model.projection_mode,
+            context: model.projection_context,
+        };
+        let mut cached = self.projection.borrow_mut();
+        if let Some((previous, rows)) = cached.as_ref() && *previous == key {
+            return rows.clone();
+        }
+        let rows = Rc::new(model.projected_rows());
+        *cached = Some((key, rows.clone()));
+        rows
+    }
+
+    fn reveal_requested_row(&mut self) {
+        let Some(row) = self.model.pending_scroll_row.or(self.model.current_row) else { return };
+        let projection = self.projected_rows();
+        if let Ok(index) = projection.binary_search(&row) {
+            self.viewport.reveal(index, projection.len(), self.model.wrap);
+            self.model.pending_scroll_row = None;
+        }
+    }
+
     fn retain_view_options(&self, refreshed: &mut TextViewModel) {
         refreshed.wrap = self.model.wrap;
         refreshed.scroll.wrapped = refreshed.wrap;
+        refreshed.scroll.set_sync(self.model.scroll.sync_vertical, self.model.scroll.sync_horizontal);
+        refreshed.visible_whitespace = self.model.visible_whitespace;
+        refreshed.visible_line_endings = self.model.visible_line_endings;
+        refreshed.text_details_open = self.model.text_details_open;
+        refreshed.text_details_height = self.model.text_details_height;
+        refreshed.find_open = self.model.find_open;
+        refreshed.find_query.clone_from(&self.model.find_query);
+        refreshed.find_scope = self.model.find_scope;
+        refreshed.find_case_sensitive = self.model.find_case_sensitive;
+        refreshed.find_projection_only = self.model.find_projection_only;
+        refreshed.set_row_projection(self.model.projection_mode, self.model.projection_context);
+        refreshed.refresh_find();
         // On return from a restricted tier use the freshly loaded syntax preference.
         if !refreshed.large_file_tier.syntax_enabled() {
             refreshed.syntax = false;
@@ -377,9 +447,7 @@ impl Comparison {
             TextOption::Wrap => {
                 self.model.wrap = !self.model.wrap;
                 self.model.scroll.wrapped = self.model.wrap;
-                if let (Some(index), Some(result)) = (self.model.current_row, &self.model.comparison) {
-                    self.viewport.reveal(index, result.rows.len(), self.model.wrap);
-                }
+                self.reveal_requested_row();
             }
             TextOption::Syntax if self.model.large_file_tier.syntax_enabled() => {
                 self.model.syntax = !self.model.syntax;
@@ -389,23 +457,25 @@ impl Comparison {
     }
 
     fn navigation_target(&self, id: u64) -> Option<TextNavigationTarget> {
+        let target = self.control_target(id)?;
         let result = self.model.comparison.as_ref()?;
-        if self.model.recalculating || self.model.comparison_error.is_some()
-            || result.navigation.all_difference_rows.is_empty()
-        {
-            return None;
-        }
+        if result.navigation.all_difference_rows.is_empty() { return None; }
+        Some(target)
+    }
+
+    fn control_target(&self, id: u64) -> Option<TextNavigationTarget> {
+        let result = self.model.comparison.as_ref()?;
+        if !self.model.comparison_is_fresh() || self.model.comparison_error.is_some() { return None; }
         Some(TextNavigationTarget {
             id,
             sources: [result.left_source_id, result.right_source_id],
+            revisions: [result.left_revision, result.right_revision],
         })
     }
 
     fn navigate(&mut self, direction: NavigationDirection) {
         self.model.navigate(direction);
-        if let (Some(index), Some(result)) = (self.model.current_row, &self.model.comparison) {
-            self.viewport.reveal(index, result.rows.len(), self.model.wrap);
-        }
+        self.reveal_requested_row();
     }
 
     fn new(model: TextViewModel, settings: DiffConfigV1) -> Self {
@@ -426,6 +496,8 @@ impl Comparison {
             model,
             settings,
             viewport: text_rows::Viewport::default(),
+            watch: None,
+            projection: Default::default(),
         }
     }
 }
@@ -1245,8 +1317,12 @@ pub(super) struct DiffView {
     popout_focus: FocusHandle,
     inputs: [Entity<TextareaState>; 2],
     paths: [Entity<InputState>; 2],
+    find: text_controls::FindInput,
     path_request: Option<PathRequest>,
     path_picker: Option<PathPickerRequest>,
+    export: export::State,
+    save: save::State,
+    discard: Option<discard::Decision>,
     path_picker_attempt: u64,
     path_draft_revision: u64,
     _path_subscriptions: [Subscription; 2],
@@ -1258,6 +1334,7 @@ pub(super) struct DiffView {
     file_watches: HashMap<u64, WatchedComparison>,
     watching_files: bool,
     folder_rules: Option<folder_rules::Editor>,
+    text_rules: Option<text_rules::Editor>,
     folder_operations: folder::Operations,
     watching_folders: bool,
     error: Option<String>,
@@ -1305,7 +1382,10 @@ impl DiffView {
         self.open && self.receipt.is_current() && self.host == host && self.popout == popout
     }
     pub(super) fn close_blocked(&self, cx: &App) -> bool {
-        self.rehosting || self.running.get() || self.path_picker.is_some() || self.composing(cx) || folder::mutation_active()
+        self.dirty() || self.action_blocked(cx)
+    }
+    fn action_blocked(&self, cx: &App) -> bool {
+        self.rehosting || self.running.get() || self.picker_pending() || self.composing(cx) || folder::mutation_active()
             || self.binary.values().any(BinaryPresentation::navigation_pending)
             || self.folder_transfer_blocked()
     }
@@ -1331,6 +1411,8 @@ impl DiffView {
             .is_some_and(|open| open.mount.is_current() && open.mount.matches(&self.receipt));
         let texts = self.inputs.each_ref().map(|input| input.read(cx).value().to_string());
         let paths = self.path_draft(cx);
+        let find_value = self.find.input.read(cx).value().to_string();
+        let find_target = self.find.target;
         self.receipt = self.owner.attach();
         if owns_provisional && let Some(open) = self.provisional_open.as_mut() { open.mount = self.receipt.clone(); }
         self.mount = remounted_diff(self.mount, self.receipt.generation());
@@ -1350,6 +1432,9 @@ impl DiffView {
             input
         });
         self._path_subscriptions = Self::path_subscriptions(&self.paths, cx);
+        self.find = text_controls::FindInput::new(window, cx);
+        self.find.target = find_target;
+        self.find.input.update(cx, |input, cx| input.set_value(find_value, window, cx));
         self.rebind_folder_filters(window, cx);
         cx.notify();
     }
@@ -1361,13 +1446,15 @@ impl DiffView {
     fn composing(&self, cx: &App) -> bool {
         self.inputs.iter().any(|v| v.read(cx).has_active_composition())
             || self.paths.iter().any(|v| v.read(cx).has_active_composition())
+            || self.find.input.read(cx).has_active_composition()
             || self.folder_filters_composing(cx)
             || self.folder_rules.is_some()
+            || self.text_rules.is_some()
     }
 
     fn transfer_ready(&self, cx: &App) -> bool {
         diff_transfer_allowed(self.open, self.rehosting, self.receipt.is_current(), self.running.get() || self.binary.values().any(BinaryPresentation::navigation_pending),
-            self.path_picker.is_some(), self.composing(cx) || self.folder_transfer_blocked(), folder::mutation_active())
+            self.picker_pending(), self.composing(cx) || self.folder_transfer_blocked(), folder::mutation_active())
     }
 
     fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1425,7 +1512,7 @@ impl DiffView {
     }
 
     pub(super) fn picker_pending(&self) -> bool {
-        self.path_picker.is_some()
+        self.path_picker.is_some() || self.export.pending() || self.save.pending()
     }
 
     fn new(
@@ -1461,8 +1548,12 @@ impl DiffView {
                 cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5))
             }),
             paths,
+            find: text_controls::FindInput::new(window, cx),
             path_request: None,
             path_picker: None,
+            export: export::State::default(),
+            save: save::State::default(),
+            discard: None,
             path_picker_attempt: 0,
             path_draft_revision: 0,
             _path_subscriptions: subscriptions,
@@ -1474,6 +1565,7 @@ impl DiffView {
             file_watches: HashMap::new(),
             watching_files: false,
             folder_rules: None,
+            text_rules: None,
             folder_operations: Default::default(),
             watching_folders: false,
             error: None,
@@ -1557,7 +1649,8 @@ impl DiffView {
     }
 
     fn compare(&mut self, cx: &mut Context<Self>) {
-        if self.running.get() || folder::mutation_active() {
+        if self.dirty() { return; }
+        if self.running.get() || self.picker_pending() || folder::mutation_active() {
             return;
         }
         let [left, right] = self
@@ -1626,9 +1719,14 @@ impl DiffView {
         let Some(left) = payload.left else {
             return;
         };
+        if self.dirty() || self.text_rules.is_some() || self.save.pending() || (self.running.get() && self.path_request.is_none()) {
+            return;
+        }
         self.retire_folder_confirmation();
         self.cancel_paths();
         self.path_picker = None;
+        self.export.retire();
+        self.save.retire();
         self.path_draft_revision = self.path_draft_revision.wrapping_add(1);
         self.folder_rules = None;
         let compare = payload.right.is_some();
@@ -1647,7 +1745,8 @@ impl DiffView {
     }
 
     fn compare_files(&mut self, cx: &mut Context<Self>) {
-        if self.running.get() || self.path_picker.is_some() {
+        if self.dirty() { return; }
+        if self.running.get() || self.picker_pending() {
             self.error = Some(
                 "Wait for the previous comparison to finish, then compare these paths.".into(),
             );
@@ -1674,6 +1773,7 @@ impl DiffView {
     }
 
     fn start_paths(&mut self, target: PathTarget, cx: &mut Context<Self>) {
+        if self.picker_pending() { return; }
         if folder::mutation_active() {
             self.error = Some("Wait for the folder operation to finish.".into());
             cx.notify();
@@ -1803,7 +1903,7 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.current(window, cx) || self.running.get() || self.path_picker.is_some() {
+        if !self.current(window, cx) || self.running.get() || self.picker_pending() {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -2008,7 +2108,7 @@ impl DiffView {
     }
 
     fn poll_file_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.open { return; }
+        if !self.open || self.rehosting || self.text_rules.is_some() || self.picker_pending() || folder::mutation_active() { return; }
         let id = self.workspace.current_view.id;
         let Some(watched) = self.file_watches.get_mut(&id) else {
             return;
@@ -2023,6 +2123,10 @@ impl DiffView {
         let revision = watched.watch.revision();
         if watched.refresh.ready(std::time::Instant::now(), revision) && !self.running.get() {
             watched.refresh.mark_attempted(revision);
+            if self.comparisons.contains_key(&id) {
+                self.start_text_watch(id, text_watch::WatchAction::Poll, cx);
+                return;
+            }
             self.start_paths(
                 PathTarget::FileRefresh {
                     id,
@@ -2051,13 +2155,18 @@ impl DiffView {
         let (id, sources) = match target {
             PathTarget::FileRefresh { id, .. } => {
                 match comparison {
-                    LoadedComparison::Text { mut model, lines, settings } => {
+                    LoadedComparison::Text { mut model, lines, settings, .. } => {
                         if let Some(current) = self.comparisons.get_mut(&id) {
+                            let keep_find = self.find.target.is_some_and(|target|
+                                current.control_target(id) == Some(target));
                             current.retain_view_options(&mut model);
                             current.model = *model;
                             current.lines = lines;
                             current.settings = settings;
                             current.viewport.invalidate();
+                            if keep_find {
+                                self.find.target = current.control_target(id);
+                            }
                         }
                     }
                     LoadedComparison::Binary(loaded) => {
@@ -2118,9 +2227,14 @@ impl DiffView {
             None => {}
         }
         match comparison {
-            LoadedComparison::Text { model, lines, settings } => {
-                self.comparisons
-                    .insert(id, Comparison::with_lines(*model, lines, settings));
+            LoadedComparison::Text { model, lines, settings, mut watch } => {
+                watch.retag(multi_launcher::diff::watch::WatchTag {
+                    workspace: self.workspace.workspace_id, view: id,
+                    generation: self.workspace.current_job_generation,
+                });
+                let mut item = Comparison::with_lines(*model, lines, settings);
+                item.watch = Some(watch);
+                self.comparisons.insert(id, item);
             }
             LoadedComparison::Binary(loaded) => {
                 self.binary
@@ -2137,15 +2251,21 @@ impl DiffView {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if folder::mutation_active() {
+        if self.dirty() || self.workspace.navigation_stack.is_empty() || self.picker_pending()
+            || folder::mutation_active() || (self.running.get() && self.path_request.is_none()) {
             return;
         }
+        self.leave_comparison(window, cx);
+    }
+
+    fn leave_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.text_rules = None;
         self.retire_folder_confirmation();
         self.cancel_paths();
         self.folder_rules = None;
         let retired = self.workspace.current_view.id;
         if !self.workspace.back() {
-            return;
+            self.workspace.current_view = DiffWorkspace::new(self.workspace.settings.clone()).current_view;
         }
         if self.pending == Some(retired) {
             self.pending = None;
@@ -2169,8 +2289,8 @@ impl DiffView {
     }
 
     fn text_navigation_target(&self) -> Option<TextNavigationTarget> {
-        if self.rehosting || self.folder_rules.is_some() || self.running.get()
-            || self.pending.is_some() || self.path_request.is_some() || self.path_picker.is_some()
+        if self.rehosting || self.folder_rules.is_some() || self.text_rules.is_some() || self.running.get()
+            || self.pending.is_some() || self.path_request.is_some() || self.picker_pending()
             || !matches!(&self.workspace.current_view.view, DomainView::TextCompare(_))
         {
             return None;
@@ -2220,6 +2340,9 @@ impl DiffView {
     fn render_text_result(&self, id: u64, cx: &Context<Self>) -> Option<AnyElement> {
         let comparison = self.comparisons.get(&id)?;
         let model = &comparison.model;
+        if model.recalculating {
+            return Some(Label::new("Updating comparison…").into_any_element());
+        }
         if let Some(error) = &model.comparison_error {
             return Some(Label::new(error.clone()).into_any_element());
         }
@@ -2237,7 +2360,10 @@ impl DiffView {
             let unit = if count == 1 { "row" } else { "rows" };
             format!("{count} changed {unit} in submitted text")
         };
-        let rows = comparison.viewport.rows(id, result.rows.len(), model.wrap, cx);
+        let rows = comparison.viewport.rows(
+            id, comparison.projected_rows(), model.wrap, model.scroll.sync_vertical,
+            comparison.settings.pane_split, self.mount, cx,
+        );
         let sources = match &self.workspace.current_view.view {
             DomainView::TextCompare(state) if state.origin == TextCompareOrigin::FileBacked => {
                 Some(
@@ -2265,8 +2391,12 @@ impl DiffView {
                 .flex_1()
                 .min_h(px(0.0))
                 .children(sources)
+                .children(self.render_text_find(cx))
                 .child(Label::new(summary))
+                .children(model.annotation_notice.clone().map(Label::new))
+                .children(model.projection_notice.clone().map(Label::new))
                 .child(rows)
+                .children(self.render_text_details(id, cx))
                 .into_any_element(),
         )
     }
@@ -2276,7 +2406,10 @@ impl Render for DiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mount = self.mount;
         let target = self.text_navigation_target();
-        let content = if self.folder_rules.is_some() {
+        let control_target = self.text_control_target();
+        let content = if self.text_rules.is_some() {
+            text_rules::render(self, cx)
+        } else if self.folder_rules.is_some() {
             folder_rules::render(self, cx)
         } else {
             self.render_main(cx)
@@ -2290,6 +2423,19 @@ impl Render for DiffView {
             .track_focus(&self.focus)
             .key_context("DiffPane")
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if view.text_rules.is_some() { return; }
+                if view.handle_text_edit_key(mount, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "f"
+                    && event.keystroke.modifiers == (Modifiers { control: true, ..Default::default() })
+                    && let Some(target) = control_target
+                    && view.open_text_find(mount, target, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if back_key(&event.keystroke.key, event.keystroke.modifiers, event.is_held)
                     && !view.workspace.navigation_stack.is_empty()
                     && view.folder_rules.is_none() && !view.close_blocked(cx)
@@ -2324,30 +2470,7 @@ impl DiffView {
         let mount = self.mount;
         let target = self.text_navigation_target();
         let paths = self.render_path_draft(cx);
-        let id = self.current_view_id();
-        let options = self.comparisons.get(&id).into_iter().flat_map(|comparison| {
-            let model = &comparison.model;
-            let sources = model.comparison.as_ref().map(|result| (result.left_source_id, result.right_source_id));
-            [
-                ("Wrap", TextOption::Wrap, model.wrap, true, sources),
-                ("Syntax", TextOption::Syntax, model.syntax, model.large_file_tier.syntax_enabled(), sources),
-            ]
-        }).map(|(label, option, selected, available, sources)| {
-            Button::new(label).label(label).small()
-                .selected(selected && available)
-                .disabled(!available || sources.is_none() || self.running.get() || self.rehosting)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.current_view_id() == id && !view.running.get() && !view.rehosting
-                        && view.folder_rules.is_none() && view.callback_current(mount, window, cx)
-                        && let Some(comparison) = view.comparisons.get_mut(&id)
-                        && let Some(result) = &comparison.model.comparison
-                        && sources == Some((result.left_source_id, result.right_source_id))
-                    {
-                        comparison.toggle_option(option);
-                        cx.notify();
-                    }
-                }))
-        }).collect::<Vec<_>>();
+        let controls = self.render_text_controls(cx);
         let navigation = [
             ("Previous (F7)", NavigationDirection::Previous),
             ("Next (F8)", NavigationDirection::Next),
@@ -2394,7 +2517,7 @@ impl DiffView {
                         Button::new("diff-compare-text")
                             .label("Compare text")
                             .tab_stop(true)
-                            .disabled(self.running.get())
+                            .disabled(self.running.get() || self.picker_pending() || self.dirty())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.callback_current(mount, window, cx) { view.compare(cx); }
                             })),
@@ -2404,15 +2527,22 @@ impl DiffView {
                             .label("Back")
                             .tooltip("Back (Alt+Left)")
                             .tab_stop(true)
-                            .disabled(self.workspace.navigation_stack.is_empty())
+                            .disabled(self.workspace.navigation_stack.is_empty() || self.picker_pending() || self.dirty())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.callback_current(mount, window, cx) { view.back(window, cx); }
                             })),
                     )
+                    .items_center().flex_wrap()
                     .when(self.comparisons.contains_key(&self.current_view_id()), |bar| {
-                        bar.items_center().flex_wrap().children(navigation).children(options)
-                    }),
+                        bar.children(navigation).children(controls)
+                            .children(self.render_text_edit(cx))
+                            .children(self.render_comparison_actions(cx))
+                    })
+                    .children(self.render_export(cx))
+                    .children(self.render_save(cx)),
             )
+            .children(self.render_text_conflicts(cx))
+            .children(self.render_discard(cx))
             .children(
                 self.error
                     .clone()
@@ -2432,7 +2562,7 @@ impl DiffView {
     fn render_path_draft(&self, cx: &mut Context<Self>) -> AnyElement {
         let owner = cx.entity().downgrade();
         let mount = self.mount;
-        let picker_pending = self.path_picker.is_some();
+        let picker_pending = self.picker_pending();
         div()
             .flex()
             .flex_col()
@@ -2532,7 +2662,7 @@ impl DiffView {
                         Button::new("diff-compare-files")
                             .label("Compare files")
                             .tab_stop(true)
-                            .disabled(self.running.get() || self.path_picker.is_some())
+                            .disabled(self.running.get() || self.picker_pending() || self.dirty())
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 if view.callback_current(mount, window, cx) { view.compare_files(cx); }
                             })),
@@ -2658,6 +2788,8 @@ impl HostedUtility for DiffView {
         self.cancel_paths();
         self.retire_folder_confirmation();
         self.path_picker = None;
+        self.export.retire();
+        self.save.retire();
         cx.notify();
     }
     fn pinned(_: &RootWindow) -> bool { false }
@@ -2954,6 +3086,8 @@ impl RootWindow {
                 view.cancel_paths();
                 view.retire_folder_confirmation();
                 view.path_picker = None;
+                view.export.retire();
+                view.save.retire();
                 cx.notify();
             });
         }
@@ -2979,7 +3113,7 @@ impl RootWindow {
         {
             return false;
         }
-        let action = diff_escape_action(held, view.folder_rules.is_some(),
+        let action = diff_escape_action(held, view.folder_rules.is_some() || view.text_rules.is_some(),
             self.restart_admission.is_fenced() || view.close_blocked(cx), view.popout);
         if !held {
             self.pane_escape_latched = true;
@@ -2987,7 +3121,13 @@ impl RootWindow {
                 DiffEscape::Consume => {}
                 DiffEscape::CancelRules => {
                     if let Some(view) = self.diff_view.as_ref() {
-                        view.update(cx, |view, cx| view.cancel_folder_rules(window, cx));
+                        view.update(cx, |view, cx| {
+                            if view.text_rules.is_some() {
+                                view.cancel_text_rules(window, cx);
+                            } else {
+                                view.cancel_folder_rules(window, cx);
+                            }
+                        });
                     }
                 }
                 DiffEscape::ClosePopup => {

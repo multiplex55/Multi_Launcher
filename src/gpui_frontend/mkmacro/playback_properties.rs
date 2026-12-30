@@ -375,7 +375,7 @@ impl Manager {
             .flex_col()
             .gap_1()
             .child(
-                Button::new("mkmacro-playback-disclosure")
+                self.jump.button(Button::new("mkmacro-playback-disclosure")
                     .small()
                     .self_start()
                     .w(px(88.))
@@ -400,7 +400,7 @@ impl Manager {
                                 cx,
                             );
                         }
-                    })),
+                    })), "group/playback", "Playback", !locked, cx),
             );
         if expanded
             && let Some(slider) = &self.playback_properties.slider
@@ -418,7 +418,7 @@ impl Manager {
                         .items_center()
                         .gap_1()
                         .child(
-                            Slider::new(slider)
+                            self.jump.target(Slider::new(slider)
                                 .track_focus(focus)
                                 .accessibility_label("Speed")
                                 .disabled(locked)
@@ -453,7 +453,7 @@ impl Manager {
                                                         .bg(thumb),
                                                 ),
                                         ),
-                                ),
+                                ), "speed", "Speed", TargetKind::Slider, (!locked).then(|| focus.clone()), cx),
                         )
                         .child(
                             Label::new("Speed %")
@@ -578,7 +578,7 @@ impl Manager {
             .w(px(width))
             .max_w_full()
             .h(px(28.))
-            .child(Styled::h(
+            .child(self.jump.target(Styled::h(
                 Input::new(&input)
                     .small()
                     .w_full()
@@ -587,7 +587,8 @@ impl Manager {
                     .aria_label(field.label())
                     .disabled(locked),
                 px(28.),
-            ))
+            ), format!("input/{}", field.index()), field.label(), TargetKind::TextEntry,
+                (!locked).then(|| input.focus_handle(cx)), cx))
             .child(
                 div()
                     .absolute()

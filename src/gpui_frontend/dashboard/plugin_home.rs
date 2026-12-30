@@ -9,13 +9,35 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // Other providers may sample live state or publish owner projections.
 fn retained_search_supported(name: &str) -> bool {
     matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
-        | "asciiart" | "base_convert" | "unit_convert" | "convert_panel")
+        | "asciiart" | "base_convert" | "unit_convert" | "convert_panel"
+        | "notes" | "folders" | "bookmarks")
 }
 
 fn search_rows(
     providers: &search_providers::InstalledLauncherProviders, plugin: &dyn Plugin, seed: &str, limit: usize,
 ) -> Result<Vec<Action>, String> {
     project_search(plugin.name(), seed, limit, |query| providers.retained_projection(plugin, query))
+}
+
+fn dashboard_search_rows(
+    root: &RootWindow, plugin: &dyn Plugin, seed: &str, limit: usize,
+) -> Result<Vec<Action>, String> {
+    let providers = &root.search_catalog.providers;
+    if !matches!(plugin.name(), "notes" | "folders" | "bookmarks") {
+        return search_rows(providers, plugin, seed, limit);
+    }
+    project_search(plugin.name(), seed, limit, |query| match plugin.name() {
+        "notes" => {
+            let mut owner = providers.pinned_notes().ok_or("Notes search is unavailable.")?;
+            if !owner.prepare_pinned_relationship(query, &root.todo_owner) {
+                return Err("Notes relationship results are unavailable.".into());
+            }
+            Ok(owner.search(query))
+        }
+        "folders" => Ok(providers.pinned_folders().ok_or("Folders search is unavailable.")?.search(query)),
+        "bookmarks" => Ok(providers.pinned_bookmarks().ok_or("Bookmarks search is unavailable.")?.search(query)),
+        _ => providers.retained_projection(plugin, query),
+    })
 }
 
 fn project_search(
@@ -140,7 +162,7 @@ impl Origin {
                         !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(plugin.name())
                         && plugin.name() == self.provider
                         && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), plugin.name())
-                        && search_rows(&root.search_catalog.providers, plugin, config.query_seed.as_deref().unwrap_or_default(), config.limit)
+                        && dashboard_search_rows(root, plugin, config.query_seed.as_deref().unwrap_or_default(), config.limit)
                             .is_ok_and(|rows| self.matches_search_row(plugin.name(), &rows))),
                 }
             })
@@ -172,7 +194,7 @@ impl RootWindow {
                 if !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), plugin.name()) {
                     return tile.child(Label::new("Plugin search is disabled.")).into_any_element();
                 }
-                match search_rows(&self.search_catalog.providers, plugin, seed, config.limit) {
+                match dashboard_search_rows(self, plugin, seed, config.limit) {
                     Ok(rows) => (plugin.name().to_owned(), rows),
                     Err(error) => return tile.child(Label::new(error)).into_any_element(),
                 }

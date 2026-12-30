@@ -15,6 +15,37 @@ pub fn save_atomic_if(path: &Path, bytes: &[u8], is_current: impl Fn() -> bool) 
     })
 }
 
+/// Inspect the flushed staging file before publication. Returning its identity
+/// avoids a second lookup of a destination that another writer may have replaced.
+pub(crate) fn save_atomic_inspected<T>(
+    path: &Path,
+    bytes: &[u8],
+    allow_replace: bool,
+    inspect: impl FnOnce(&Path) -> Result<T>,
+    current: impl Fn(&Path, &T) -> bool,
+) -> Result<T> {
+    save_atomic_with_policy(path, bytes, true, |source, destination| {
+        let staged = inspect(source)?;
+        let check = || current(source, &staged);
+        if allow_replace {
+            replace_existing_if(source, destination, check)?;
+        } else {
+            #[cfg(windows)]
+            move_with_policy(source, destination, true, false, check)?;
+            #[cfg(not(windows))]
+            {
+                if !check() {
+                    anyhow::bail!("atomic save request was superseded");
+                }
+                // A plain rename would overwrite a file created after the picker.
+                fs::hard_link(source, destination)?;
+                let _ = fs::remove_file(source);
+            }
+        }
+        Ok(staged)
+    })
+}
+
 /// Atomically replace high-frequency, replaceable state without forcing the
 /// file or rename through stable storage before returning.
 ///
@@ -38,12 +69,12 @@ fn save_atomic_with_replace(
     save_atomic_with_policy(path, bytes, true, replace)
 }
 
-fn save_atomic_with_policy(
+fn save_atomic_with_policy<T>(
     path: &Path,
     bytes: &[u8],
     durable: bool,
-    replace: impl FnOnce(&Path, &Path) -> Result<()>,
-) -> Result<()> {
+    replace: impl FnOnce(&Path, &Path) -> Result<T>,
+) -> Result<T> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let name = path
@@ -51,16 +82,16 @@ fn save_atomic_with_policy(
         .and_then(|s| s.to_str())
         .unwrap_or("config");
     let tmp = unique_path(dir, &format!(".{name}.tmp"));
-    let res = (|| -> Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    // Never clean up a competing writer's file if exclusive creation fails.
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let res = (|| -> Result<T> {
         file.write_all(bytes)?;
         file.flush()?;
         if durable {
             file.sync_all()?;
         }
         drop(file);
-        replace(&tmp, path)?;
-        Ok(())
+        replace(&tmp, path)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -172,6 +203,17 @@ fn move_file_path(path: &Path) -> Result<Vec<u16>> {
 
 #[cfg(windows)]
 fn replace_existing_with_flags(src: &Path, dst: &Path, write_through: bool, is_current: impl Fn() -> bool) -> Result<()> {
+    move_with_policy(src, dst, write_through, true, is_current)
+}
+
+#[cfg(windows)]
+fn move_with_policy(
+    src: &Path,
+    dst: &Path,
+    write_through: bool,
+    allow_replace: bool,
+    is_current: impl Fn() -> bool,
+) -> Result<()> {
     use windows::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
@@ -180,7 +222,9 @@ fn replace_existing_with_flags(src: &Path, dst: &Path, write_through: bool, is_c
     let d = move_file_path(dst)?;
     let mut attempt = 0;
     loop {
-        let flags = if write_through {
+        let flags = if !allow_replace {
+            MOVEFILE_WRITE_THROUGH
+        } else if write_through {
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
         } else {
             MOVEFILE_REPLACE_EXISTING
@@ -244,6 +288,38 @@ fn replace_existing_replaceable(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspected_save_checks_after_flush_and_will_not_clobber_a_late_arrival() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let result = save_atomic_inspected(
+            &path,
+            b"staged",
+            false,
+            |staged| {
+                assert_eq!(fs::read(staged)?, b"staged");
+                fs::write(&path, b"other writer")?;
+                Ok(())
+            },
+            |_, _| true,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other writer");
+        let denied = save_atomic_inspected(
+            &path,
+            b"replacement",
+            true,
+            |staged| Ok(fs::read(staged)?),
+            |_, bytes| {
+                assert_eq!(bytes, b"replacement");
+                false
+            },
+        );
+        assert!(denied.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other writer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -370,7 +446,7 @@ mod tests {
         let dest = dir.path().join("history.json");
         fs::write(&dest, b"original history").expect("write existing destination");
 
-        let result = save_atomic_with_policy(&dest, b"updated history", false, |_tmp, _dst| {
+        let result: Result<()> = save_atomic_with_policy(&dest, b"updated history", false, |_tmp, _dst| {
             anyhow::bail!("deterministic replace failure")
         });
 

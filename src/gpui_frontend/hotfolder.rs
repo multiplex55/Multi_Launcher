@@ -637,6 +637,18 @@ fn inbox_draft_matches(mode: EditorMode, revision: u64, id: &RuleId, expected: u
     mode == EditorMode::Existing && revision == expected && id.as_str() == requested
 }
 
+fn inbox_provider_available(
+    enabled: Option<&HashSet<String>>,
+    pending: Option<multi_launcher::settings::PluginMembershipTarget>,
+    membership_uncertain: bool,
+    control_pending: bool,
+) -> bool {
+    // Search controls discovery. An existing Inbox notification can still open its rule.
+    !membership_uncertain && !control_pending
+        && plugin_editor::effective_membership(enabled, pending)
+            .as_deref().is_none_or(|plugins| plugins.contains("hotfolder"))
+}
+
 pub(super) struct HotFolderView {
     jump: jump::Paint,
     body_scroll: ScrollHandle,
@@ -1895,7 +1907,10 @@ impl RootWindow {
     pub(super) fn open_inbox_rule(&mut self, rule: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !window.is_window_active() || window.has_active_prompt() || !self.floating_workspace_host_is_current()
             || !checked_active_dialog_owner(window).is_ok_and(|native| native.is_some() && native == self.native_window)
-            || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "hotfolder")
+            || !inbox_provider_available(
+                self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+                self.plugin_membership_uncertain, self.hotfolder_control_pending.is_some(),
+            )
         { return false; }
         let revision = {
             let Ok(driver) = self.hotfolder_runtime.try_lock() else { return false; };
@@ -2529,6 +2544,22 @@ mod tests {
         ));
         action.action = "hotfolder:resume".into();
         assert!(!provider_is_current(query, &action, Some(&enabled), None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn hotfolder_inbox_uses_membership_without_requiring_search() {
+        use super::inbox_provider_available;
+        use std::collections::{HashMap, HashSet};
+        use multi_launcher::settings::{PluginMembershipTarget, provider_search_capability_enabled};
+
+        let enabled = HashSet::from(["hotfolder".to_owned()]);
+        let capabilities = HashMap::from([("hotfolder".to_owned(), Vec::new())]);
+        assert!(!provider_search_capability_enabled(Some(&capabilities), "hotfolder"));
+        assert!(inbox_provider_available(Some(&enabled), None, false, false));
+        assert!(!inbox_provider_available(Some(&HashSet::new()), None, false, false));
+        assert!(!inbox_provider_available(Some(&enabled), Some(PluginMembershipTarget::HotFolder), false, false));
+        assert!(!inbox_provider_available(Some(&enabled), None, true, false));
+        assert!(!inbox_provider_available(Some(&enabled), None, false, true));
     }
 
     #[test]

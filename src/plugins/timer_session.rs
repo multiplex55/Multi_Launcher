@@ -279,6 +279,76 @@ pub struct InboxPreferences {
     draft: Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxWindowsFlag {
+    Capture,
+    RetainText,
+    Persist,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxWindowsAccess {
+    Off,
+    SetupRequired,
+    PermissionNotGranted,
+    Requesting,
+    Denied,
+    Allowed,
+    Active,
+    Disconnected,
+    Unsupported,
+    Error,
+}
+
+impl InboxWindowsAccess {
+    fn from_access(access: crate::notifications::WindowsAccess) -> Self {
+        use crate::notifications::WindowsAccess as W;
+        match access {
+            W::Off => Self::Off,
+            W::SetupRequired => Self::SetupRequired,
+            W::PermissionNotGranted => Self::PermissionNotGranted,
+            W::Requesting => Self::Requesting,
+            W::Denied => Self::Denied,
+            W::Allowed => Self::Allowed,
+            W::Active => Self::Active,
+            W::Disconnected => Self::Disconnected,
+            W::Unsupported => Self::Unsupported,
+            W::Error => Self::Error,
+        }
+    }
+}
+
+impl InboxWindowsAccess {
+    pub fn label(self) -> &'static str {
+        use crate::notifications::WindowsAccess as W;
+        match self {
+            Self::Off => W::Off,
+            Self::SetupRequired => W::SetupRequired,
+            Self::PermissionNotGranted => W::PermissionNotGranted,
+            Self::Requesting => W::Requesting,
+            Self::Denied => W::Denied,
+            Self::Allowed => W::Allowed,
+            Self::Active => W::Active,
+            Self::Disconnected => W::Disconnected,
+            Self::Unsupported => W::Unsupported,
+            Self::Error => W::Error,
+        }.label()
+    }
+}
+
+/// Foreground-thread owner for the explicit Windows permission request.
+#[derive(Default)]
+pub struct InboxWindowsConsent(crate::notifications::WindowsConsent);
+
+impl InboxWindowsConsent {
+    pub fn access(&self) -> InboxWindowsAccess { InboxWindowsAccess::from_access(self.0.access()) }
+    pub fn tick(&mut self, enabled: bool) -> Option<Duration> { self.0.tick(enabled) }
+    pub fn request(&mut self, enabled: bool, wake: impl Fn() + Send + 'static) -> Result<(), &'static str> {
+        self.0.request(enabled, wake)
+    }
+    pub fn stop(&mut self) { self.0.stop(); }
+}
+
 impl InboxPreferences {
     pub fn current(&self, snapshot: &InboxSnapshot) -> bool {
         self.session == snapshot.session && &self.base == snapshot.published.inbox.settings()
@@ -303,6 +373,17 @@ impl InboxPreferences {
     pub fn toggle_app(&mut self, app: &str, exclude: bool) {
         let set = if exclude { &mut self.draft.excluded_apps } else { &mut self.draft.muted_apps };
         if !set.remove(app) { set.insert(app.to_owned()); }
+    }
+    pub fn windows_flags(&self) -> (bool, bool, bool) {
+        (self.draft.external_enabled, self.draft.retain_external_text, self.draft.persist_external)
+    }
+    pub fn toggle_windows_flag(&mut self, flag: InboxWindowsFlag) {
+        let value = match flag {
+            InboxWindowsFlag::Capture => &mut self.draft.external_enabled,
+            InboxWindowsFlag::RetainText => &mut self.draft.retain_external_text,
+            InboxWindowsFlag::Persist => &mut self.draft.persist_external,
+        };
+        *value = !*value;
     }
 }
 
@@ -477,6 +558,8 @@ impl InboxSnapshot {
     pub fn calendar_warning(&self) -> bool { self.published.calendar_warning }
     pub fn windows_started_at(&self) -> Option<i64> { self.published.windows_capture.started_at }
     pub fn windows_incomplete(&self) -> bool { self.published.windows_capture.incomplete }
+    pub fn windows_access(&self) -> InboxWindowsAccess { InboxWindowsAccess::from_access(self.published.windows_capture.access) }
+    pub fn windows_capture_enabled(&self) -> bool { self.published.inbox.settings().external_enabled }
 
     pub fn clear_target_current(&self, target: &InboxClearTarget) -> bool {
         self.clear_command(target).is_some()
@@ -951,6 +1034,24 @@ mod tests {
     use crate::platform::app_data::AppDataRoot;
     use crate::plugins::timer;
     use std::sync::Arc;
+
+    #[test]
+    fn inbox_windows_preferences_require_independent_explicit_choices() {
+        use super::{InboxPreferences, InboxWindowsFlag, Settings};
+
+        let base = Settings::default();
+        let mut draft = InboxPreferences { session: [0; 16], base: base.clone(), draft: base.clone() };
+        assert_eq!(draft.windows_flags(), (false, false, false));
+        draft.toggle_windows_flag(InboxWindowsFlag::Capture);
+        assert_eq!(draft.windows_flags(), (true, false, false));
+        draft.toggle_windows_flag(InboxWindowsFlag::RetainText);
+        draft.toggle_windows_flag(InboxWindowsFlag::Persist);
+        assert_eq!(draft.windows_flags(), (true, true, true));
+        assert_eq!(draft.base, base);
+        assert!(draft.draft.valid());
+        draft.toggle_windows_flag(InboxWindowsFlag::Capture);
+        assert_eq!(draft.windows_flags(), (false, true, true));
+    }
 
     fn wait_for_inbox(session: &TimerSession, ready: impl Fn(&InboxSnapshot) -> bool) -> InboxSnapshot {
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -1,6 +1,8 @@
 //! Retained Downloads scan and checked review actions.
 mod host;
+mod jump;
 use host::{Presentation, Handoff};
+use jump::Paint;
 use super::*;
 use multi_launcher::downloads_triage::{ExtractionHistory, Row};
 use gpui_kit::base::Selectable;
@@ -326,6 +328,8 @@ pub(super) struct DownloadsTriageView {
     page: usize,
     skipped_page: usize,
     scroll: ScrollHandle,
+    body_scroll: ScrollHandle,
+    jump: Paint,
     search: Option<Entity<InputState>>,
     _search_subscription: Option<Subscription>,
     query_text: String,
@@ -376,6 +380,8 @@ impl DownloadsTriageView {
             page: 0,
             skipped_page: 0,
             scroll: ScrollHandle::new(),
+            body_scroll: ScrollHandle::new(),
+            jump: Paint::default(),
             search: None,
             _search_subscription: None,
             query_text: String::new(),
@@ -1276,13 +1282,18 @@ impl Render for DownloadsTriageView {
             return Empty.into_any_element();
         }
         let generation = self.generation;
+        let jump_publisher = self.prepare_jump(window, cx);
+        let jump = self.jump.clone();
         let inspect_receipt = self
             .inspect_cancel
             .is_none()
             .then(|| self.receipt(cx.entity_id()))
             .flatten();
         let review_receipt = self.review_receipt(cx.entity_id());
+        let can_inspect = inspect_receipt.is_some();
+        let can_review = review_receipt.is_some();
         let zip_receipt = inspect_receipt.as_ref().filter(|receipt| is_zip(&receipt.entry)).cloned();
+        let can_zip = zip_receipt.is_some();
         let visible = self.rows();
         let count = visible.len();
         let start = self.page.saturating_mul(PAGE_SIZE);
@@ -1332,23 +1343,52 @@ impl Render for DownloadsTriageView {
                         let verified = self.verified_pairs.iter().any(|&(a, b)| a == index || b == index);
                         let flags = review_flags(row, verified);
                         let label = row.entry().path().display().to_string();
-                        let button = Button::new(SharedString::from(format!(
-                            "downloads-triage-row-{generation}-{index}"
-                        )))
-                        .accessibility_label(format!("Downloads entry: {label}"))
-                        .label(row.entry().leaf().as_os_str().to_string_lossy().into_owned())
-                        .tab_stop(true)
-                        .selected(self.recycle_selected.contains(&index))
-                        .on_click(self.host_listener(cx, move |this, _, _, cx| {
-                            this.select_row(index, generation, cx);
-                        }));
+                        let button = jump.button(
+                                Button::new(SharedString::from(format!(
+                                    "downloads-triage-row-{generation}-{index}"
+                                )))
+                                .accessibility_label(format!("Downloads entry: {label}"))
+                                .label(
+                                    row.entry()
+                                        .leaf()
+                                        .as_os_str()
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                )
+                                .tab_stop(true)
+                                .selected(self.recycle_selected.contains(&index))
+                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
+                                    this.select_row(index, generation, cx);
+                                })),
+                                format!("row/{index}/select"),
+                                &format!("Select {label}"),
+                                101 + (offset as u64) * 2,
+                                self.mutation.is_none(),
+                                cx,
+                            );
                         let marked = self.recycle_selected.contains(&index);
                         let controls = div().flex().items_center().gap_2()
-                            .child(Button::new(SharedString::from(format!("downloads-recycle-select-{generation}-{index}")))
-                                .label(if marked { "✓" } else { "+" })
-                                .accessibility_label(format!("Select Downloads entry: {}", row.entry().path().display()))
-                                .selected(marked)
-                                .on_click(self.host_listener(cx, move |view, _, _, cx| view.toggle_recycle(index, generation, cx))))
+                            .child(jump.button(
+                                        Button::new(SharedString::from(format!(
+                                            "downloads-recycle-select-{generation}-{index}"
+                                        )))
+                                        .label(if marked { "✓" } else { "+" })
+                                        .accessibility_label(format!(
+                                            "Select Downloads entry: {}",
+                                            row.entry().path().display()
+                                        ))
+                                        .selected(marked)
+                                        .on_click(
+                                            self.host_listener(cx, move |view, _, _, cx| {
+                                                view.toggle_recycle(index, generation, cx)
+                                            }),
+                                        ),
+                                        format!("row/{index}/recycle"),
+                                        &format!("Select for recycling: {label}"),
+                                        100 + (offset as u64) * 2,
+                                        self.mutation.is_none(),
+                                        cx,
+                                    ))
                             .child(button);
                         div()
                             .id(SharedString::from(format!("downloads-review-row-{generation}-{index}")))
@@ -1370,75 +1410,210 @@ impl Render for DownloadsTriageView {
             .gap_2()
             .w_full()
             .p_3()
-            .when(self.presentation.popout, |pane| pane.size_full().overflow_y_scroll())
+            .when(self.presentation.popout, |pane| pane.size_full().overflow_y_scroll().track_scroll(&self.body_scroll))
             .child(Label::new("Downloads Triage"))
-            .child(Button::new("downloads-presentation").label(if self.presentation.popout { "Dock" } else { "Pop Out" })
-                .disabled(self.presentation.rehosting || self.busy_for_move(cx))
-                .on_click(self.host_listener(cx, |view, _, window, cx| view.request_rehost(window, cx))))
+            .child(jump.button(
+                    Button::new("downloads-presentation")
+                        .label(if self.presentation.popout {
+                            "Dock"
+                        } else {
+                            "Pop Out"
+                        })
+                        .disabled(self.presentation.rehosting || self.busy_for_move(cx))
+                        .on_click(self.host_listener(cx, |view, _, window, cx| {
+                            view.request_rehost(window, cx)
+                        })),
+                    "presentation",
+                    if self.presentation.popout {
+                        "Dock"
+                    } else {
+                        "Pop Out"
+                    },
+                    0,
+                    !self.presentation.rehosting && !self.busy_for_move(cx),
+                    cx,
+                ))
             .children(self.presentation.error.clone().map(Label::new))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(Button::new("downloads-triage-root").label("Choose root…").tab_stop(true)
-                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
-                            || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some())
-                        .on_click(self.host_listener(cx, |view, _, window, cx| view.choose_folder(FolderChoice::Root, window, cx))))
-                    .child(Button::new("downloads-triage-windows-root").label("Use Windows Downloads").tab_stop(true)
-                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some())
-                        .on_click(self.host_listener(cx, |view, _, _, cx| view.refresh_with_root(Some(None), cx))))
+                    .child(jump.button(
+                            Button::new("downloads-triage-root")
+                                .label("Choose root…")
+                                .tab_stop(true)
+                                .disabled(
+                                    self.picker.is_some()
+                                        || self.cancellation.is_some()
+                                        || self.mutation.is_some()
+                                        || self.inspect_cancel.is_some()
+                                        || self.rename_edit.is_some()
+                                        || self.recycle_confirmation.is_some(),
+                                )
+                                .on_click(self.host_listener(cx, |view, _, window, cx| {
+                                    view.choose_folder(FolderChoice::Root, window, cx)
+                                })),
+                            "root",
+                            "Choose root…",
+                            1,
+                            self.picker.is_none()
+                                && self.cancellation.is_none()
+                                && self.mutation.is_none()
+                                && self.inspect_cancel.is_none()
+                                && self.rename_edit.is_none()
+                                && self.recycle_confirmation.is_none(),
+                            cx,
+                        ))
+                    .child(jump.button(
+                            Button::new("downloads-triage-windows-root")
+                                .label("Use Windows Downloads")
+                                .tab_stop(true)
+                                .disabled(
+                                    self.picker.is_some()
+                                        || self.cancellation.is_some()
+                                        || self.mutation.is_some(),
+                                )
+                                .on_click(self.host_listener(cx, |view, _, _, cx| {
+                                    view.refresh_with_root(Some(None), cx)
+                                })),
+                            "windows-root",
+                            "Use Windows Downloads",
+                            2,
+                            self.picker.is_none()
+                                && self.cancellation.is_none()
+                                && self.mutation.is_none(),
+                            cx,
+                        ))
                     .child(
-                        Button::new("downloads-triage-refresh")
-                            .track_focus(&self.refresh_focus)
-                            .tab_stop(true)
-                            .label("Refresh")
-                            .disabled(self.cancellation.is_some() || self.picker.is_some() || self.mutation.is_some())
-                            .on_click(self.host_listener(cx, |this, _, _, cx| this.refresh(cx))),
+                        jump.fixed_button(
+                            Button::new("downloads-triage-refresh")
+                                .track_focus(&self.refresh_focus)
+                                .tab_stop(true)
+                                .label("Refresh")
+                                .disabled(
+                                    self.cancellation.is_some()
+                                        || self.picker.is_some()
+                                        || self.mutation.is_some(),
+                                )
+                                .on_click(
+                                    self.host_listener(cx, |this, _, _, cx| this.refresh(cx)),
+                                ),
+                            "refresh",
+                            "Refresh",
+                            3,
+                            self.cancellation.is_none()
+                                && self.picker.is_none()
+                                && self.mutation.is_none(),
+                            &self.refresh_focus,
+                            cx,
+                        ),
                     )
-                    .child(Button::new("downloads-triage-suggestion").label("Set destination suggestion…").tab_stop(true)
-                        .disabled(self.picker.is_some() || self.cancellation.is_some() || self.mutation.is_some()
-                            || self.inspect_cancel.is_some() || self.rename_edit.is_some() || self.recycle_confirmation.is_some())
-                        .on_click(self.host_listener(cx, |view, _, window, cx| view.choose_folder(FolderChoice::Suggestion, window, cx))))
+                    .child(jump.button(
+                            Button::new("downloads-triage-suggestion")
+                                .label("Set destination suggestion…")
+                                .tab_stop(true)
+                                .disabled(
+                                    self.picker.is_some()
+                                        || self.cancellation.is_some()
+                                        || self.mutation.is_some()
+                                        || self.inspect_cancel.is_some()
+                                        || self.rename_edit.is_some()
+                                        || self.recycle_confirmation.is_some(),
+                                )
+                                .on_click(self.host_listener(cx, |view, _, window, cx| {
+                                    view.choose_folder(FolderChoice::Suggestion, window, cx)
+                                })),
+                            "suggestion",
+                            "Set destination suggestion…",
+                            4,
+                            self.picker.is_none()
+                                && self.cancellation.is_none()
+                                && self.mutation.is_none()
+                                && self.inspect_cancel.is_none()
+                                && self.rename_edit.is_none()
+                                && self.recycle_confirmation.is_none(),
+                            cx,
+                        ))
                     .child(
-                        Button::new("downloads-triage-cancel")
-                            .tab_stop(true)
-                            .label(if self.mutation.is_some() { "Cancel update" } else { "Cancel scan" })
-                            .disabled(self.cancellation.is_none() && self.mutation.is_none())
-                            .on_click(self.host_listener(cx, |this, _, _, cx| this.cancel(cx))),
+                        jump.button(
+                            Button::new("downloads-triage-cancel")
+                                .tab_stop(true)
+                                .label(if self.mutation.is_some() {
+                                    "Cancel update"
+                                } else {
+                                    "Cancel scan"
+                                })
+                                .disabled(self.cancellation.is_none() && self.mutation.is_none())
+                                .on_click(self.host_listener(cx, |this, _, _, cx| this.cancel(cx))),
+                            "cancel",
+                            if self.mutation.is_some() {
+                                "Cancel update"
+                            } else {
+                                "Cancel scan"
+                            },
+                            5,
+                            self.cancellation.is_some() || self.mutation.is_some(),
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("downloads-triage-inspect")
-                            .track_focus(&self.inspect_focus)
-                            .tab_stop(true)
-                            .label("Inspect")
-                            .disabled(inspect_receipt.is_none())
-                            .on_click(self.host_listener(cx, {
-                                let receipt = inspect_receipt.clone();
-                                move |this, _, window, cx| {
-                                    if let Some(receipt) = receipt.clone() {
-                                        this.inspect(receipt, window, cx);
+                        jump.fixed_button(
+                            Button::new("downloads-triage-inspect")
+                                .track_focus(&self.inspect_focus)
+                                .tab_stop(true)
+                                .label("Inspect")
+                                .disabled(inspect_receipt.is_none())
+                                .on_click(self.host_listener(cx, {
+                                    let receipt = inspect_receipt.clone();
+                                    move |this, _, window, cx| {
+                                        if let Some(receipt) = receipt.clone() {
+                                            this.inspect(receipt, window, cx);
+                                        }
                                     }
-                                }
-                            })),
+                                })),
+                            "inspect",
+                            "Inspect",
+                            6,
+                            can_inspect,
+                            &self.inspect_focus,
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("downloads-triage-extract-zip")
-                            .track_focus(&self.zip_focus)
-                            .tab_stop(true)
-                            .label("Extract ZIP…")
-                            .disabled(zip_receipt.is_none())
-                            .on_click(self.host_listener(cx, move |this, _, window, cx| {
-                                if let Some(receipt) = zip_receipt.clone() {
-                                    this.extract_zip(receipt, window, cx);
-                                }
-                            })),
+                        jump.fixed_button(
+                            Button::new("downloads-triage-extract-zip")
+                                .track_focus(&self.zip_focus)
+                                .tab_stop(true)
+                                .label("Extract ZIP…")
+                                .disabled(zip_receipt.is_none())
+                                .on_click(self.host_listener(cx, move |this, _, window, cx| {
+                                    if let Some(receipt) = zip_receipt.clone() {
+                                        this.extract_zip(receipt, window, cx);
+                                    }
+                                })),
+                            "extract",
+                            "Extract ZIP…",
+                            7,
+                            can_zip,
+                            &self.zip_focus,
+                            cx,
+                        ),
                     )
                     .child(
-                        Button::new("downloads-triage-close")
-                            .tab_stop(true)
-                            .label("Close")
-                            .on_click(self.host_listener(cx, |this, _, window, cx| this.close(window, cx))),
+                        jump.button(
+                            Button::new("downloads-triage-close")
+                                .tab_stop(true)
+                                .label("Close")
+                                .on_click(self.host_listener(cx, |this, _, window, cx| {
+                                    this.close(window, cx)
+                                })),
+                            "close",
+                            "Close",
+                            8,
+                            true,
+                            cx,
+                        ),
                     ),
             )
             .child(
@@ -1450,62 +1625,153 @@ impl Render for DownloadsTriageView {
                     ].into_iter().map(|(id, label, action)| {
                         let receipt = review_receipt.clone()
                             .filter(|receipt| entry_action_allowed(action, &receipt.entries));
-                        Button::new(id).label(label).tab_stop(true)
-                            .disabled(receipt.is_none() || self.inspect_cancel.is_some() || self.picker.is_some())
-                            .on_click(self.host_listener(cx, move |view, _, window, cx| {
-                                if let Some(receipt) = receipt.clone() {
-                                    view.entry_action(receipt, action, window, cx);
-                                }
-                            }))
+                        let enabled = receipt.is_some() && self.inspect_cancel.is_none() && self.picker.is_none();
+                        jump.button(
+                                Button::new(id)
+                                    .label(label)
+                                    .tab_stop(true)
+                                    .disabled(
+                                        receipt.is_none()
+                                            || self.inspect_cancel.is_some()
+                                            || self.picker.is_some(),
+                                    )
+                                    .on_click(self.host_listener(
+                                        cx,
+                                        move |view, _, window, cx| {
+                                            if let Some(receipt) = receipt.clone() {
+                                                view.entry_action(receipt, action, window, cx);
+                                            }
+                                        },
+                                    )),
+                                id,
+                                label,
+                                match id {
+                                    "downloads-triage-open" => 10,
+                                    "downloads-triage-reveal" => 11,
+                                    "downloads-triage-compare" => 12,
+                                    _ => 14,
+                                },
+                                enabled,
+                                cx,
+                            )
                     }))
                     .children([
                         ("downloads-triage-copy", "Copy…", false),
                         ("downloads-triage-move", "Move…", true),
                     ].into_iter().map(|(id, label, moving)| {
                         let receipt = review_receipt.clone().filter(|receipt| !receipt.entries.is_empty());
-                        Button::new(id).label(label).tab_stop(true)
-                            .disabled(receipt.is_none() || self.inspect_cancel.is_some() || self.picker.is_some())
-                            .on_click(self.host_listener(cx, move |view, _, window, cx| {
-                                if let Some(receipt) = receipt.clone() {
-                                    view.transfer_selection(receipt, moving, window, cx);
-                                }
-                            }))
+                        let enabled = receipt.is_some() && self.inspect_cancel.is_none() && self.picker.is_none();
+                        jump.button(
+                                Button::new(id)
+                                    .label(label)
+                                    .tab_stop(true)
+                                    .disabled(
+                                        receipt.is_none()
+                                            || self.inspect_cancel.is_some()
+                                            || self.picker.is_some(),
+                                    )
+                                    .on_click(self.host_listener(
+                                        cx,
+                                        move |view, _, window, cx| {
+                                            if let Some(receipt) = receipt.clone() {
+                                                view.transfer_selection(
+                                                    receipt, moving, window, cx,
+                                                );
+                                            }
+                                        },
+                                    )),
+                                id,
+                                label,
+                                if moving { 14 } else { 13 },
+                                enabled,
+                                cx,
+                            )
                     }))
-                    .child(Button::new("downloads-triage-recycle").label(format!("Recycle selected ({})…", self.recycle_selected.len())).tab_stop(true)
-                        .disabled(self.mutation.is_some() || self.cancellation.is_some() || self.picker.is_some()
-                            || self.inspect_cancel.is_some()
-                            || recycle_page_count(self.recycle_selected.len()).is_none())
-                        .on_click(self.host_listener(cx, |view, _, window, cx| view.review_recycle(window, cx))))
-                    .child(Button::new("downloads-triage-reviewed").label("Mark reviewed").tab_stop(true)
-                        .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
-                        .on_click(self.host_listener(cx, {
-                            let receipt = review_receipt.clone();
-                            move |view, _, window, cx| {
-                                if let Some(receipt) = receipt.clone() {
-                                    view.run_review(receipt, true, window, cx);
-                                }
-                            }
-                        })))
-                    .child(Button::new("downloads-triage-unreviewed").label("Mark unreviewed").tab_stop(true)
-                        .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
-                        .on_click(self.host_listener(cx, {
-                            let receipt = review_receipt.clone();
-                            move |view, _, window, cx| {
-                                if let Some(receipt) = receipt.clone() {
-                                    view.run_review(receipt, false, window, cx);
-                                }
-                            }
-                        })))
-                    .child(Button::new("downloads-triage-rename").label("Rename…").tab_stop(true)
-                        .disabled(inspect_receipt.is_none() || self.mutation.is_some())
-                        .on_click(self.host_listener(cx, {
-                            let receipt = inspect_receipt.clone();
-                            move |view, _, window, cx| {
-                                if let Some(receipt) = receipt.clone() {
-                                    view.begin_rename(receipt, window, cx);
-                                }
-                            }
-                        })))
+                    .child(jump.button(
+                            Button::new("downloads-triage-recycle")
+                                .label(format!(
+                                    "Recycle selected ({})…",
+                                    self.recycle_selected.len()
+                                ))
+                                .tab_stop(true)
+                                .disabled(
+                                    self.mutation.is_some()
+                                        || self.cancellation.is_some()
+                                        || self.picker.is_some()
+                                        || self.inspect_cancel.is_some()
+                                        || recycle_page_count(self.recycle_selected.len())
+                                            .is_none(),
+                                )
+                                .on_click(self.host_listener(cx, |view, _, window, cx| {
+                                    view.review_recycle(window, cx)
+                                })),
+                            "action/recycle",
+                            "Recycle selected…",
+                            20,
+                            self.mutation.is_none()
+                                && self.cancellation.is_none()
+                                && self.picker.is_none()
+                                && self.inspect_cancel.is_none()
+                                && recycle_page_count(self.recycle_selected.len()).is_some(),
+                            cx,
+                        ))
+                    .child(jump.button(
+                            Button::new("downloads-triage-reviewed")
+                                .label("Mark reviewed")
+                                .tab_stop(true)
+                                .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
+                                .on_click(self.host_listener(cx, {
+                                    let receipt = review_receipt.clone();
+                                    move |view, _, window, cx| {
+                                        if let Some(receipt) = receipt.clone() {
+                                            view.run_review(receipt, true, window, cx);
+                                        }
+                                    }
+                                })),
+                            "action/reviewed",
+                            "Mark reviewed",
+                            21,
+                            can_review && self.inspect_cancel.is_none(),
+                            cx,
+                        ))
+                    .child(jump.button(
+                            Button::new("downloads-triage-unreviewed")
+                                .label("Mark unreviewed")
+                                .tab_stop(true)
+                                .disabled(review_receipt.is_none() || self.inspect_cancel.is_some())
+                                .on_click(self.host_listener(cx, {
+                                    let receipt = review_receipt.clone();
+                                    move |view, _, window, cx| {
+                                        if let Some(receipt) = receipt.clone() {
+                                            view.run_review(receipt, false, window, cx);
+                                        }
+                                    }
+                                })),
+                            "action/unreviewed",
+                            "Mark unreviewed",
+                            22,
+                            can_review && self.inspect_cancel.is_none(),
+                            cx,
+                        ))
+                    .child(jump.button(
+                            Button::new("downloads-triage-rename")
+                                .label("Rename…")
+                                .tab_stop(true)
+                                .disabled(inspect_receipt.is_none() || self.mutation.is_some())
+                                .on_click(self.host_listener(cx, {
+                                    let receipt = inspect_receipt.clone();
+                                    move |view, _, window, cx| {
+                                        if let Some(receipt) = receipt.clone() {
+                                            view.begin_rename(receipt, window, cx);
+                                        }
+                                    }
+                                })),
+                            "action/rename",
+                            "Rename…",
+                            23,
+                            can_inspect && self.mutation.is_none(),
+                            cx,
+                        ))
             )
             .children(self.recycle_confirmation.as_ref().map(|confirmation| {
                 let revision = confirmation.revision;
@@ -1518,29 +1784,80 @@ impl Render for DownloadsTriageView {
                         confirmation.entries.len(), page + 1, pages)))
                     .children(paths)
                     .child(div().flex().gap_2()
-                        .child(Button::new("downloads-recycle-prev").label("Previous").disabled(page == 0)
-                            .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                                if let Some(current) = view.recycle_confirmation.as_mut().filter(|c| c.revision == revision) {
-                                    current.page = current.page.saturating_sub(1);
-                                    cx.notify();
-                                }
-                            })))
-                        .child(Button::new("downloads-recycle-next").label("Next").disabled(page + 1 >= pages)
-                            .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                                if let Some(current) = view.recycle_confirmation.as_mut().filter(|c| c.revision == revision) {
-                                    current.page = (current.page + 1).min(pages - 1);
-                                    cx.notify();
-                                }
-                            })))
-                        .child(Button::new("downloads-recycle-cancel").label("Cancel")
-                            .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                                if view.recycle_confirmation.as_ref().is_some_and(|c| c.revision == revision) {
-                                    view.recycle_confirmation = None;
-                                    cx.notify();
-                                }
-                            })))
-                        .child(Button::new("downloads-recycle-confirm").label("Send to Recycle Bin")
-                            .on_click(self.host_listener(cx, move |view, _, window, cx| view.confirm_recycle(revision, window, cx)))))
+                        .child(jump.button(
+                                    Button::new("downloads-recycle-prev")
+                                        .label("Previous")
+                                        .disabled(page == 0)
+                                        .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                            if let Some(current) = view
+                                                .recycle_confirmation
+                                                .as_mut()
+                                                .filter(|c| c.revision == revision)
+                                            {
+                                                current.page = current.page.saturating_sub(1);
+                                                cx.notify();
+                                            }
+                                        })),
+                                    "recycle/previous",
+                                    "Previous",
+                                    401,
+                                    page > 0,
+                                    cx,
+                                ))
+                        .child(jump.button(
+                                    Button::new("downloads-recycle-next")
+                                        .label("Next")
+                                        .disabled(page + 1 >= pages)
+                                        .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                            if let Some(current) = view
+                                                .recycle_confirmation
+                                                .as_mut()
+                                                .filter(|c| c.revision == revision)
+                                            {
+                                                current.page = (current.page + 1).min(pages - 1);
+                                                cx.notify();
+                                            }
+                                        })),
+                                    "recycle/next",
+                                    "Next",
+                                    402,
+                                    page + 1 < pages,
+                                    cx,
+                                ))
+                        .child(jump.button(
+                                    Button::new("downloads-recycle-cancel")
+                                        .label("Cancel")
+                                        .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                            if view
+                                                .recycle_confirmation
+                                                .as_ref()
+                                                .is_some_and(|c| c.revision == revision)
+                                            {
+                                                view.recycle_confirmation = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                    "recycle/cancel",
+                                    "Cancel",
+                                    403,
+                                    true,
+                                    cx,
+                                ))
+                        .child(jump.button(
+                                    Button::new("downloads-recycle-confirm")
+                                        .label("Send to Recycle Bin")
+                                        .on_click(self.host_listener(
+                                            cx,
+                                            move |view, _, window, cx| {
+                                                view.confirm_recycle(revision, window, cx)
+                                            },
+                                        )),
+                                    "recycle/confirm",
+                                    "Send to Recycle Bin",
+                                    404,
+                                    true,
+                                    cx,
+                                )))
             }))
             .children(self.rename_edit.as_ref().filter(|_| !self.presentation.rehosting).map(|(receipt, input)| {
                 let receipt = receipt.clone();
@@ -1549,50 +1866,117 @@ impl Render for DownloadsTriageView {
                 let cancel_input = input.clone();
                 div().flex().flex_col().gap_2()
                     .child(Label::new(format!("Rename {} to", receipt.entry.path().display())))
-                    .child(Input::new(&input).aria_label("New name"))
-                    .child(Button::new("downloads-triage-confirm-rename").label("Confirm rename").tab_stop(true)
-                        .on_click(self.host_listener(cx, move |view, _, window, cx| {
-                            view.confirm_rename(receipt.clone(), confirm_input.clone(), window, cx);
-                        })))
-                    .child(Button::new("downloads-triage-cancel-rename").label("Cancel rename").tab_stop(true)
-                        .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                            view.cancel_rename(&cancel_input, cx);
-                        })))
+                    .child(jump.field(
+                                Input::new(&input).aria_label("New name"),
+                                &input,
+                                "rename",
+                                "New name",
+                                410,
+                                cx,
+                            ))
+                    .child(jump.button(
+                                    Button::new("downloads-triage-confirm-rename")
+                                        .label("Confirm rename")
+                                        .tab_stop(true)
+                                        .on_click(self.host_listener(
+                                            cx,
+                                            move |view, _, window, cx| {
+                                                view.confirm_rename(
+                                                    receipt.clone(),
+                                                    confirm_input.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    "rename/confirm",
+                                    "Confirm rename",
+                                    411,
+                                    true,
+                                    cx,
+                                ))
+                    .child(jump.button(
+                                    Button::new("downloads-triage-cancel-rename")
+                                        .label("Cancel rename")
+                                        .tab_stop(true)
+                                        .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                            view.cancel_rename(&cancel_input, cx);
+                                        })),
+                                    "rename/cancel",
+                                    "Cancel rename",
+                                    412,
+                                    true,
+                                    cx,
+                                ))
             }))
             .child(Label::new(self.status.clone()).id("downloads-triage-status"))
             .children(self.mutation_notice.as_ref().map(|notice| Label::new(notice.clone())))
-            .children(self.search.as_ref().filter(|_| !self.presentation.rehosting).map(|search| Input::new(search).aria_label("Search names")))
+            .children(self.search.as_ref().filter(|_| !self.presentation.rehosting).map(|search| jump.field(
+                            Input::new(search).aria_label("Search names"),
+                            search,
+                            "search",
+                            "Search names",
+                            30,
+                            cx,
+                        )))
             .child(div().flex().flex_wrap().gap_2().children([
                 (Filter::All, "All"), (Filter::Unreviewed, "Unreviewed"), (Filter::Reviewed, "Reviewed"),
                 (Filter::Incomplete, "Possibly incomplete"), (Filter::Large, "Large"),
                 (Filter::Installer, "Old installers"), (Filter::Archive, "Archives"), (Filter::SameSize, "Same-size suspects"),
             ].into_iter().enumerate().map(|(id, (value, label))| {
-                Button::new(SharedString::from(format!("downloads-filter-{id}"))).label(label).selected(self.filter == value)
-                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                        view.filter = value;
-                        view.set_page(0);
-                        cx.notify();
-                    }))
+                jump.button(
+                            Button::new(SharedString::from(format!("downloads-filter-{id}")))
+                                .label(label)
+                                .selected(self.filter == value)
+                                .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                    view.filter = value;
+                                    view.set_page(0);
+                                    cx.notify();
+                                })),
+                            format!("filter/{id}"),
+                            label,
+                            40 + id as u64,
+                            true,
+                            cx,
+                        )
             })))
             .child(div().flex().flex_wrap().gap_2().children([
                 (Group::Type, "Type"), (Group::Modified, "Modified age"), (Group::Size, "Size"), (Group::Origin, "Origin"),
             ].into_iter().enumerate().map(|(id, (value, label))| {
-                Button::new(SharedString::from(format!("downloads-group-{id}"))).label(label).selected(self.group == value)
-                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                        view.group = value;
-                        view.set_page(0);
-                        cx.notify();
-                    }))
+                jump.button(
+                            Button::new(SharedString::from(format!("downloads-group-{id}")))
+                                .label(label)
+                                .selected(self.group == value)
+                                .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                    view.group = value;
+                                    view.set_page(0);
+                                    cx.notify();
+                                })),
+                            format!("group/{id}"),
+                            label,
+                            50 + id as u64,
+                            true,
+                            cx,
+                        )
             })))
             .child(div().flex().flex_wrap().gap_2().child(Label::new("Sort by")).children([
                 (RowSort::Name, "Name"), (RowSort::Modified, "Most recently modified"), (RowSort::Size, "Largest"),
             ].into_iter().enumerate().map(|(id, (value, label))| {
-                Button::new(SharedString::from(format!("downloads-sort-{id}"))).label(label).selected(self.sort == value)
-                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
-                        view.sort = value;
-                        view.set_page(0);
-                        cx.notify();
-                    }))
+                jump.button(
+                                Button::new(SharedString::from(format!("downloads-sort-{id}")))
+                                    .label(label)
+                                    .selected(self.sort == value)
+                                    .on_click(self.host_listener(cx, move |view, _, _, cx| {
+                                        view.sort = value;
+                                        view.set_page(0);
+                                        cx.notify();
+                                    })),
+                                format!("sort/{id}"),
+                                label,
+                                60 + id as u64,
+                                true,
+                                cx,
+                            )
             })))
             .children(
                 self.inspect_error
@@ -1624,16 +2008,23 @@ impl Render for DownloadsTriageView {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            Button::new("downloads-triage-previous")
-                                .tab_stop(true)
-                                .label("Previous page")
-                                .disabled(self.page == 0)
-                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
-                                    if this.accepts_generation(generation) && this.page > 0 {
-                                        this.set_page(this.page - 1);
-                                        cx.notify();
-                                    }
-                                })),
+                            jump.button(
+                                Button::new("downloads-triage-previous")
+                                    .tab_stop(true)
+                                    .label("Previous page")
+                                    .disabled(self.page == 0)
+                                    .on_click(self.host_listener(cx, move |this, _, _, cx| {
+                                        if this.accepts_generation(generation) && this.page > 0 {
+                                            this.set_page(this.page - 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                                "previous",
+                                "Previous page",
+                                70,
+                                self.page > 0,
+                                cx,
+                            ),
                         )
                         .child(Label::new(format!(
                             "Entries {}–{} of {count}",
@@ -1641,18 +2032,26 @@ impl Render for DownloadsTriageView {
                             end
                         )))
                         .child(
-                            Button::new("downloads-triage-next")
-                                .tab_stop(true)
-                                .label("Next page")
-                            .disabled(end >= count)
-                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
-                                    if this.accepts_generation(generation)
-                                        && (this.page + 1).saturating_mul(PAGE_SIZE) < this.rows().len()
-                                    {
-                                        this.set_page(this.page + 1);
-                                        cx.notify();
-                                    }
-                                })),
+                            jump.button(
+                                Button::new("downloads-triage-next")
+                                    .tab_stop(true)
+                                    .label("Next page")
+                                    .disabled(end >= count)
+                                    .on_click(self.host_listener(cx, move |this, _, _, cx| {
+                                        if this.accepts_generation(generation)
+                                            && (this.page + 1).saturating_mul(PAGE_SIZE)
+                                                < this.rows().len()
+                                        {
+                                            this.set_page(this.page + 1);
+                                            cx.notify();
+                                        }
+                                    })),
+                                "next",
+                                "Next page",
+                                71,
+                                end < count,
+                                cx,
+                            ),
                         ),
                 )
             })
@@ -1674,17 +2073,25 @@ impl Render for DownloadsTriageView {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            Button::new("downloads-triage-skipped-previous")
-                                .tab_stop(true)
-                                .label("Previous skipped page")
-                                .disabled(self.skipped_page == 0)
-                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
-                                    if this.accepts_generation(generation) && this.skipped_page > 0
-                                    {
-                                        this.skipped_page -= 1;
-                                        cx.notify();
-                                    }
-                                })),
+                            jump.button(
+                                Button::new("downloads-triage-skipped-previous")
+                                    .tab_stop(true)
+                                    .label("Previous skipped page")
+                                    .disabled(self.skipped_page == 0)
+                                    .on_click(self.host_listener(cx, move |this, _, _, cx| {
+                                        if this.accepts_generation(generation)
+                                            && this.skipped_page > 0
+                                        {
+                                            this.skipped_page -= 1;
+                                            cx.notify();
+                                        }
+                                    })),
+                                "skipped/previous",
+                                "Previous skipped page",
+                                350,
+                                self.skipped_page > 0,
+                                cx,
+                            ),
                         )
                         .child(Label::new(format!(
                             "Skipped {}–{} of {skipped_count}",
@@ -1692,20 +2099,30 @@ impl Render for DownloadsTriageView {
                             skipped_end
                         )))
                         .child(
-                            Button::new("downloads-triage-skipped-next")
-                                .tab_stop(true)
-                                .label("Next skipped page")
-                                .disabled(skipped_end >= skipped_count)
-                                .on_click(self.host_listener(cx, move |this, _, _, cx| {
-                                    let count =
-                                        this.scan.as_ref().map_or(0, |scan| scan.skipped().len());
-                                    if this.accepts_generation(generation)
-                                        && (this.skipped_page + 1).saturating_mul(PAGE_SIZE) < count
-                                    {
-                                        this.skipped_page += 1;
-                                        cx.notify();
-                                    }
-                                })),
+                            jump.button(
+                                Button::new("downloads-triage-skipped-next")
+                                    .tab_stop(true)
+                                    .label("Next skipped page")
+                                    .disabled(skipped_end >= skipped_count)
+                                    .on_click(self.host_listener(cx, move |this, _, _, cx| {
+                                        let count = this
+                                            .scan
+                                            .as_ref()
+                                            .map_or(0, |scan| scan.skipped().len());
+                                        if this.accepts_generation(generation)
+                                            && (this.skipped_page + 1).saturating_mul(PAGE_SIZE)
+                                                < count
+                                        {
+                                            this.skipped_page += 1;
+                                            cx.notify();
+                                        }
+                                    })),
+                                "skipped/next",
+                                "Next skipped page",
+                                351,
+                                skipped_end < skipped_count,
+                                cx,
+                            ),
                         ),
                 )
             })
@@ -1714,7 +2131,7 @@ impl Render for DownloadsTriageView {
                     "downloads-triage-skipped-{}",
                     skipped_start + index
                 )))
-            })).into_any_element()
+            })).children(jump_publisher).into_any_element()
     }
 }
 

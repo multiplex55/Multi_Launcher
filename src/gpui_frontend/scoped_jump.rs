@@ -248,6 +248,12 @@ enum EditorScope {
     FileLock,
     BatchRename,
     SearchReplace,
+    MkMacro,
+    ExplorerTabs,
+    #[cfg(windows)]
+    FileOperations,
+    #[cfg(windows)]
+    DownloadsTriage,
     #[cfg(windows)]
     Zip,
     Assets,
@@ -322,6 +328,15 @@ fn editor_scope(contexts: &[KeyContext]) -> Option<EditorScope> {
         Some(EditorScope::Assets)
     } else if has("NoteTemplatesPane") {
         Some(EditorScope::Templates)
+    } else if has("MkMacroPane") {
+        (!has("MkMacroStepSearch") && !has("MkMacroRecordingAnnotation")).then_some(EditorScope::MkMacro)
+    } else if has("ExplorerTabsPane") {
+        Some(EditorScope::ExplorerTabs)
+    } else if has("FileOperationsCenterPane") || has("DownloadsTriagePane") {
+        #[cfg(not(windows))]
+        return None;
+        #[cfg(windows)]
+        Some(if has("FileOperationsCenterPane") { EditorScope::FileOperations } else { EditorScope::DownloadsTriage })
     } else if has("BatchRenamePane") {
         Some(EditorScope::BatchRename)
     } else if has("SearchReplacePane") {
@@ -533,6 +548,12 @@ pub(super) fn dispatch(
     let mut file_lock = None;
     let mut batch_rename = None;
     let mut search_replace = None;
+    let mut mkmacro = None;
+    let mut explorer_tabs = None;
+    #[cfg(windows)]
+    let mut file_operations = None;
+    #[cfg(windows)]
+    let mut downloads_triage = None;
     #[cfg(windows)]
     let mut zip = None;
     let mut assets = None;
@@ -639,6 +660,22 @@ pub(super) fn dispatch(
                 }
                 EditorScope::SearchReplace => {
                     search_replace = hosted_jump_view(root, root.search_replace_view.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::MkMacro => {
+                    mkmacro = hosted_jump_view(root, root.mkmacro.clone(), contexts, receipt, window, cx);
+                }
+                EditorScope::ExplorerTabs => {
+                    if exact_host(root, None, false, receipt, window) && !root.root_menu_or_dialog_open(contexts) {
+                        explorer_tabs = root.explorer_tabs_view.clone();
+                    }
+                }
+                #[cfg(windows)]
+                EditorScope::FileOperations => {
+                    file_operations = hosted_jump_view(root, root.file_operations_center_view.clone(), contexts, receipt, window, cx);
+                }
+                #[cfg(windows)]
+                EditorScope::DownloadsTriage => {
+                    downloads_triage = hosted_jump_view(root, root.downloads_triage.clone(), contexts, receipt, window, cx);
                 }
                 #[cfg(windows)]
                 EditorScope::Zip => {
@@ -812,6 +849,20 @@ pub(super) fn dispatch(
     }
     if let Some(view) = search_replace {
         return view.update(app, |view, cx| view.handle_search_replace_jump(receipt, window, cx));
+    }
+    if let Some(view) = mkmacro {
+        return view.update(app, |view, cx| view.handle_mkmacro_jump(receipt, window, cx));
+    }
+    if let Some(view) = explorer_tabs {
+        return view.update(app, |view, cx| view.handle_explorer_tabs_jump(receipt, window, cx));
+    }
+    #[cfg(windows)]
+    if let Some(view) = file_operations {
+        return view.update(app, |view, cx| view.handle_file_operations_jump(receipt, window, cx));
+    }
+    #[cfg(windows)]
+    if let Some(view) = downloads_triage {
+        return view.update(app, |view, cx| view.handle_downloads_triage_jump(receipt, window, cx));
     }
     #[cfg(windows)]
     if let Some(view) = zip {
@@ -1008,10 +1059,17 @@ mod tests {
         assert_eq!(route(&["ConvertPanelPane", "ConvertPanelResize"]), Some(Resize));
         #[cfg(windows)]
         assert_eq!(route(&["ZipExtractorPane", "Input"]), Some(Zip));
+        #[cfg(windows)]
+        assert_eq!(route(&["DownloadsTriagePane", "Input"]), Some(DownloadsTriage));
+        #[cfg(windows)]
+        assert_eq!(route(&["FileOperationsCenterPane", "Input"]), Some(FileOperations));
+        assert_eq!(route(&["MkMacroPane", "MkMacroStepSearch"]), None);
+        assert_eq!(route(&["MkMacroPane", "MkMacroRecordingAnnotation"]), None);
         for (pane, expected) in [
             ("FileSearchPane", FileSearch), ("FileSearchPreviewPane", FilePreview), ("DuplicateFinderPane", DuplicateFinder),
             ("FolderSizePane", FolderSize), ("FileLockPane", FileLock),
             ("BatchRenamePane", BatchRename), ("SearchReplacePane", SearchReplace),
+            ("MkMacroPane", MkMacro), ("ExplorerTabsPane", ExplorerTabs),
             ("UnusedNoteAssetsPane", Assets), ("NoteTemplatesPane", Templates), ("QrGeneratorPane", Qr),
             ("PasswordGeneratorPane", Password), ("DateTimeStudioPane", DateStudio),
             ("DiagramStudioPane", Diagram), ("DiagramViewerPane", Viewer),

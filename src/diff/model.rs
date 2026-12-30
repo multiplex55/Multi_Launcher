@@ -6,7 +6,7 @@ use crate::diff::text_compare::{
     ManualTextAlignment, NavigationDirection, RowProjectionMode, TextComparisonResult,
     TextComparisonRules,
 };
-use crate::diff::text_file::{LineEdit, TextDocument, load_text_file};
+use crate::diff::text_file::{LineEdit, SaveIdentity, TextDocument, load_text_file};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -3382,6 +3382,37 @@ impl TextViewModel {
         let result = document.save_as_exact_utf8(path);
         *error = result.as_ref().err().map(ToString::to_string);
         result.is_ok()
+    }
+
+    /// A checked file save must replace its reviewed source. A memory save
+    /// requires a chosen path and retains the original pathless document.
+    pub fn save_checked(
+        &mut self,
+        side: DiffSide,
+        memory_destination: Option<&Path>,
+        expected: Option<&SaveIdentity>,
+        current: impl Fn() -> bool,
+    ) -> Result<SaveIdentity, String> {
+        let (document, source, error, conflict) = match side {
+            DiffSide::Left => (&mut self.left, &self.left_path, &mut self.left_error, self.external_conflict[0]),
+            DiffSide::Right => (&mut self.right, &self.right_path, &mut self.right_error, self.external_conflict[1]),
+        };
+        let dirty = document.is_dirty();
+        let result = match (self.origin, memory_destination, source.as_deref()) {
+            _ if conflict => Err("Resolve the external change before saving.".to_owned()),
+            (TextCompareOrigin::FileBacked, None, Some(path)) if expected.is_some() => document
+                .save_checked(path, false, expected, current)
+                .map_err(|error| format!("{}: {error:#}", path.display())),
+            (TextCompareOrigin::Memory, Some(path), None) => document
+                .save_checked(path, true, expected, current)
+                .map_err(|error| format!("{}: {error:#}", path.display())),
+            _ => Err("The save destination does not match this document.".to_owned()),
+        };
+        *error = result.as_ref().err().cloned();
+        if result.is_ok() && dirty && self.origin == TextCompareOrigin::FileBacked {
+            self.saved_filesystem_mutation = true;
+        }
+        result
     }
     pub fn has_dirty(&self) -> bool {
         self.left.is_dirty() || self.right.is_dirty()

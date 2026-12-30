@@ -23,6 +23,8 @@ mod jump;
 use jump::Role as JumpRole;
 #[path = "calculation_pad_folds.rs"]
 mod folds;
+#[path = "calculation_pad_editor.rs"]
+mod source_editor;
 #[path = "calculation_pad_format.rs"]
 mod format;
 #[path = "calculation_pad_inputs.rs"]
@@ -1276,6 +1278,8 @@ pub(super) struct CalculationPadView {
     mount: utility_mount::MountReceipt,
     gesture_open: Option<GesturePadOpen>,
     editor: Entity<TextareaState>,
+    matching_paint: Option<(calculation_pad::DocumentIncarnation, u64, Vec<usize>, Hsla, SourceSyntaxColors)>,
+    matching_cache: Option<(calculation_pad::DocumentIncarnation, u64, usize, Option<(usize, usize)>)>,
     source_colors: SourceSyntaxColors,
     floating_body_scroll: ScrollHandle,
     body_reveal: Option<Rc<BodyReveal>>,
@@ -1310,6 +1314,7 @@ pub(super) struct CalculationPadView {
     completion_dismissed: Option<CompletionDismissal>,
     completion_suppressed_revision: Option<(calculation_pad::DocumentIncarnation, u64)>,
     completion_edit_history: EditHistoryTag,
+    smart_enter_history: EditHistoryTag,
     completion_scroll: ScrollHandle,
     completion_keys_host: Option<WindowId>,
     completion_keys: Option<Subscription>,
@@ -1437,6 +1442,9 @@ impl CalculationPadView {
             editor,
             window,
             |view: &mut Self, editor, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) && editor == &view.editor {
+                    cx.notify();
+                }
                 if !matches!(event, InputEvent::Change)
                     || !view.open || !view.mount.is_current()
                     || editor != &view.editor
@@ -1589,6 +1597,8 @@ impl CalculationPadView {
             mount,
             gesture_open: None,
             editor,
+            matching_paint: None,
+            matching_cache: None,
             source_colors,
             floating_body_scroll: ScrollHandle::new(),
             body_reveal: None,
@@ -1620,6 +1630,7 @@ impl CalculationPadView {
             completion_dismissed: None,
             completion_suppressed_revision: None,
             completion_edit_history: EditHistoryTag::default(),
+            smart_enter_history: EditHistoryTag::default(),
             completion_scroll: ScrollHandle::new(),
             completion_keys_host: None,
             completion_keys: None,
@@ -2665,6 +2676,8 @@ impl CalculationPadView {
         *self.auto_close_source_guard.borrow_mut() = transferred_source;
         self.auto_close_delimiter_gate.set(false);
         self.editor = prepared.editor;
+        self.matching_paint = None;
+        self.matching_cache = None;
         self.auto_close_delimiter_gate = prepared.auto_close_delimiter_gate;
         self.source_colors = prepared.source_colors;
         self._editor_subscription = prepared.editor_subscription;
@@ -5732,6 +5745,65 @@ impl CalculationPadView {
         preparation == folds::EditPreparation::ProtectedSelection
     }
 
+    fn apply_source_smart_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.editor.focus_handle(cx).is_focused(window)
+            || self.recovery.busy() || self.rename.is_open()
+            || self.document_panel != DocumentPanel::Closed || self.pending_copy
+            || self.split.saving() || self.config_menu.is_some() || self.result_menu.is_some()
+            || self.result_context.is_some() || self.completion_receipt.is_some()
+            || self.source_caret.dragging || window.has_active_prompt()
+        {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else { return false; };
+        let Some(basis) = session.evaluation_basis() else { return false; };
+        if !self.navigation_current(basis, window, cx)
+            || session.pending_transition().is_some()
+        {
+            return false;
+        }
+        let Some(source) = session.source() else { return false; };
+        let selection = self.editor.read(cx).selected_range();
+        if self.folds.hides_selection(&selection) { return false; }
+        // Reject an invalid caret before the native Enter can split a CRLF pair.
+        if !source_editor::valid_selection(source, &selection) { return true; }
+        let Some((insertion, caret)) = source_editor::smart_enter(source, selection.clone()) else {
+            return false;
+        };
+        let mut updated = source.to_owned();
+        updated.replace_range(selection.clone(), &insertion);
+        if !calculation_pad::source_admitted(&updated) {
+            self.message = Some("The Calculation Pad source limit would be exceeded.".into());
+            cx.notify();
+            return true;
+        }
+        // A single tagged transaction retains the original directional selection for Undo.
+        let tag = self.smart_enter_history.clone();
+        self.editor.update(cx, |editor, cx| {
+            if source.get(selection.clone()) == Some(insertion.as_str()) {
+                editor.set_selected_range(caret..caret, cx);
+            } else {
+                editor.replace_tagged_range_at_caret(selection, &insertion, caret, &tag, window, cx);
+            }
+        });
+        cx.notify();
+        true
+    }
+
+    fn replay_source_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.session.as_mut().is_some_and(|session| {
+            if undo { session.undo() } else { session.redo() }
+        });
+        if !changed { return; }
+        let tag = self.smart_enter_history.clone();
+        let replayed = self.editor.update(cx, |editor, cx| {
+            !editor.has_active_composition() && editor.replay_tagged_edit(undo, &tag, window, cx)
+        });
+        // The session remains the authority. Preserve the editor's selection and
+        // history only when the tagged transaction produces the same source.
+        self.sync_editor_from_session(replayed, window, cx);
+    }
+
     fn refresh_source_folds(&mut self, cx: &mut Context<Self>) {
         if self.session.as_ref().is_some_and(|session| self.folds.refresh(session)) {
             self.project_source_folds(cx);
@@ -5764,6 +5836,15 @@ impl CalculationPadView {
     }
 
     fn set_editor_from_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_editor_from_session(false, window, cx);
+    }
+
+    fn sync_editor_from_session(
+        &mut self,
+        preserve_matching_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.source_caret = SourceCaretState::default();
         self.rename.clear_menu();
         self.auto_close_delimiter_gate.set(false);
@@ -5779,8 +5860,10 @@ impl CalculationPadView {
         self.updating = true;
         self.editor
             .update(cx, |editor, cx| {
-                editor.set_value(source, window, cx);
-                editor.set_selected_range_with_direction(selection, reversed, cx);
+                if !preserve_matching_editor || editor.value().as_str() != source {
+                    editor.set_value(source, window, cx);
+                    editor.set_selected_range_with_direction(selection, reversed, cx);
+                }
                 editor.set_decorations(decorations, cx);
             });
         self.updating = false;
@@ -6840,6 +6923,7 @@ impl Render for CalculationPadView {
         }
         let canonical_source = session.source().map(str::to_owned);
         let document_incarnation = session.document_incarnation();
+        let source_revision = session.revision();
         let basis = session.evaluation_basis();
         let displayed = session.displayed_evaluation();
         let document_usage_snapshot = session.document_usage();
@@ -6993,9 +7077,10 @@ impl Render for CalculationPadView {
                     cx.stop_propagation();
                     return;
                 }
-                if !action.secondary
-                    && view.prepare_source_fold_edit(folds::BoundaryEdit::Enter, window, cx)
-                {
+                if !action.secondary && (
+                    view.prepare_source_fold_edit(folds::BoundaryEdit::Enter, window, cx)
+                    || (!action.shift && view.apply_source_smart_enter(window, cx))
+                ) {
                     cx.stop_propagation();
                 }
             }))
@@ -7018,9 +7103,7 @@ impl Render for CalculationPadView {
                     if view.folds.clear_collapsed() {
                         view.project_source_folds(cx);
                     }
-                    if view.session.as_mut().is_some_and(|session| session.undo()) {
-                        view.set_editor_from_session(window, cx);
-                    }
+                    view.replay_source_history(true, window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -7048,9 +7131,7 @@ impl Render for CalculationPadView {
                     if view.folds.clear_collapsed() {
                         view.project_source_folds(cx);
                     }
-                    if view.session.as_mut().is_some_and(|session| session.redo()) {
-                        view.set_editor_from_session(window, cx);
-                    }
+                    view.replay_source_history(false, window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -7192,6 +7273,64 @@ impl Render for CalculationPadView {
             && source_is_current
             && self.current(window, cx);
         self.auto_close_delimiter_gate.set(auto_close_is_current);
+        let matching_caret = if source_has_focus && !source_is_composing && source_is_current
+            && self.open && !parent_controls_pending && !self.pending_copy
+            && !self.split.saving() && self.config_menu.is_none() && self.result_menu.is_none()
+            && self.result_context.is_none() && completion_receipt.is_none()
+            && !window.has_active_prompt() && !window.has_active_dialog(cx) && self.current(window, cx)
+        {
+            let editor = self.editor.read(cx);
+            let selection = editor.selected_range();
+            if self.folds.hides_selection(&selection) {
+                None
+            } else if editor.is_selection_reversed() {
+                Some(selection.start)
+            } else {
+                Some(selection.end)
+            }
+        } else {
+            None
+        };
+        let pair = match (document_incarnation, source_revision, matching_caret, canonical_source.as_deref()) {
+            (Some(document), Some(revision), Some(caret), Some(source)) => {
+                let cached = self.matching_cache.filter(|(old_document, old_revision, old_caret, _)| {
+                    *old_document == document && *old_revision == revision && *old_caret == caret
+                });
+                let pair = cached.map_or_else(|| calculation_pad::matching_delimiters(source, caret), |entry| entry.3);
+                self.matching_cache = Some((document, revision, caret, pair));
+                pair
+            }
+            _ => None,
+        };
+        let border = appearance::to_hsla(appearance::current(cx).palette.selection_border);
+        let visible = pair.into_iter().flat_map(|(left, right)| [left, right])
+            .filter(|byte| !self.folds.hides_selection(&(*byte..*byte + 1)))
+            .collect::<Vec<_>>();
+        let paint = match (document_incarnation, source_revision) {
+            (Some(document), Some(revision)) if !visible.is_empty() => {
+                Some((document, revision, visible, border, self.source_colors))
+            }
+            _ => None,
+        };
+        if self.matching_paint != paint {
+            let source = self.editor.read(cx).value().to_string();
+            let mut decorations = source_syntax_decorations(&source, self.source_colors);
+            if let Some((_, _, bytes, color, _)) = &paint {
+                // Textarea supports styled text decorations. Keep syntax colors while
+                // marking both delimiters with a background and underline.
+                for &byte in bytes {
+                    decorations.push(TextDecoration::new(byte..byte + 1, HighlightStyle {
+                        background_color: Some(color.opacity(0.30)),
+                        underline: Some(UnderlineStyle {
+                            thickness: px(1.0), color: Some(*color), wavy: false,
+                        }),
+                        ..Default::default()
+                    }));
+                }
+            }
+            self.editor.update(cx, |editor, cx| editor.set_decorations(decorations, cx));
+            self.matching_paint = paint;
+        }
         let completion_list = completion_receipt.as_ref().map(|receipt| {
             let palette = appearance::current(cx).palette;
             let row_style = ButtonCustomVariant::new(cx)
@@ -8156,6 +8295,54 @@ mod tests {
         assert_eq!(pending, session.pending_transition());
         assert!(!document_receipt_current(Some(&session), basis, pending, 9, 7));
         assert!(document_receipt_current(Some(&session), basis, pending, 9, 9));
+    }
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn pad_smart_enter_undo_redo_restores_directional_selection() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            dir.path().join("settings.json"),
+        ).unwrap();
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, pad) = app.update(|cx| {
+            appearance::apply_saved_theme(&Default::default(), multi_launcher::gui::theme::SystemAppearance::Dark, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CalculationPadView::new(
+                    window, cx, WeakEntity::new_invalid(), None, RootVisibility::new(),
+                    Arc::new(RestartAdmission::default()), data,
+                    JumpModeController::new(true, Default::default(), Default::default()),
+                ))
+            }).unwrap()
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| {
+            pad.update(cx, |view, cx| {
+                let source = "    if x: trailing";
+                view.session.as_mut().unwrap().replace_source(source).unwrap();
+                view.set_editor_from_session(window, cx);
+                let selection = 9..source.len();
+                let (insertion, caret) = source_editor::smart_enter(source, selection.clone()).unwrap();
+                let tag = view.smart_enter_history.clone();
+                view.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range_with_direction(selection.clone(), true, cx);
+                    assert!(editor.replace_tagged_range_at_caret(selection.clone(), &insertion, caret, &tag, window, cx));
+                });
+                let mut updated = source.to_owned();
+                updated.replace_range(selection.clone(), &insertion);
+                view.session.as_mut().unwrap().replace_source(updated.clone()).unwrap();
+                view.replay_source_history(true, window, cx);
+                assert_eq!(view.editor.read(cx).value().as_str(), source);
+                assert_eq!(view.editor.read(cx).selected_range(), selection);
+                assert!(view.editor.read(cx).is_selection_reversed());
+                view.replay_source_history(false, window, cx);
+                assert_eq!(view.editor.read(cx).value().as_str(), updated);
+                assert_eq!(view.editor.read(cx).selected_range(), caret..caret);
+            });
+        });
     }
 
     #[cfg(debug_assertions)]

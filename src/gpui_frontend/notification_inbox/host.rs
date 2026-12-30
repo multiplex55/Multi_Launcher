@@ -98,13 +98,10 @@ impl InboxView {
         root.timer_session
             .as_ref()
             .is_some_and(|session| Arc::ptr_eq(session, &self.session))
-            && membership_enabled(
+            && mounted_provider_enabled(
                 root.enabled_plugins.as_ref(),
                 root.plugin_membership_pending,
-            )
-            && multi_launcher::settings::provider_search_capability_enabled(
-                root.enabled_capabilities.as_ref(),
-                "notification_inbox",
+                root.plugin_membership_uncertain,
             )
     }
 
@@ -192,7 +189,9 @@ impl InboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.current_action(mount, window, cx) || self.composing(cx) {
+        if !self.current_action(mount, window, cx) || self.composing(cx)
+            || self.windows_consent.access() == multi_launcher::plugins::timer_session::InboxWindowsAccess::Requesting
+        {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -403,6 +402,7 @@ impl HostedUtility for InboxView {
     }
     fn editor_rehost_ready(&self, cx: &App) -> bool {
         !self.composing(cx)
+            && self.windows_consent.access() != multi_launcher::plugins::timer_session::InboxWindowsAccess::Requesting
     }
     fn transfer_source_current(
         &self,
@@ -906,9 +906,10 @@ impl RootWindow {
                     && root.search_command_epoch == epoch
                     && root.launcher_results.generation == generation
                     && root.query.read(app).value() == query
-                    && membership_enabled(
+                    && mounted_provider_enabled(
                         root.enabled_plugins.as_ref(),
                         root.plugin_membership_pending,
+                        root.plugin_membership_uncertain,
                     )
                     && multi_launcher::settings::provider_search_capability_enabled(
                         root.enabled_capabilities.as_ref(),

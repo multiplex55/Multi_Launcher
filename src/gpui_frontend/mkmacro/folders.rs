@@ -104,7 +104,7 @@ impl Manager {
             .flex_wrap()
             .gap_1()
             .child(
-                self.button(
+                self.jump.button(self.button(
                     "mkmacro-new",
                     "New Macro",
                     blocked,
@@ -113,10 +113,10 @@ impl Manager {
                         view.add_draft_macro_in_folder(None, window, cx);
                     },
                 )
-                .small(),
+                .small(), "new-macro", "New Macro", !blocked, cx),
             )
             .child(
-                self.button(
+                self.jump.button(self.button(
                     "mkmacro-new-folder",
                     "New Folder",
                     blocked,
@@ -133,7 +133,7 @@ impl Manager {
                         cx.notify();
                     },
                 )
-                .small(),
+                .small(), "new-folder", "New Folder", !blocked, cx),
             )
             .into_any_element()
     }

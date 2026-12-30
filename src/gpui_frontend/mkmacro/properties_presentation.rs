@@ -5,7 +5,7 @@ use multi_launcher::settings::{MkMacroPropertiesPreferences, Settings};
 
 pub(super) struct Presentation {
     path: String,
-    preferences: MkMacroPropertiesPreferences,
+    pub(super) preferences: MkMacroPropertiesPreferences,
     before_reveal: Option<MkMacroPropertiesPreferences>,
 }
 
@@ -104,20 +104,22 @@ impl Manager {
         self.finish_disclosure(result, cx);
     }
 
-    fn all_sections_button(&self, action: AllSections, cx: &mut Context<Self>) -> Button {
+    fn all_sections_button(&self, action: AllSections, cx: &mut Context<Self>) -> AnyElement {
         let (id, label) = match action {
             AllSections::Expand => ("mkmacro-expand-all-properties", "Expand All"),
             AllSections::Collapse => ("mkmacro-collapse-all-properties", "Collapse All"),
         };
         let expected = self.property_presentation.preferences.clone();
         let selection = self.description_epoch.clone();
-        self.button(id, label, !self.authoring_unblocked(cx), cx, move |view, window, cx| {
+        let enabled = self.authoring_unblocked(cx);
+        let button = self.button(id, label, !enabled, cx, move |view, window, cx| {
             let presentation = &view.property_presentation;
             if view.property_current(&selection, window, cx) && presentation.preferences == expected {
                 let result = action.persist(&presentation.path, presentation.baseline());
                 view.finish_disclosure(result, cx);
             }
-        }).small()
+        }).small();
+        self.jump.button(button, id, label, enabled, cx)
     }
 
     pub(super) fn properties_heading(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -172,9 +174,12 @@ impl Manager {
             .justify_center()
             .child(if checked { "✓" } else { "" });
         let owner = cx.weak_entity();
-        Checkbox::new(id)
+        let enabled = self.authoring_unblocked(cx);
+        let focus = self.jump.handle(id, cx).filter(|_| enabled);
+        let control = Checkbox::new(id)
+            .when_some(focus.as_ref(), |control, focus| control.track_focus(focus).tab_stop(true))
             .checked(checked)
-            .disabled(!self.authoring_unblocked(cx))
+            .disabled(!enabled)
             .accessibility_label(label)
             .rounded(px(3.))
             .border_1()
@@ -195,14 +200,14 @@ impl Manager {
             })
             .child(
                 div()
-                    .id(id)
+                    .id(format!("{id}-content"))
                     .flex()
                     .items_center()
                     .gap_1()
                     .child(indicator)
                     .child(Label::new(label).id("caption")),
-            )
-            .into_any_element()
+            );
+        self.jump.target(control, id, label, TargetKind::Checkbox, focus, cx)
     }
 
     pub(super) fn property_disclosure(
@@ -211,7 +216,7 @@ impl Manager {
         let expanded = disclosure.value(&self.property_presentation.preferences);
         let mount = self.mount.clone();
         let selection = self.description_epoch.clone();
-        Button::new(id)
+        self.jump.button(Button::new(id)
             .small()
             .self_start()
             .h(px(28.))
@@ -233,8 +238,7 @@ impl Manager {
                         cx,
                     );
                 }
-            }))
-            .into_any_element()
+            })), format!("group/{id}"), label, self.authoring_unblocked(cx), cx)
     }
 
     pub(super) fn activation_properties(&self, item: &MkMacro, cx: &mut Context<Self>) -> AnyElement {

@@ -262,7 +262,7 @@ impl DiffView {
     fn operation_owner_current(&self, host: &OperationHost, cx: &Context<Self>) -> bool {
         if self.mount != host.mount
             || cx.entity_id() != host.owner
-            || self.path_picker.is_some()
+            || self.picker_pending()
             || self.folder_rules.is_some()
         {
             return false;
@@ -709,7 +709,27 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
     .collect()
 }
 
+/// Counts always describe the complete comparison, even when the table
+/// projection is narrowed by a path filter or collapsed directories.
+pub(super) struct LoadedFolder {
+    rows: Vec<Row>,
+    counts: [usize; FOLDER_DISPLAY_FILTERS.len()],
+}
+
+impl LoadedFolder {
+    pub(super) fn new(state: &FolderCompareState) -> Self {
+        let mut counts = [0; FOLDER_DISPLAY_FILTERS.len()];
+        for entry in state.model.entries.values() {
+            for (count, (_, filter)) in counts.iter_mut().zip(FOLDER_DISPLAY_FILTERS.iter()) {
+                *count += usize::from(filter.matches(entry.effective_status));
+            }
+        }
+        Self { rows: project(state), counts }
+    }
+}
+
 pub(super) struct FolderPresentation {
+    counts: [usize; FOLDER_DISPLAY_FILTERS.len()],
     rows: Vec<Row>,
     scroll: gpui_kit::UniformListScrollHandle,
     table_focus: FocusHandle,
@@ -719,7 +739,7 @@ pub(super) struct FolderPresentation {
     refresh: WatchRefresh,
     next_root_check: std::time::Instant,
     watch_generation: u64,
-    generation: u64,
+    pub(super) generation: u64,
     root_check_pending: bool,
     path_filter: Option<FolderPathFilter>,
 }
@@ -775,14 +795,17 @@ pub(super) struct WatchRefresh {
 
 #[cfg(test)]
 mod tests {
-    use super::{Plan, WatchRefresh, copy_byte_totals, owns_terminal, project, take_owned};
+    use super::{
+        FOLDER_DISPLAY_FILTERS, Plan, WatchRefresh, apply_display_filter, copy_byte_totals,
+        owns_terminal, project, take_owned,
+    };
     use multi_launcher::diff::{
         file_ops::{self, CopyDirection, DeleteMode, ItemOutcome, OperationEvent, TrashBackend},
-        folder_compare::{EntrySide, PathKeyPolicy},
+        folder_compare::{EntrySide, FolderEntry, FolderStatus, PathKeyPolicy},
         folder_selection::{
             DifferenceNavigation, SelectionGesture, apply_selection, difference_index,
         },
-        model::{FolderCompareState, PreparedPaths},
+        model::{FolderCompareState, FolderDisplayFilter, PreparedPaths},
         settings::DiffConfigV1,
         worker::CancellationToken,
     };
@@ -890,7 +913,7 @@ mod tests {
                 view.folders.insert(
                     id,
                     FolderPresentation::new(
-                        project(state),
+                        super::LoadedFolder::new(state),
                         Some(roots.clone()),
                         None,
                         cx.focus_handle(),
@@ -1135,6 +1158,88 @@ mod tests {
             Some(0)
         );
     }
+
+    #[::core::prelude::v1::test]
+    fn folder_stock_display_filters_preserve_selection_and_model() {
+        use FolderDisplayFilter as F;
+        use FolderStatus as S;
+
+        let mut state = FolderCompareState::default();
+        for (path, status) in [
+            ("same", S::Identical),
+            ("different", S::Different),
+            ("left-only", S::LeftOnly),
+            ("right-only", S::RightOnly),
+            ("left-newer", S::LeftNewer),
+            ("right-newer", S::RightNewer),
+            ("pending", S::PendingContentComparison),
+            ("unreadable", S::Unreadable),
+            ("error", S::Error),
+        ] {
+            state.model.entries.insert(
+                path.into(),
+                FolderEntry {
+                    relative_path: path.into(),
+                    left: None,
+                    right: None,
+                    metadata_status: status,
+                    effective_status: status,
+                    content_checked: true,
+                },
+            );
+        }
+        state.selected_paths = ["left-only", "right-newer"].map(PathBuf::from).into_iter().collect();
+        state.primary_selection = Some("right-newer".into());
+        state.scroll_anchor = Some("left-only".into());
+        let original = state.clone();
+        let all = [
+            "same", "different", "left-only", "right-only", "left-newer", "right-newer",
+            "pending", "unreadable", "error",
+        ];
+        let different = &all[1..];
+        let expected: [(&str, F, &[&str]); 12] = [
+            ("All", F::All, &all),
+            ("Differences", F::Differences, different),
+            ("Identical", F::Identical, &["same"]),
+            ("Left only", F::LeftOnly, &["left-only"]),
+            ("Right only", F::RightOnly, &["right-only"]),
+            ("Left newer", F::LeftNewer, &["left-newer"]),
+            ("Right newer", F::RightNewer, &["right-newer"]),
+            ("Errors", F::Errors, &["unreadable", "error"]),
+            ("Left changes", F::LeftChanges, &["left-only", "left-newer"]),
+            ("Right changes", F::RightChanges, &["right-only", "right-newer"]),
+            ("Orphans", F::Orphans, &["left-only", "right-only"]),
+            ("All changes", F::Changes, different),
+        ];
+        let counts = super::LoadedFolder::new(&state).counts;
+        for (((label, filter), count), (expected_label, expected_filter, paths)) in
+            FOLDER_DISPLAY_FILTERS.into_iter().zip(counts).zip(expected)
+        {
+            assert_eq!(count, paths.len());
+            assert_eq!(label, expected_label);
+            assert_eq!(filter, expected_filter);
+            let mut rows: Vec<_> = apply_display_filter(&mut state, filter)
+                .into_iter()
+                .map(|row| row.path)
+                .collect();
+            rows.sort();
+            let mut paths: Vec<_> = paths.iter().map(|path| PathBuf::from(*path)).collect();
+            paths.sort();
+            assert_eq!(rows, paths, "{label}");
+            assert_eq!(state.model, original.model);
+            assert_eq!(state.selected_paths, original.selected_paths);
+            assert_eq!(state.primary_selection, original.primary_selection);
+            assert_eq!(state.scroll_anchor, original.scroll_anchor);
+        }
+        state.path_filter = "LEFT".into();
+        let rows = apply_display_filter(&mut state, F::Changes);
+        assert_eq!(
+            rows.into_iter().map(|row| row.path).collect::<Vec<_>>(),
+            vec![PathBuf::from("left-newer"), PathBuf::from("left-only")]
+        );
+        assert_eq!(state.selected_paths, original.selected_paths);
+        assert_eq!(state.primary_selection, original.primary_selection);
+    }
 }
 
 impl WatchRefresh {
@@ -1156,13 +1261,14 @@ impl WatchRefresh {
 
 impl FolderPresentation {
     pub(super) fn new(
-        rows: Vec<Row>,
+        loaded: LoadedFolder,
         roots: Option<FolderRoots>,
         watch: Option<Result<Box<FolderWatch>, String>>,
         table_focus: FocusHandle,
     ) -> Self {
         let mut presentation = Self {
-            rows,
+            rows: loaded.rows,
+            counts: loaded.counts,
             scroll: gpui_kit::UniformListScrollHandle::default(),
             table_focus,
             roots,
@@ -1201,9 +1307,10 @@ impl FolderPresentation {
         }
     }
 
-    pub(super) fn replace_rows(&mut self, rows: Vec<Row>, view: &DomainView) {
+    pub(super) fn replace_rows(&mut self, loaded: LoadedFolder, view: &DomainView) {
         self.generation = next_operation_id();
-        self.rows = rows;
+        self.rows = loaded.rows;
+        self.counts = loaded.counts;
         if let DomainView::FolderCompare(state) = view {
             self.reveal_anchor(state);
         }
@@ -1631,7 +1738,7 @@ fn render_controls(
     id: u64,
     cx: &Context<DiffView>,
 ) -> AnyElement {
-    let filters = render_filters(state, id, view.mount, cx);
+    let filters = render_filters(state, presentation, id, view.mount, cx);
     let path_filter = render_path_filter(view, presentation, state, id, cx);
     let actions = render_actions(view, presentation, state, id, cx);
     let sort = render_sort(state, id, view.mount, cx);
@@ -1688,31 +1795,45 @@ fn render_path_filter(
         .into_any_element()
 }
 
+// Keep the labels and order aligned with the stock View menu.
+const FOLDER_DISPLAY_FILTERS: [(&str, FolderDisplayFilter); 12] = [
+    ("All", FolderDisplayFilter::All),
+    ("Differences", FolderDisplayFilter::Differences),
+    ("Identical", FolderDisplayFilter::Identical),
+    ("Left only", FolderDisplayFilter::LeftOnly),
+    ("Right only", FolderDisplayFilter::RightOnly),
+    ("Left newer", FolderDisplayFilter::LeftNewer),
+    ("Right newer", FolderDisplayFilter::RightNewer),
+    ("Errors", FolderDisplayFilter::Errors),
+    ("Left changes", FolderDisplayFilter::LeftChanges),
+    ("Right changes", FolderDisplayFilter::RightChanges),
+    ("Orphans", FolderDisplayFilter::Orphans),
+    ("All changes", FolderDisplayFilter::Changes),
+];
+
+fn apply_display_filter(state: &mut FolderCompareState, filter: FolderDisplayFilter) -> Vec<Row> {
+    state.display_filter = filter;
+    project(state)
+}
+
 #[inline(never)]
-fn render_filters(state: &FolderCompareState, id: u64, mount: MountIdentity, cx: &Context<DiffView>) -> AnyElement {
-    let filters = [
-        ("All", FolderDisplayFilter::All),
-        ("Differences", FolderDisplayFilter::Differences),
-        ("Identical", FolderDisplayFilter::Identical),
-        ("Left only", FolderDisplayFilter::LeftOnly),
-        ("Right only", FolderDisplayFilter::RightOnly),
-        ("Errors", FolderDisplayFilter::Errors),
-    ];
-    let filters = filters
+fn render_filters(state: &FolderCompareState, presentation: &FolderPresentation, id: u64, mount: MountIdentity, cx: &Context<DiffView>) -> AnyElement {
+    let filters = FOLDER_DISPLAY_FILTERS
         .into_iter()
         .enumerate()
         .map(|(index, (label, filter))| {
             Button::new(("diff-folder-filter", index))
-                .label(label)
+                .label(format!("{label}: {}", presentation.counts[index]))
                 .small()
                 .tab_stop(true)
                 .disabled(state.display_filter == filter)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !view.callback_current(mount, window, cx) { return; }
                     view.update_folder(id, |state, presentation| {
-                        state.display_filter = filter.clone();
-                        presentation.rows = project(state);
-                        presentation.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        presentation.rows = apply_display_filter(state, filter.clone());
+                        if !presentation.rows.is_empty() {
+                            presentation.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
                     });
                     cx.notify();
                 }))

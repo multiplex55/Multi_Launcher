@@ -51,7 +51,10 @@ pub(crate) use vector::{MAX_VECTOR_COMPONENTS, MAX_VECTOR_PARSE_WORK};
 pub(crate) use exact::{MAX_BITS as MAX_EXACT_BITS, MAX_SCALE as MAX_EXACT_SCALE};
 pub(crate) use session::{MAX_UNDO_BYTES, MAX_UNDO_ENTRIES};
 pub use session::RenamePreview;
-pub(crate) use limits::source_admitted;
+/// Whether an editor source fits the Pad's absolute document limits.
+pub fn source_admitted(source: &str) -> bool {
+    limits::source_admitted(source)
+}
 pub use calendar::CalendarValue;
 
 pub(crate) use document::syntax::{ProtectedKind, SourceAnalysis};
@@ -81,7 +84,37 @@ pub use quantity::{CalculatedQuantity, QuantityError};
 pub use vector::CalculationVector;
 pub use document::CalculationSequence;
 pub use document::{literal_inputs, LiteralInput, watch_name};
-pub(crate) use document::{editor_bindings, editor_loop_header, editor_control_keyword, editor_function_scope, editor_callback_ranges, function_signature_help, is_vector_callback, FUNCTIONS};
+pub(crate) use document::{editor_bindings, editor_control_keyword, editor_function_scope, editor_callback_ranges, function_signature_help, is_vector_callback, FUNCTIONS};
+
+/// Whether the editor line starts a block that receives an extra indent on Enter.
+pub fn editor_loop_header(source: &str) -> bool {
+    document::editor_loop_header(source)
+}
+
+/// Find the paired delimiter under the caret or immediately before it.
+/// Protected text and malformed delimiters follow the canonical source analysis.
+pub fn matching_delimiters(source: &str, caret: usize) -> Option<(usize, usize)> {
+    if !source.is_char_boundary(caret) {
+        return None;
+    }
+    let candidate = source
+        .get(caret..)?
+        .chars()
+        .next()
+        .filter(|character| matches!(character, '(' | ')' | '[' | ']'))
+        .map(|_| caret)
+        .or_else(|| {
+            source[..caret]
+                .char_indices()
+                .next_back()
+                .filter(|(_, character)| matches!(character, '(' | ')' | '[' | ']'))
+                .map(|(byte, _)| byte)
+        })?;
+    SourceAnalysis::new(source)
+        .pairs
+        .into_iter()
+        .find(|(left, right)| *left == candidate || *right == candidate)
+}
 pub use document::rename::RenameScope;
 pub(crate) use document::rename::RenamePlan;
 

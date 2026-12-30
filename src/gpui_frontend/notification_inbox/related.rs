@@ -28,14 +28,10 @@ impl Origin {
                 .request_revision
                 .load(Ordering::Acquire)
                 != self.revision
-            || plugin_editor::effective_membership(
+            || !mounted_provider_enabled(
                 root.enabled_plugins.as_ref(),
                 root.plugin_membership_pending,
-            )
-            .is_some_and(|set| !set.contains("notification_inbox"))
-            || !multi_launcher::settings::provider_search_capability_enabled(
-                root.enabled_capabilities.as_ref(),
-                "notification_inbox",
+                root.plugin_membership_uncertain,
             )
         {
             return None;
@@ -63,12 +59,13 @@ impl InboxView {
         {
             return;
         }
-        if self
-            .session
-            .resolve_inbox_related(receipt, self.selected.as_ref())
-            .is_none()
-            || !self.dispatch_related(receipt.clone(), window, cx)
-        {
+        let route = self.session.resolve_inbox_related(receipt, self.selected.as_ref());
+        if !self.presentation.popout && self.settings.is_some() && matches!(route, Some(Route::Activity { .. })) {
+            self.notice = Some("Apply or cancel Inbox settings before opening Activity.".into());
+            cx.notify();
+            return;
+        }
+        if route.is_none() || !self.dispatch_related(receipt.clone(), window, cx) {
             self.notice =
                 Some("The related item is unavailable. Check the source and try again.".into());
             cx.notify();
@@ -83,15 +80,17 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(view) = self.notification_inbox_view.as_ref() else {
+        let Some(view) = self.notification_inbox_view.clone() else {
             return false;
         };
-        let view = view.read(cx);
-        let Some(fact) = view.selected.clone() else {
+        let state = view.read(cx);
+        let mount = state.mount;
+        let attached = !state.presentation.popout;
+        let Some(fact) = state.selected.clone() else {
             return false;
         };
         let origin = Origin {
-            mount: view.mount,
+            mount,
             revision: self
                 .root_visibility
                 .request_revision
@@ -103,7 +102,27 @@ impl RootWindow {
             Some(Route::Timer { alarm }) => self.open_inbox_timer(alarm, origin, window, cx),
             Some(Route::Macro { id }) => self.open_inbox_macro(id, origin, window, cx),
             Some(Route::Activity { id, generation }) => {
-                self.open_inbox_activity(id, generation, window, cx)
+                if attached && state.settings.is_some() { return false; }
+                let opened = self.open_inbox_activity(id, generation, window, cx);
+                // Activity is rendered in the launcher body beneath floating utilities.
+                // Retire the attached Inbox only after the target accepted navigation.
+                if opened && attached
+                    && self.notification_inbox_view.as_ref() == Some(&view)
+                    && view.read(cx).is_current(mount)
+                    && self.floating_workspace.is_mounted(KEY, mount)
+                {
+                    let writes = view.update(cx, |view, cx| {
+                        let writes = view.take_writes();
+                        view.retire();
+                        cx.notify();
+                        writes
+                    });
+                    self.notification_inbox_retirements.track(writes);
+                    self.notification_inbox_view = None;
+                    self.floating_workspace.unmount(KEY);
+                    cx.notify();
+                }
+                opened
             }
             Some(Route::HotFolder { rule }) => self.open_inbox_rule(&rule, window, cx),
             Some(Route::Calendar(_)) => self.open_inbox_calendar(origin, window, cx),
