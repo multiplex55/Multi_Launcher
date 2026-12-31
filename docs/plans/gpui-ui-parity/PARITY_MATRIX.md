@@ -110,18 +110,18 @@ Conditions are selected within If, While or Wait Until rather than added as inde
 
 | Canonical variant | GPUI condition choice | A | E | C | M | P | X | F | S |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Variable` | Variable comparison | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `WindowExists` | Window exists | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `WindowActive` | Window active | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `ImageSearch` | Search image now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `OcrTextSearch` | Search text now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `PreviousImageResult` | Previous image result | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `PixelResult` | Pixel matches | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `All` | ALL | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `Any` | ANY | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `Not` | NOT | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `Variable` | Variable comparison | PASS | PASS | PASS | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `WindowExists` | Window exists | PASS | PASS | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `WindowActive` | Window active | PASS | PASS | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `ImageSearch` | Search image now | PASS | PASS | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `OcrTextSearch` | Search text now | PASS | PASS | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `PreviousImageResult` | Previous image result | PASS | PASS | PASS | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `PixelResult` | Pixel matches | PASS | PASS | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `All` | ALL | PASS | PASS | PASS | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `Any` | ANY | PASS | PASS | PASS | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `Not` | NOT | PASS | PASS | PASS | PASS | PASS | PASS | UNVERIFIED | UNVERIFIED |
 
-The picker exposed all ten kinds in the Windows sweep. mk69 verified both outcomes for Variable, ALL, ANY and NOT. mk72–73 verified owned window presence and foreground state, missing-window timeout and Stop, and both Previous Image Result expectations without a prior search. mk76–78 verified stored image, pixel and English OCR results on the owned witness, including nested image evaluation and stale feedback clearing. mk123 exercised all ten comparison operators in ALL and nested ANY/NOT and changed Equals to Not equal and back. mk128 verified typed Number and Point comparisons. Individual operator selection, full nested management and failure/cancellation coverage remain open. Visual checks used bounded coordinates on an owned witness. Desktop-wide capture and unrelated pixels remain outside the evidence.
+The picker exposed all ten kinds in the Windows sweep. mk69 verified both outcomes for Variable, ALL, ANY and NOT. mk72–73 verified owned window presence and foreground state, missing-window timeout and Stop, and both Previous Image Result expectations without a prior search. mk76–78 verified stored image, pixel and English OCR results on the owned witness, including nested image evaluation and stale feedback clearing. mk123 exercised all ten comparison operators in ALL and nested ANY/NOT and changed Equals to Not equal and back. mk128 verified typed Number and Point comparisons. mk161–162 checked specific and any image results, asset selection, refresh and cancellation. mk193–196 checked all ten operator choices, five value types, repairs and nested subtree cancellation. mk197–199 verified management for every kind via append/remove under If → ALL and Wait Until → ANY and replacement of the required While → NOT child. Stock offers no separate child reorder. Broader failure, cancellation and stress combinations remain open. Visual checks used bounded coordinates on an owned witness. Desktop-wide capture and unrelated pixels remain outside the evidence.
 
 ## Pass disposition
 
