@@ -2607,7 +2607,9 @@ impl Manager {
                 let hidden = disclosure.block.closer_index - disclosure.block.opener_index;
                 let _ = write!(text, " — {hidden} hidden steps");
             }
-            let status = snapshot.as_ref().map_or("", |snapshot| playback::step_status(snapshot, item.id, step.id));
+            let status = snapshot.as_ref().and_then(|snapshot| {
+                playback::step_status_presentation(snapshot, item.id, step.id)
+            });
             let mut indicators = Vec::with_capacity(3);
             if step.metadata.accent != multi_launcher::mkmacro::MkStepAccent::Default {
                 indicators.push(format!("● {:?}", step.metadata.accent));

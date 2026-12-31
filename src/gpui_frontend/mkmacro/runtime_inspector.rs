@@ -1,5 +1,5 @@
 use super::*;
-use multi_launcher::gui::{RuntimeInspectorViewModel, VariableEntry, VariableGroupKind};
+use multi_launcher::gui::{LastOutcomePresentation, RuntimeInspectorViewModel, VariableEntry, VariableGroupKind};
 use multi_launcher::mkmacro::{RuntimeRunMode, RuntimeState};
 
 const TITLE: &str = "Runtime Inspector — No Debug Data";
@@ -11,6 +11,37 @@ const NAME_COLUMN_MIN_WIDTH: f32 = 48.;
 const NAME_COLUMN_MAX_WIDTH: f32 = 160.;
 const TYPE_COLUMN_MIN_WIDTH: f32 = 72.;
 const TYPE_COLUMN_MAX_WIDTH: f32 = 88.;
+
+fn outcome_lines(outcome: &LastOutcomePresentation) -> (bool, Vec<String>) {
+    match outcome {
+        LastOutcomePresentation::Success { detail } => {
+            (false, vec![detail.clone().unwrap_or_else(|| "Success".into())])
+        }
+        LastOutcomePresentation::Failure { message, context } => {
+            let mut lines = vec!["Failed".into(), message.clone()];
+            lines.extend(context.iter().map(|(key, value)| format!("{key}: {value}")));
+            (true, lines)
+        }
+    }
+}
+
+fn outcome_element(outcome: &LastOutcomePresentation, id: &'static str, cx: &App) -> AnyElement {
+    let (failed, lines) = outcome_lines(outcome);
+    let danger = cx.theme().danger;
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_1()
+        .children(lines.into_iter().enumerate().map(|(index, line)| {
+            let label = Label::new(line)
+                .id((id, index as u64))
+                .text_sm()
+                .whitespace_normal();
+            if index == 0 && failed { label.text_color(danger) } else { label }
+        }))
+        .into_any_element()
+}
 
 fn estimated_text_width(text: &str) -> f32 {
     text.chars()
@@ -286,6 +317,14 @@ impl Manager {
                         step.label()
                     )));
                 }
+                if let Some(outcome) = &view.outcome {
+                    body = body.child(outcome_element(outcome, "mkmacro-runtime-last-outcome", cx));
+                }
+                if let Some(failure) = &view.run_failure {
+                    body = body
+                        .child(Label::new("Run failure").text_color(cx.theme().danger).text_sm())
+                        .child(outcome_element(failure, "mkmacro-runtime-run-failure", cx));
+                }
                 body = body.child(Label::new(view.snapshot_reason).text_sm());
                 if let Some(notice) = view.value_redaction_notice {
                     body = body.child(Label::new(notice).text_sm());
@@ -397,5 +436,35 @@ impl Manager {
         }
 
         section.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn outcome_presentation_keeps_cancelled_and_failed_diagnostics() {
+        for message in ["visual search cancelled", "capture failed"] {
+            let outcome = LastOutcomePresentation::Failure {
+                message: message.into(),
+                context: vec![("step_id".into(), "2".into())],
+            };
+            let (failed, lines) = outcome_lines(&outcome);
+            assert!(failed);
+            assert_eq!(lines, ["Failed", message, "step_id: 2"]);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn outcome_presentation_uses_only_the_shared_success_detail() {
+        let (failed, lines) = outcome_lines(&LastOutcomePresentation::Success { detail: None });
+        assert!(!failed);
+        assert_eq!(lines, ["Success"]);
+        let (failed, lines) = outcome_lines(&LastOutcomePresentation::Success {
+            detail: Some("Image found".into()),
+        });
+        assert!(!failed);
+        assert_eq!(lines, ["Image found"]);
     }
 }

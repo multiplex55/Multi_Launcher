@@ -44,7 +44,6 @@ fn caption_tooltip(column: StepColumn, value: &str, comment: &str) -> Option<Sha
     match column {
         StepColumn::Detail if !comment.is_empty() => Some(format!("{value}\n{comment}").into()),
         StepColumn::Action | StepColumn::Detail if !value.is_empty() => Some(value.to_owned().into()),
-        StepColumn::Status if value == "Pending" => Some("Pending".into()),
         _ => None,
     }
 }
@@ -1390,22 +1389,43 @@ Normal Run and macro hotkeys ignore breakpoints."
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let single_line = matches!(id, "step-action" | "step-detail");
-        let pending = id == "step-status" && value == "Pending";
         let tooltip = caption_tooltip(column, &value, &step.metadata.comment);
         let cell = column
             .size_cell(div().id(id))
-            .when(pending, |cell| cell.role(Role::Group).aria_label("Pending"))
             .overflow_hidden()
             .when_some(tooltip, |cell, text| {
                 cell.tooltip(move |_, cx| step_tooltip(text.clone(), cx))
             })
             .child(
-                Label::new(if pending { "○".to_owned() } else { value })
+                Label::new(value)
                     .id("value")
-                    .when(id == "step-status", |label| label.text_size(px(13.)))
                     .when(single_line, |label| label.w_full().min_w_0().truncate()),
             );
         let cell = self.editable_caption(cell, column, step, locked, receipt, cx);
+        Self::finish_step_cell(cell, receipt, selection, cx)
+    }
+
+    fn step_status_cell(
+        status: Option<playback::StepStatusPresentation>,
+        receipt: &RowReceipt,
+        selection: CellSelection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut cell = StepColumn::Status.size_cell(div().id("step-status")).overflow_hidden();
+        if let Some(status) = status {
+            use super::playback::StepStatusTone;
+            let palette = appearance::current(cx).palette;
+            let color = match status.tone {
+                StepStatusTone::Pending | StepStatusTone::Skipped => cx.theme().muted_foreground,
+                StepStatusTone::Running | StepStatusTone::Breakpoint => appearance::to_hsla(palette.warning),
+                StepStatusTone::Success => appearance::to_hsla(palette.success),
+                StepStatusTone::Failed => appearance::to_hsla(palette.error),
+            };
+            let tooltip: SharedString = status.tooltip.into();
+            cell = cell.role(Role::Group).aria_label(status.label)
+                .tooltip(move |_, cx| step_tooltip(tooltip.clone(), cx))
+                .child(Label::new(status.glyph).id("value").text_size(px(13.)).text_color(color));
+        }
         Self::finish_step_cell(cell, receipt, selection, cx)
     }
 
@@ -1565,7 +1585,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         projection: step_folding::Row,
         action: &str,
         detail: String,
-        status: &str,
+        status: Option<playback::StepStatusPresentation>,
         diagnostic: Option<AnyElement>,
         locked: bool,
         flat: bool,
@@ -1612,16 +1632,7 @@ Normal Run and macro hotkeys ignore breakpoints."
             selection,
             cx,
         );
-        let status = self.step_cell(
-            "step-status",
-            StepColumn::Status,
-            status.into(),
-            step,
-            locked,
-            &receipt,
-            selection,
-            cx,
-        );
+        let status = Self::step_status_cell(status, &receipt, selection, cx);
         let palette = appearance::current(cx).palette;
         let selected = selected_step_row(&self.step_selection, step.id);
         let base_fill = if striped {
@@ -2086,7 +2097,7 @@ mod tests {
         assert_eq!(caption_tooltip(StepColumn::Detail, "≡ · Wait", comment).as_deref(), Some("≡ · Wait\nline one\n  line two Ω "));
         assert_eq!(caption_tooltip(StepColumn::Detail, "Wait", "").as_deref(), Some("Wait"));
         assert_eq!(caption_tooltip(StepColumn::Action, "Delay", comment).as_deref(), Some("Delay"));
-        assert_eq!(caption_tooltip(StepColumn::Status, "Pending", comment).as_deref(), Some("Pending"));
+        assert_eq!(caption_tooltip(StepColumn::Status, "Pending", comment), None);
     }
 
     #[test]

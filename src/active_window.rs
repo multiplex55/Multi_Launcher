@@ -45,10 +45,19 @@ impl ExternalKeyboardTarget {
     /// Check a physical screen point against this exact writable Edit control.
     /// This is an observation only. Call immediately before a checked pointer action.
     pub fn allows_pointer_at(&self, x: i32, y: i32) -> bool {
+        self.allows_pointer_region(x, y, 1, 1)
+    }
+
+    /// Check every physical pixel in a bounded screen rectangle against this
+    /// exact writable Edit control. Empty or unrepresentable regions are refused.
+    pub fn allows_pointer_region(&self, x: i32, y: i32, width: u32, height: u32) -> bool {
         #[cfg(windows)]
-        { pointer_allowed(*self, x, y) }
+        {
+            PhysicalPointerRegion::new(x, y, width, height)
+                .is_some_and(|region| pointer_region_allowed(*self, region))
+        }
         #[cfg(not(windows))]
-        { let _ = (x, y); false }
+        { let _ = (x, y, width, height); false }
     }
 }
 
@@ -62,27 +71,67 @@ struct PhysicalClientBounds {
 }
 
 #[cfg(any(windows, test))]
-fn pointer_matches(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysicalPointerRegion(PhysicalClientBounds);
+
+#[cfg(any(windows, test))]
+impl PhysicalPointerRegion {
+    fn new(x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
+        const MAX_PIXELS: u64 = 16_384;
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
+            return None;
+        }
+        Some(Self(PhysicalClientBounds {
+            left: x,
+            top: y,
+            right: x.checked_add(i32::try_from(width).ok()?)?,
+            bottom: y.checked_add(i32::try_from(height).ok()?)?,
+        }))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn pointer_region_matches(
     target: ExternalKeyboardTarget,
     current: Option<ExternalKeyboardTarget>,
-    hit: usize,
     bounds: Option<PhysicalClientBounds>,
     idle: bool,
-    x: i32,
-    y: i32,
+    region: PhysicalPointerRegion,
+    mut hit_at: impl FnMut(i32, i32) -> usize,
 ) -> bool {
-    current == Some(target) && target.focus != target.hwnd && hit == target.focus
-        && idle && bounds.is_some_and(|b| x >= b.left && x < b.right && y >= b.top && y < b.bottom)
+    let r = region.0;
+    if current != Some(target) || target.focus == target.hwnd || !idle
+        || !bounds.is_some_and(|b| r.left >= b.left && r.top >= b.top && r.right <= b.right && r.bottom <= b.bottom)
+    {
+        return false;
+    }
+    (r.top..r.bottom).all(|y| (r.left..r.right).all(|x| hit_at(x, y) == target.focus))
+}
+
+#[cfg(any(windows, test))]
+fn confirm_pointer_region(
+    target: ExternalKeyboardTarget,
+    region: PhysicalPointerRegion,
+    recheck: impl FnOnce() -> bool,
+    mut hit_at: impl FnMut(i32, i32) -> usize,
+) -> bool {
+    if !recheck() { return false; }
+    let r = region.0;
+    // The Edit password query can block. For a click, check the hit again after
+    // it returns so an overlay appearing during that query cannot receive it.
+    if r.right.checked_sub(r.left) == Some(1) && r.bottom.checked_sub(r.top) == Some(1) {
+        return hit_at(r.left, r.top) == target.focus;
+    }
+    true
 }
 
 #[cfg(windows)]
-fn pointer_allowed(target: ExternalKeyboardTarget, x: i32, y: i32) -> bool {
+fn pointer_region_allowed(target: ExternalKeyboardTarget, region: PhysicalPointerRegion) -> bool {
     use windows::Win32::{
-        Foundation::{HWND, POINT, RECT},
-        Graphics::Gdi::ClientToScreen,
+        Foundation::POINT,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-            WindowsAndMessaging::{GetClientRect, WindowFromPoint},
+            WindowsAndMessaging::WindowFromPoint,
         },
     };
 
@@ -100,25 +149,40 @@ fn pointer_allowed(target: ExternalKeyboardTarget, x: i32, y: i32) -> bool {
     if previous.0.is_null() { return false; }
     let _dpi = PhysicalDpi(previous);
     let observe = || observe_keyboard_target(target.hwnd, target.process, target.thread);
-    if observe() != Some(target) || !pointer_interaction_idle(target) { return false; }
+    let current = observe();
+    if current != Some(target) || !pointer_interaction_idle(target) { return false; }
+    let bounds = physical_client_bounds(target.focus);
+    // WindowFromPoint is checked for every pixel, including the interior, without
+    // repeating the blocking Edit password/focus query for each point.
+    if !pointer_region_matches(target, current, bounds, true, region, |x, y| {
+        unsafe { WindowFromPoint(POINT { x, y }) }.0 as usize
+    }) {
+        return false;
+    }
+    // The target may have moved or lost focus while the region was inspected.
+    confirm_pointer_region(target, region, || {
+        observe() == Some(target) && physical_client_bounds(target.focus) == bounds
+            && pointer_interaction_idle(target)
+    }, |x, y| unsafe { WindowFromPoint(POINT { x, y }) }.0 as usize)
+}
 
-    let focus = HWND(target.focus as *mut _);
+#[cfg(windows)]
+fn physical_client_bounds(focus: usize) -> Option<PhysicalClientBounds> {
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT}, Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::GetClientRect,
+    };
+    let focus = HWND(focus as *mut _);
     let mut client = RECT::default();
     // SAFETY: the revalidated HWND is used only for synchronous geometry queries,
     // and each output points to a live local value.
-    if unsafe { GetClientRect(focus, &mut client) }.is_err() { return false; }
+    if unsafe { GetClientRect(focus, &mut client) }.is_err() { return None; }
     let mut origin = POINT { x: client.left, y: client.top };
     let mut end = POINT { x: client.right, y: client.bottom };
     if !unsafe { ClientToScreen(focus, &mut origin) }.as_bool()
         || !unsafe { ClientToScreen(focus, &mut end) }.as_bool()
-    { return false; }
-    let bounds = PhysicalClientBounds { left: origin.x, top: origin.y, right: end.x, bottom: end.y };
-
-    // Recheck focus and identity after the geometry query. An overlapping window
-    // or a new capture/menu state must also prevent delivery.
-    let current = observe();
-    let hit = unsafe { WindowFromPoint(POINT { x, y }) }.0 as usize;
-    pointer_matches(target, current, hit, Some(bounds), pointer_interaction_idle(target), x, y)
+    { return None; }
+    Some(PhysicalClientBounds { left: origin.x, top: origin.y, right: end.x, bottom: end.y })
 }
 
 #[cfg(windows)]
@@ -395,25 +459,83 @@ mod tests {
     fn pointer_requires_exact_focused_child_physical_client_and_idle_input() {
         let target = ExternalKeyboardTarget { hwnd: 7, process: 11, thread: 13, focus: 17 };
         let bounds = Some(PhysicalClientBounds { left: -20, top: 30, right: 10, bottom: 50 });
-        assert!(pointer_matches(target, Some(target), 17, bounds, true, -20, 30));
-        assert!(pointer_matches(target, Some(target), 17, bounds, true, 9, 49));
+        let point = |x, y| PhysicalPointerRegion::new(x, y, 1, 1).unwrap();
+        assert!(pointer_region_matches(target, Some(target), bounds, true, point(-20, 30), |_, _| 17));
+        assert!(pointer_region_matches(target, Some(target), bounds, true, point(9, 49), |_, _| 17));
         for (x, y) in [(-21, 30), (10, 30), (-20, 29), (-20, 50)] {
-            assert!(!pointer_matches(target, Some(target), 17, bounds, true, x, y));
+            assert!(!pointer_region_matches(target, Some(target), bounds, true, point(x, y), |_, _| 17));
         }
-        assert!(!pointer_matches(target, None, 17, bounds, true, 0, 40));
+        assert!(!pointer_region_matches(target, None, bounds, true, point(0, 40), |_, _| 17));
         for changed in [
             ExternalKeyboardTarget { hwnd: 8, ..target },
             ExternalKeyboardTarget { process: 12, ..target },
             ExternalKeyboardTarget { thread: 14, ..target },
             ExternalKeyboardTarget { focus: 18, ..target },
         ] {
-            assert!(!pointer_matches(target, Some(changed), 17, bounds, true, 0, 40));
+            assert!(!pointer_region_matches(target, Some(changed), bounds, true, point(0, 40), |_, _| 17));
         }
-        assert!(!pointer_matches(target, Some(target), 7, bounds, true, 0, 40));
-        assert!(!pointer_matches(target, Some(target), 17, None, true, 0, 40));
-        assert!(!pointer_matches(target, Some(target), 17, bounds, false, 0, 40));
+        assert!(!pointer_region_matches(target, Some(target), bounds, true, point(0, 40), |_, _| 7));
+        assert!(!pointer_region_matches(target, Some(target), None, true, point(0, 40), |_, _| 17));
+        assert!(!pointer_region_matches(target, Some(target), bounds, false, point(0, 40), |_, _| 17));
         let root_edit = ExternalKeyboardTarget { focus: 7, ..target };
-        assert!(!pointer_matches(root_edit, Some(root_edit), 7, bounds, true, 0, 40));
+        assert!(!pointer_region_matches(root_edit, Some(root_edit), bounds, true, point(0, 40), |_, _| 7));
+    }
+
+    #[test]
+    fn pointer_region_checks_all_pixels_and_rejects_partial_occlusion() {
+        let target = ExternalKeyboardTarget { hwnd: 7, process: 11, thread: 13, focus: 17 };
+        let bounds = Some(PhysicalClientBounds { left: -10, top: 0, right: 10, bottom: 20 });
+        let region = PhysicalPointerRegion::new(-3, 4, 4, 3).unwrap();
+        let mut seen = Vec::new();
+        assert!(pointer_region_matches(target, Some(target), bounds, true, region, |x, y| {
+            seen.push((x, y));
+            17
+        }));
+        assert_eq!(seen.len(), 12);
+        assert!(seen.contains(&(-2, 5)));
+        assert!(!pointer_region_matches(target, Some(target), bounds, true, region, |x, y| {
+            if (x, y) == (-2, 5) { 99 } else { 17 }
+        }));
+        for region in [
+            PhysicalPointerRegion::new(-11, 4, 2, 1).unwrap(),
+            PhysicalPointerRegion::new(9, 4, 2, 1).unwrap(),
+            PhysicalPointerRegion::new(-3, -1, 1, 2).unwrap(),
+            PhysicalPointerRegion::new(-3, 19, 1, 2).unwrap(),
+        ] {
+            assert!(!pointer_region_matches(target, Some(target), bounds, true, region, |_, _| {
+                panic!("outside-client regions must not be sampled")
+            }));
+        }
+    }
+
+    #[test]
+    fn pointer_region_rejects_empty_oversized_and_overflowing_rectangles() {
+        assert!(PhysicalPointerRegion::new(0, 0, 128, 128).is_some());
+        assert!(PhysicalPointerRegion::new(0, 0, 16_385, 1).is_none());
+        assert!(PhysicalPointerRegion::new(0, 0, 0, 1).is_none());
+        assert!(PhysicalPointerRegion::new(0, 0, 1, 0).is_none());
+        assert!(PhysicalPointerRegion::new(i32::MAX, 0, 1, 1).is_none());
+        assert!(PhysicalPointerRegion::new(0, i32::MAX, 1, 1).is_none());
+        assert!(PhysicalPointerRegion::new(i32::MIN, i32::MIN, 1, 1).is_some());
+        assert!(PhysicalPointerRegion::new(0, 0, u32::MAX, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn pointer_click_rechecks_hit_after_blocking_target_observation() {
+        let target = ExternalKeyboardTarget { hwnd: 7, process: 11, thread: 13, focus: 17 };
+        let point = PhysicalPointerRegion::new(4, 5, 1, 1).unwrap();
+        let hit = std::cell::Cell::new(target.focus);
+        assert!(!confirm_pointer_region(target, point, || {
+            hit.set(99);
+            true
+        }, |x, y| {
+            assert_eq!((x, y), (4, 5));
+            hit.get()
+        }));
+        assert!(confirm_pointer_region(target, point, || true, |_, _| target.focus));
+        assert!(!confirm_pointer_region(target, point, || false, |_, _| {
+            panic!("a failed target check must prevent the final hit test")
+        }));
     }
 
     struct FakeBackend {

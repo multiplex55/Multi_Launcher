@@ -299,7 +299,7 @@ impl KeyboardRun {
         let reveal = visibility.mkmacro_keyboard_origin.lock().ok()
             .and_then(|mut origin| origin.take())
             .filter(|origin| visibility.is_current(origin.revision, true))
-            .ok_or_else(|| anyhow::anyhow!("Open the launcher from a supported external text field before running keyboard actions."))?;
+            .ok_or_else(|| anyhow::anyhow!("Open the launcher from the intended writable external text field and run again."))?;
         let receipt = Self {
             reveal, visibility, admission: root.restart_admission.clone(), invocation: root.invocation.clone(),
             mount: mount.clone(), host: window.window_handle(), native,
@@ -765,6 +765,7 @@ fn editor_run_profile(
                 if !debug && document.macros.iter().find(|item| item.id == id).is_some_and(|item|
                     item.steps.iter().any(|step| step.enabled && matches!(step.action,
                         MkAction::MouseMove(_) | MkAction::MouseClick(_) | MkAction::ClickWithinRegion(_)
+                        | MkAction::ImageClick(_) | MkAction::OcrClickText(_)
                         | MkAction::MouseDrag(_) | MkAction::MouseDown(_) | MkAction::MouseUp(_)
                         | MkAction::MouseScroll { .. })))
                 {
@@ -880,6 +881,60 @@ pub(super) fn step_status(snapshot: &RuntimeSnapshot, macro_id: u64, id: u64) ->
         Some(StepState::Failed) => "Failed",
         _ => "",
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepStatusTone {
+    Pending,
+    Running,
+    Success,
+    Skipped,
+    Failed,
+    Breakpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StepStatusPresentation {
+    pub(super) glyph: &'static str,
+    pub(super) label: &'static str,
+    pub(super) tooltip: String,
+    pub(super) tone: StepStatusTone,
+}
+
+pub(super) fn step_status_presentation(
+    snapshot: &RuntimeSnapshot, macro_id: u64, step_id: u64,
+) -> Option<StepStatusPresentation> {
+    use multi_launcher::mkmacro::{DiagnosticKind, MacroDiagnosticKey, MacroStepKey};
+
+    let (glyph, label, tone) = match step_status(snapshot, macro_id, step_id) {
+        "Paused" => ("⏸", "Paused at breakpoint", StepStatusTone::Breakpoint),
+        "Pending" => ("○", "Pending", StepStatusTone::Pending),
+        "Running" => ("▶", "Running", StepStatusTone::Running),
+        "✓" => ("✓", "Success", StepStatusTone::Success),
+        "–" => ("–", "Skipped", StepStatusTone::Skipped),
+        "Failed" => ("✕", "Failed", StepStatusTone::Failed),
+        _ => return None,
+    };
+    let key = MacroStepKey::new(macro_id, step_id);
+    let tooltip = if let Some(failure) = snapshot.macro_failures.get(&MacroDiagnosticKey {
+        run_id: snapshot.run_id, step: key,
+    }) {
+        // The executor sanitizes diagnostics before publishing clipboard-enabled runs.
+        let mut lines = vec![failure.message.clone()];
+        lines.extend(failure.context.iter().map(|(key, value)| format!("{key}: {value}")));
+        if failure.kind == DiagnosticKind::InputRejected
+            && failure.context.get("sent").is_some_and(|sent| sent == "0")
+        {
+            lines.push("Likely integrity/UIPI restriction: SendInput accepted zero events.".into());
+        }
+        lines.join("\n")
+    } else if tone == StepStatusTone::Breakpoint {
+        "Paused at breakpoint\nThis step has not executed yet.".into()
+    } else {
+        snapshot.macro_step_outcomes.get(&key).and_then(|outcome| outcome.detail())
+            .unwrap_or(label).to_owned()
+    };
+    Some(StepStatusPresentation { glyph, label, tooltip, tone })
 }
 
 fn check_marker_subset(
@@ -1789,9 +1844,7 @@ impl Manager {
             ) {
                 Ok(receipt) => receipt,
                 Err(error) => {
-                    self.status = Some(if matches!(profile, EditorRunProfile::EditorPointer) {
-                        format!("Open the launcher from the intended external text field before running pointer actions. {error}")
-                    } else { error.to_string() });
+                    self.status = Some(error.to_string());
                     cx.notify();
                     return;
                 }
@@ -1851,7 +1904,7 @@ impl Manager {
                     if dirty {
                         anyhow::ensure!(worker_keyboard.as_ref().is_none_or(|keyboard| keyboard.current()
                             && current_foreground_identity() == Some(keyboard.native.identity)),
-                            "The macro keyboard target changed before Save.");
+                            "The macro input target changed before Save.");
                         baseline = store.save_authoring(&baseline, draft)?;
                         saved = true;
                     }
@@ -2145,6 +2198,81 @@ mod marker_preflight_tests {
     use multi_launcher::mkmacro::{MkCondition, MkStep};
 
     #[::core::prelude::v1::test]
+    fn mkmacro_step_status_uses_exact_run_and_macro_outcomes() {
+        use multi_launcher::mkmacro::{
+            DiagnosticKind, ExecutionDiagnostic, MacroDiagnosticKey, MacroStepKey, StepOutcome, StepState,
+        };
+
+        let key = MacroStepKey::new(7, 19);
+        let mut snapshot = RuntimeSnapshot {
+            run_id: 42,
+            macro_steps: Arc::new([(key, StepState::Failed), (MacroStepKey::new(8, 19), StepState::Success)].into()),
+            macro_step_outcomes: Arc::new([(
+                MacroStepKey::new(8, 19),
+                StepOutcome { last_image_found: Some(false), last_ocr_found: None },
+            )].into()),
+            macro_failures: Arc::new([(
+                MacroDiagnosticKey { run_id: 42, step: key },
+                ExecutionDiagnostic::new(DiagnosticKind::InputRejected, "Input blocked").context("sent", "0"),
+            )].into()),
+            ..Default::default()
+        };
+        let failed = step_status_presentation(&snapshot, 7, 19).unwrap();
+        assert_eq!(failed.tone, StepStatusTone::Failed);
+        assert!(failed.tooltip.contains("sent: 0"));
+        assert!(failed.tooltip.contains("UIPI"));
+        let success = step_status_presentation(&snapshot, 8, 19).unwrap();
+        assert_eq!(success.tone, StepStatusTone::Success);
+        assert_eq!(success.tooltip, "Success — image not found; continued.");
+        assert!(step_status_presentation(&snapshot, 7, 20).is_none());
+
+        let failure = Arc::make_mut(&mut snapshot.macro_failures)
+            .get_mut(&MacroDiagnosticKey { run_id: 42, step: key }).unwrap();
+        failure.context.insert("sent".into(), "1".into());
+        assert!(!step_status_presentation(&snapshot, 7, 19).unwrap().tooltip.contains("UIPI"));
+        snapshot.run_id = 43;
+        assert_eq!(step_status_presentation(&snapshot, 7, 19).unwrap().tooltip, "Failed");
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_step_status_keeps_breakpoint_and_stop_distinct_and_ignores_variables() {
+        use multi_launcher::mkmacro::{
+            DiagnosticKind, ExecutionDiagnostic, ExecutionFrameContext, ExecutionFrameSnapshot,
+            MacroDiagnosticKey, MacroStepKey, MkValue, RuntimePauseReason, StepState,
+        };
+
+        let frame = ExecutionFrameContext::root(7);
+        let key = MacroStepKey::new(7, 19);
+        let mut snapshot = RuntimeSnapshot {
+            state: RuntimeState::Paused,
+            run_id: 42,
+            call_stack: Arc::new(vec![ExecutionFrameSnapshot {
+                context: frame, macro_name: "Demo".into(), active_step_id: Some(19),
+            }]),
+            pause_reason: Some(RuntimePauseReason::Breakpoint { step_id: 19, frame }),
+            macro_steps: Arc::new([(key, StepState::Pending)].into()),
+            debug_values_redacted: true,
+            debug_variables: Arc::new([("clipboard".into(), MkValue::String("private sentinel".into()))].into()),
+            ..Default::default()
+        };
+        let paused = step_status_presentation(&snapshot, 7, 19).unwrap();
+        assert_eq!(paused.tone, StepStatusTone::Breakpoint);
+        assert!(paused.tooltip.contains("This step has not executed yet"));
+        assert!(!paused.tooltip.contains("private sentinel"));
+        snapshot.state = RuntimeState::Stopped;
+        assert_eq!(step_status_presentation(&snapshot, 7, 19).unwrap().tone, StepStatusTone::Pending);
+        Arc::make_mut(&mut snapshot.macro_steps).insert(key, StepState::Failed);
+        Arc::make_mut(&mut snapshot.macro_failures).insert(
+            MacroDiagnosticKey { run_id: 42, step: key },
+            ExecutionDiagnostic::new(DiagnosticKind::Cancelled, "Macro execution was cancelled")
+                .context("step_id", "19"),
+        );
+        let stopped = step_status_presentation(&snapshot, 7, 19).unwrap();
+        assert_eq!(stopped.tooltip, "Macro execution was cancelled\nstep_id: 19");
+        assert!(!stopped.tooltip.contains("private sentinel"));
+    }
+
+    #[::core::prelude::v1::test]
     fn whole_run_receipt_preserves_only_the_issuing_draft_and_store() {
         let first_dir = tempfile::tempdir().unwrap();
         let second_dir = tempfile::tempdir().unwrap();
@@ -2323,6 +2451,37 @@ mod marker_preflight_tests {
         document.macros[0].steps.pop();
         document.macros[0].steps[0].enabled = false;
         assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_clicks_use_the_checked_editor_handoff_only() {
+        use multi_launcher::mkmacro::{
+            MkImageNotFoundPolicy, MkImagePayload, MkImageRef, MkOcrClickPayload, MkWaitOptions,
+            ScreenRect, SearchRegion,
+        };
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        let region = SearchRegion::Rectangle { rect: ScreenRect::new(90, 420, 128, 16) };
+        let wait = MkWaitOptions { timeout_ms: 250, poll_interval_ms: 100 };
+        let mut ocr = MkOcrClickPayload::default();
+        ocr.search.region = region.clone();
+        ocr.search.text = "sample".into();
+        ocr.wait = wait.clone();
+        let image = MkImagePayload {
+            image: MkImageRef::from_filename("sample.png"),
+            region, wait, tolerance: 0, alpha: Default::default(), return_point: Default::default(),
+            not_found_policy: MkImageNotFoundPolicy::Fail, outputs: Default::default(),
+        };
+        for action in [MkAction::ImageClick(image), MkAction::OcrClickText(ocr)] {
+            document.macros[0].steps = vec![step(7, action)];
+            assert!(matches!(
+                editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false),
+                Ok(EditorRunProfile::EditorPointer)
+            ));
+            assert!(!editor_debug_supported(&document, id));
+            let subsets = NormalSubsets::checked(&document, id, &[7].into(), false);
+            assert!(subsets.selected.is_none() && subsets.from.is_none());
+        }
     }
 
     #[::core::prelude::v1::test]

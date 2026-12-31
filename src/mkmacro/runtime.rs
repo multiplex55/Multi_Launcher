@@ -1070,11 +1070,12 @@ struct OwnedRunStartGate {
     clipboard_backend: Mutex<Option<Arc<dyn super::ClipboardBackend>>>,
     screenshot_files: Mutex<Option<Arc<dyn EditorScreenshotFiles>>>,
     editor_pointer: bool,
+    pointer_visual: Option<(super::ScreenRect, bool)>,
 }
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
-        Self::with_editor_resources(Default::default(), None, None, None, false)
+        Self::with_editor_resources(Default::default(), None, None, None, false, None)
     }
 
     fn with_editor_resources(
@@ -1083,6 +1084,7 @@ impl OwnedRunStartGate {
         clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
         screenshot_files: Option<Arc<dyn EditorScreenshotFiles>>,
         editor_pointer: bool,
+        pointer_visual: Option<(super::ScreenRect, bool)>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(OWNED_RUN_PENDING),
@@ -1093,6 +1095,7 @@ impl OwnedRunStartGate {
             clipboard_backend: Mutex::new(clipboard_backend),
             screenshot_files: Mutex::new(screenshot_files),
             editor_pointer,
+            pointer_visual,
         })
     }
 
@@ -1304,9 +1307,15 @@ impl MacroRuntime {
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
         let keyboard_current = current.clone();
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
+        let pointer_visual = if prepared.editor_pointer {
+            let step = prepared.expected.steps.first().ok_or_else(|| ExecutionDiagnostic::new(
+                DiagnosticKind::InvalidPlan, "The pointer step is missing.",
+            ))?;
+            editor_pointer::visual_region(step)?.map(|rect| (rect, matches!(step.action, super::MkAction::OcrClickText(_))))
+        } else { None };
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::with_editor_resources(
-            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend, prepared.screenshot_files, prepared.editor_pointer,
+            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend, prepared.screenshot_files, prepared.editor_pointer, pointer_visual,
         );
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
@@ -2739,7 +2748,7 @@ fn update_active_summary(
 }
 
 fn run_one(
-    store: &MkMacroStore,
+    store: &Arc<MkMacroStore>,
     backends: &Backends,
     shared: &Shared,
     request: RunRequest<'_>,
@@ -2933,7 +2942,24 @@ fn run_one(
             let mut run_backends = if let Some(ExplicitKeyboardRun { target, current }) = keyboard {
                 let mut checked = Backends::unsupported();
                 if pointer {
-                    checked.screen = Arc::new(editor_pointer::StrictScreen(backends.screen.clone()));
+                    let current = if owned_start_gate.as_ref().is_some_and(|gate| gate.pointer_visual.is_some()) {
+                        editor_pointer::visual_current(current, shared.control.clone())
+                    } else { current };
+                    let strict = editor_pointer::StrictScreen(backends.screen.clone());
+                    if let Some((rect, ocr)) = owned_start_gate.as_ref().and_then(|gate| gate.pointer_visual) {
+                        let capture = editor_pointer::capture(target, current.clone(), shared.control.clone(), rect);
+                        checked.screen = Arc::new(editor_pointer::VisualScreen {
+                            strict,
+                            visual: super::image_search::ProductionVisualSearch::new(store.clone(), capture.clone()),
+                            control: shared.control.clone(), rect, current: current.clone(),
+                        });
+                        if ocr {
+                            checked.screenshot_capture = capture;
+                            checked.ocr = backends.ocr.clone();
+                        }
+                    } else {
+                        checked.screen = Arc::new(strict);
+                    }
                     checked.input = Arc::new(super::input::CheckedPointerInput::system(
                         target, current, shared.control.clone(),
                     ));

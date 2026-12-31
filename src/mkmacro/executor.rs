@@ -1313,6 +1313,7 @@ const PASTE_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Default)]
 struct ControlState {
     frontend_lifetime: Arc<()>,
+    pause_generation: u64,
     paused: bool,
     stopped: bool,
     active: bool,
@@ -1352,6 +1353,7 @@ impl RunControl {
     pub fn pause(&self) {
         let mut s = self.state.lock().unwrap();
         if !s.paused {
+            s.pause_generation = s.pause_generation.wrapping_add(1);
             s.paused = true;
             if s.active {
                 s.pause_started_at = s.clock.as_ref().map(|clock| clock.monotonic_now());
@@ -1392,6 +1394,12 @@ impl RunControl {
     }
     pub(crate) fn is_paused(&self) -> bool {
         self.state.lock().unwrap().paused
+    }
+    /// A visual match cannot be reused across a pause, even if both transitions
+    /// occurred within one tick of the runtime clock.
+    pub(crate) fn uninterrupted_generation(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        (state.active && !state.paused && !state.stopped).then_some(state.pause_generation)
     }
     pub fn is_stopped(&self) -> bool {
         self.state.lock().unwrap().stopped
@@ -4312,6 +4320,42 @@ mod tests {
         ]));
     }
     #[test]
+    fn image_click_preserves_stock_events_and_honors_checked_pairs() {
+        let payload = MkImagePayload {
+            image: image_ref(7),
+            wait: MkWaitOptions { timeout_ms: 250, poll_interval_ms: 100 },
+            region: SearchRegion::Rectangle { rect: super::super::ScreenRect::new(0, 0, 20, 20) },
+            tolerance: 0,
+            alpha: AlphaPolicy::Compare,
+            return_point: ReturnPoint::Center,
+            not_found_policy: MkImageNotFoundPolicy::Fail,
+            outputs: MkImageOutputs::default(),
+        };
+        for paired in [false, true] {
+            let fake = Arc::new(FakeBackend::default());
+            *fake.pair_clicks.lock().unwrap() = paired;
+            fake.script_image(payload.image.clone(), Ok(Some(MkPoint { x: 7, y: 8 })));
+            let control = Arc::new(RunControl::default());
+            control.reset();
+            let executor = Executor::new(fake.clone().backends(), control);
+            executor
+                .action(
+                    1,
+                    &MkAction::ImageClick(payload.clone()),
+                    &MkPlayback::default(),
+                    &mut RuntimeVariables::new(),
+                    &mut InputCleanupGuard::new(fake.clone()),
+                )
+                .unwrap();
+            if paired {
+                assert_eq!(fake.events(), ["move:7,8", "pair:7,8:Left"]);
+            } else {
+                assert_eq!(fake.events(), ["move:7,8", "button_down:Left", "button_up:Left"]);
+            }
+        }
+    }
+
+    #[test]
     fn wait_image_records_legacy_and_asset_scoped_results_and_clears_stale_data() {
         let fake = Arc::new(FakeBackend::default());
         fake.conditions.lock().unwrap().insert("image".into(), true);
@@ -5152,8 +5196,7 @@ impl Executor {
                 self.backends.input.move_mouse(pt)?;
                 set_point(v, "mouse", pt);
                 set_point(v, "last_point", pt);
-                g.down_button(MkMouseButton::Left)?;
-                g.up_button(MkMouseButton::Left)
+                self.click_buttons(pt, MkMouseButton::Left, 1, g)
             }
             MkAction::OcrFindText(p) => {
                 let search = self.resolve_ocr_search(&p.search, v, "ocr_find_text.text");
