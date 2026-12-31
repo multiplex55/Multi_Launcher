@@ -72,6 +72,20 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     #[::core::prelude::v1::test]
+    fn image_auto_populate_matches_stock_names_and_rejects_blank_found() {
+        assert!(super::image_auto_populate_outputs("").is_none());
+        assert!(super::image_auto_populate_outputs("  ").is_none());
+        let expected = ["button_found", "button_point", "button_x", "button_y"].map(str::to_owned);
+        assert_eq!(super::image_auto_populate_outputs("button"), Some(expected.clone()));
+        assert_eq!(super::image_auto_populate_outputs("  button_found  "), Some(expected));
+        assert_eq!(
+            super::image_auto_populate_outputs("button_found_found").unwrap()[0],
+            "button_found_found"
+        );
+        assert_eq!(super::image_auto_populate_outputs("_found").unwrap()[1], "_point");
+    }
+
+    #[::core::prelude::v1::test]
     fn image_library_search_is_case_insensitive_and_retains_selection() {
         let image = MkImageRef::new("LoginButton.png").unwrap();
         assert!(super::image_library_matches(&image, "", "login"));
@@ -233,7 +247,53 @@ fn image_library_matches(image: &MkImageRef, selected: &str, query: &str) -> boo
     image.filename() == selected || image.filename().to_lowercase().contains(query)
 }
 
+fn image_auto_populate_outputs(found: &str) -> Option<[String; 4]> {
+    let found = found.trim();
+    if found.is_empty() { return None; }
+    let base = found.strip_suffix("_found").unwrap_or(found);
+    Some([
+        format!("{base}_found"),
+        format!("{base}_point"),
+        format!("{base}_x"),
+        format!("{base}_y"),
+    ])
+}
+
 impl Pane {
+    pub(super) fn image_auto_populate_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.editor.as_ref().filter(|editor| matches!(
+            editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }
+        )) else { return Empty.into_any_element(); };
+        let Some(fields) = editor.fields.get(17..21) else { return Empty.into_any_element(); };
+        let fields = fields.to_vec();
+        let available = image_auto_populate_outputs(fields[0].read(cx).value().as_str()).is_some();
+        let draft = editor.comment.entity_id();
+        let mount = self.mount.clone();
+        div().id("mkmacro-image-outputs").flex().flex_col().gap_1()
+            .child(Label::new("Outputs").id("image-outputs-title"))
+            .child(Button::new("mkmacro-image-auto-populate").label("Auto Populate").small()
+                .disabled(!self.interactive(cx) || !available)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if !pane.interactive(cx) || !image_mount_current(&mount, &pane.mount) { return; }
+                    let Some(editor) = pane.editor.as_ref().filter(|editor| {
+                        editor.comment.entity_id() == draft && matches!(
+                            editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }
+                        )
+                    }) else { return; };
+                    if !editor.fields.get(17..21).is_some_and(|current| {
+                        current == fields.as_slice() && current.iter().all(|field| !field.read(cx).has_active_composition())
+                    }) { return; }
+                    let Some(outputs) = image_auto_populate_outputs(fields[0].read(cx).value().as_str()) else { return; };
+                    for (field, value) in fields.iter().zip(outputs) {
+                        field.update(cx, |input, cx| input.set_value(value, window, cx));
+                    }
+                    cx.notify();
+                })))
+            .child(Label::new("Optional named outputs; compatibility variables such as last_image_found remain available.")
+                .id("image-outputs-description"))
+            .into_any_element()
+    }
+
     pub(super) fn condition_image_pending(&self, node: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pending = self.pending_image_import.as_ref().filter(|pending| {
             pending.target.as_ref().is_some_and(|target| target.node_id() == node)

@@ -14,9 +14,9 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `CallMacro` | Call Macro | Call Macro | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `KeyPress` | Key Press | Key Press | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
+| `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
+| `KeyPress` | Key Press | Key Press | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
 | `Hotkey` | Hotkey | Hotkey | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Text` | Text | Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Notify` | Notify | Notify | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
@@ -30,7 +30,7 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `MouseScroll` | Mouse Scroll | Mouse Scroll | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Delay` | Delay | Delay | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Process` | Run Program | Run Program | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
 | `OpenFolder` | Open Folder | Open Folder | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OpenUrl` | Open URL | Open URL | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WindowActivate` | Activate Window | Activate Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
@@ -54,7 +54,7 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `WhileEnd` | End While | Paired While boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Break` | Break | Break | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Continue` | Continue | Continue | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ImageFind` | Find Image | Find Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ImageFind` | Find Image | Find Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `ImageClick` | Click Image | Click Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
@@ -72,6 +72,14 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `UiWait` | Wait for UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
 
 The fresh empty disabled macro showed 61 picker rows. Else, End If, End Repeat, Break, Continue and End While were context-disabled. The other 55 were chosen individually. Forty-nine ordinary or preset editors opened and Cancel returned to the catalog. Find Image and Click Image initially crashed during editor creation on DB200E87 with the same Manager read. On rebuilt 0034B1AA, both rows passed new-picker Cancel, new Apply, Save, manager close/reopen and existing-step editor Cancel. Four direct desktop actions inserted without editors; save, close, reopen and exact serialized field inspection passed for those four only. The VirtualDesktop E entry covers Go To Virtual Desktop; the four direct actions have no editor. Find Image loaded the egui-authored tolerance 7, then saved and reopened tolerance 12 with alternate.png at 99 × 72, 800/120, Ignore, Top Left and Continue. Library filtering, removal and empty Apply error, corrupt signature and absent OS2 errors, popup rehost/Dock, crop full Save As, cancelled and completed PNG import were checked. Duplicate, copy, internal paste, Alt+Up reorder and Delete were saved and reopened. No capture or native image execution ran. In a separate enabled fixture on 0034B1AA, SetVariable, Variable, If, Else, EndIf, RepeatStart, RepeatEnd and Delay ran together. Debug observed false and “else” after two iterations. Resume, normal completion, Pause, Stop and subsequent playback passed. Individual X cells remain open for independent and subset checks. Paired boundaries are managed with their blocks. Break and Continue have no action-specific fields. UI Automation variants are hidden in the stock catalog with execution and editing unavailable, and have no GPUI picker kind. Their standalone picker is N/A for stock parity. GPUI action-specific editing and execution are blocked pending a supported route for saved variants. Generic management, preservation and failure behavior remain unverified. [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep).
+
+### Native action evidence scope
+
+The [mk45–48 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) saved 45 picker-default rows. Reopening confirmed the first row only. This does not verify retained fields for all 45 actions. Repeat, While, Break, If, Else and Continue were saved and reopened in a structured block. Wait for Image and its inverse retained the selected managed image, 5000 ms and opposite predicates. Call Macro refused missing, pending and disabled targets. Full per-field and management coverage remains open.
+
+Set Variable, Unset Variable, Wait Until, While, Continue, Repeat, Break and If were exercised together in Debug, with variable readback and Resume. A timed-out wait failed and restored Run. Call Macro and Return passed the caller/callee route, and Debug From Here and Run Selected were exercised with the limits in the log. These combined runs do not establish each action’s full execution coverage. Prompt for Input passed default display, cancellation and submission with clipboard copy off.
+
+Find Image Test Image Search and Run reported missing and corrupt PNG errors and restored Run after failure. A successful physical match remains blocked by the nonisolated desktop. On FF0B74B6 the earlier handback failures recovered. X for Key Press, paired Down/Up and Launcher Command covers exact owned Edit readback and opening Hash Generator respectively. Isolated unmatched transitions are inapplicable to the checked paired route. A repeated Run without fresh keyboard origin refused without mutation. Launcher Command rejected mkmacro list without stale completion. Text Type produced Proof48. Paste remains unverified. Wait for Window, Window exists, Window active and ALL/ANY/NOT were combined in one successful debug branch. Independent condition polarity is pending. Repeated wrapping, selection-anchored image insertion, Auto Populate, both related actions, parent Discard with a detached child and nested monitor refresh/dock were exercised.
 
 ### Conditions
 

@@ -21,12 +21,13 @@ fn condition_is_read_only(condition: &MkCondition) -> bool {
             | MkCondition::ImageSearch { .. }
             | MkCondition::OcrTextSearch { .. }
             | MkCondition::PreviousImageResult { .. }
-            | MkCondition::PixelResult { .. } => {}
+            | MkCondition::PixelResult { .. }
+            | MkCondition::WindowExists { .. }
+            | MkCondition::WindowActive { .. } => {}
             MkCondition::All { conditions } | MkCondition::Any { conditions } => {
                 pending.extend(conditions);
             }
             MkCondition::Not { condition } => pending.push(condition),
-            MkCondition::WindowExists { .. } | MkCondition::WindowActive { .. } => return false,
         }
     }
     true
@@ -51,6 +52,7 @@ fn action_is_read_only(action: &MkAction) -> bool {
         | MkAction::OcrReadText(_)
         | MkAction::FindPixel(_)
         | MkAction::WaitForVisualChange(_)
+        | MkAction::WindowWait(_)
         | MkAction::PixelCheck { .. } => true,
         MkAction::If(condition)
         | MkAction::WhileStart { condition }

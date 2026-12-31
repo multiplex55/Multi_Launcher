@@ -120,7 +120,7 @@ impl Link {
                 let foreground = current_foreground_identity() == Some(native.identity);
                 match action {
                     Action::Close => {}
-                    Action::Apply(action, common, settings, None, None) => {
+                    Action::Apply(action, common, settings, None, None, related) if related.is_empty() => {
                         let Some(_permit) = review.admission.admit() else { return; };
                         if !foreground || !window.is_window_active() || window.has_active_dialog(cx)
                             || window.has_active_prompt() || !native_window_is_valid(host.parent_native)

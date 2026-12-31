@@ -315,6 +315,7 @@ pub(super) struct Manager {
     run_focus: FocusHandle,
     stop_focus: FocusHandle,
     next_editor: u64,
+    ordinary_insert: Option<repeat_authoring::OrdinaryInsert>,
     catalog: Option<Entity<children::Pane>>,
     catalog_query: String,
     child_dispatch_epoch: Arc<()>,
@@ -438,6 +439,7 @@ impl Manager {
             run_focus: cx.focus_handle(),
             stop_focus: cx.focus_handle(),
             next_editor: 0,
+            ordinary_insert: None,
             catalog: None,
             catalog_query: String::new(),
             child_dispatch_epoch: Arc::new(()),
@@ -1777,6 +1779,23 @@ impl Manager {
         let Some(payload) = action_draft::Payload::from_action(payload) else {
             return;
         };
+        let next_editor = self.next_editor.wrapping_add(1);
+        let ordinary_insert = if step.is_none() && block_intent.is_none() {
+            let Some(intent) = repeat_authoring::OrdinaryInsert::capture(
+                next_editor, macro_id, self.draft.revision(), &self.step_selection_epoch,
+                &item.steps, &self.step_selection.ids,
+            ) else {
+                self.status = Some("The selected insertion steps changed. Reopen Add Action.".into());
+                cx.notify();
+                return;
+            };
+            Some(intent)
+        } else {
+            None
+        };
+        self.next_editor = next_editor;
+        self.ordinary_insert = ordinary_insert;
+        let Some(item) = self.selected() else { return; };
         let binding_context = match &payload {
             action_draft::Payload::MouseClick { .. } | action_draft::Payload::MouseMove(_)
                 | action_draft::Payload::MouseDrag(_) | action_draft::Payload::PixelCheck(_)
@@ -1785,7 +1804,6 @@ impl Manager {
                 Some(children::BindingContext::capture(self, item, step, &payload)),
             _ => None,
         };
-        self.next_editor = self.next_editor.wrapping_add(1);
         let phase = Child::Editor {
             editor: self.next_editor,
             step,
@@ -1818,9 +1836,10 @@ impl Manager {
         common: step_fields::Common,
         settings: action_draft::StepSettings,
         block_intent: Option<repeat_authoring::Intent>,
+        related: children::activation::RelatedActions,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let children::Receipt::Manager { origin: Child::Editor { step, .. }, .. } = preview else {
+        let children::Receipt::Manager { macro_id, origin: Child::Editor { editor, step }, .. } = preview else {
             return Err("This editor no longer owns the action.".into());
         };
         if !preview.matches(self.selected, self.child) {
@@ -1845,7 +1864,7 @@ impl Manager {
         }
         if block_intent.is_some() {
             self.apply_block_intent(
-                step, block_intent, repeat_authoring::authored_step(payload, common, settings),
+                step, block_intent, repeat_authoring::authored_step(payload, common, settings), related,
             )?;
             self.step_table_epoch = Arc::new(());
             self.dismiss_child(cx);
@@ -1853,10 +1872,18 @@ impl Manager {
             return Ok(());
         }
 
-        let Some(item) = self.selected_mut() else {
+        let Some(item) = self.selected() else {
             return Err("The selected macro no longer exists.".into());
         };
-        if let Some(id) = step {
+        if step.is_none() && !self.ordinary_insert.as_ref().is_some_and(|intent| intent.current(
+            editor, macro_id, self.draft.revision(), &self.step_selection_epoch, &item.steps, &self.step_selection.ids,
+        )) {
+            return Err("The macro or insertion selection changed. Reopen the action editor.".into());
+        }
+        let mut candidate = self.draft.clone();
+        let item = candidate.macros.iter_mut().find(|item| item.id == macro_id)
+            .ok_or("The selected macro no longer exists.")?;
+        let applied_id = if let Some(id) = step {
             let Some(step) = item.steps.iter_mut().find(|step| {
                 step.id == id && action_edit_matches(&step.action, &payload)
             }) else {
@@ -1865,20 +1892,17 @@ impl Manager {
             step.action = payload;
             common.apply(step);
             settings.apply(step);
+            id
         } else {
             let new_step = repeat_authoring::authored_step(payload, common, settings);
-            let added_index = item.steps.len();
-            item.steps.push(new_step);
-            repair_ids(&mut self.draft);
-            self.draft.reconcile_step_instances();
-            // ID repair assigns the appended row's stable identity without
-            // moving it. Select that exact row, not an equal action payload.
-            if let Some(added) = self.selected().and_then(|item| item.steps.get(added_index))
-                && added.id != 0
-            {
-                self.step_selection.replace([added.id]);
-                self.step_selection_epoch = Arc::new(());
-            }
+            self.ordinary_insert.as_ref().ok_or("The insertion intent is unavailable.")?
+                .insert(&mut candidate, new_step)?
+        };
+        related.insert(&mut candidate, macro_id, applied_id)?;
+        self.draft.replace_preserving_step_instances(candidate);
+        if step.is_none() {
+            self.step_selection.replace([applied_id]);
+            self.step_selection_epoch = Arc::new(());
         }
         self.step_table_epoch = Arc::new(());
         self.dismiss_child(cx);
@@ -1997,6 +2021,7 @@ impl Manager {
     }
 
     fn dismiss_child(&mut self, cx: &mut Context<Self>) {
+        self.ordinary_insert = None;
         let pane = if matches!(self.child, Child::Editor { .. }) {
             self.action_editor.take()
         } else {
@@ -2022,6 +2047,7 @@ impl Manager {
     }
 
     pub(super) fn close_children(&mut self, cx: &mut Context<Self>) {
+        self.ordinary_insert = None;
         self.retire_find(cx);
         for pane in [self.catalog.take(), self.action_editor.take()]
             .into_iter()
@@ -2450,7 +2476,6 @@ impl Manager {
             .upgrade()
             .and_then(|root| root.read(cx).mkmacro_playback.snapshot());
         let breakpoints_locked = step_fields::breakpoint_edit_locked(snapshot.as_ref().map(|snapshot| snapshot.state));
-        let snapshot = snapshot.filter(|snapshot| snapshot.macro_id == Some(item.id));
         let properties = properties
             .child(self.identity_properties(item, locked, cx))
             .when(self.property_presentation.show_sections(), |area| {
@@ -3214,7 +3239,7 @@ impl Render for Manager {
         let playback = self
             .root
             .upgrade()
-            .and_then(|root| root.read(cx).mkmacro_playback.status().map(str::to_owned));
+            .and_then(|root| root.read(cx).mkmacro_playback.editor_status(notice.is_some()).map(str::to_owned));
         div()
             .id("mkmacro-manager")
             .role(Role::Group)

@@ -43,6 +43,7 @@ pub(in crate::gpui_frontend::mkmacro) struct BindingContext {
     revision: Arc<()>,
     controls: Arc<()>,
     owner: u64,
+    insertion: Option<usize>,
     outputs: Vec<MkMacroOutput>,
     variables: VariableCatalog,
     targets: Vec<Target>,
@@ -77,11 +78,16 @@ impl BindingContext {
         step: Option<u64>,
         payload: &Payload,
     ) -> Self {
-        let index = owner.steps.iter().position(|s| Some(s.id) == step).unwrap_or(owner.steps.len());
+        let insertion = if step.is_none() {
+            manager.ordinary_insert.as_ref().and_then(|intent| intent.position(&owner.steps).ok())
+        } else { None };
+        let index = step.and_then(|id| owner.steps.iter().position(|s| s.id == id))
+            .or(insertion).unwrap_or(owner.steps.len());
         Self {
             revision: manager.draft.revision().clone(),
             controls: Arc::new(()),
             owner: owner.id,
+            insertion,
             outputs: owner.signature.outputs.clone(),
             variables: VariableCatalog::before_macro(&manager.draft, owner.id, index),
             targets: if matches!(payload, Payload::CallMacro(_)) {
@@ -105,7 +111,7 @@ impl BindingContext {
         if self.pending.is_some() {
             return Err("Confirm or cancel the target change before applying.".into());
         }
-        check_candidate(&manager.draft, self.owner, step, replacement)
+        check_candidate_at(&manager.draft, self.owner, step, self.insertion, replacement)
     }
 
     // Keep existing input entities for untouched bindings, including incomplete
@@ -170,10 +176,11 @@ impl BindingContext {
     }
 }
 
-fn check_candidate(
+fn check_candidate_at(
     document: &MkMacroDocument,
     owner_id: u64,
     step: Option<u64>,
+    insertion: Option<usize>,
     mut replacement: MkStep,
 ) -> Result<(), String> {
     let mut candidate = document.clone();
@@ -197,11 +204,14 @@ fn check_candidate(
         *current = replacement;
         id
     } else {
-        let index = steps.len();
+        let index = insertion.filter(|&index| index <= steps.len()).ok_or(STALE)?;
         replacement.id = 0;
         steps.push(replacement);
         repair_ids(&mut candidate);
-        candidate.macros[owner].steps[index].id
+        let steps = &mut candidate.macros[owner].steps;
+        let id = steps.last().filter(|step| step.id != 0).ok_or(STALE)?.id;
+        steps[index..].rotate_right(1);
+        id
     };
     if let Some(error) = analyze_document(&candidate)
         .diagnostics
@@ -211,6 +221,12 @@ fn check_candidate(
         return Err(error.message);
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn check_candidate(document: &MkMacroDocument, owner_id: u64, step: Option<u64>, replacement: MkStep) -> Result<(), String> {
+    let end = document.macros.iter().find(|m| m.id == owner_id).map(|m| m.steps.len());
+    check_candidate_at(document, owner_id, step, end, replacement)
 }
 
 fn literal(kind: MkValueType) -> MkValueSource {
@@ -637,6 +653,7 @@ mod tests {
             revision: Arc::new(()),
             controls: Arc::new(()),
             owner: 1,
+            insertion: None,
             outputs: vec![],
             variables: VariableCatalog::before_macro(&document, 1, 0),
             targets: targets(&document),
@@ -667,6 +684,7 @@ mod tests {
             revision: Arc::new(()),
             controls: Arc::new(()),
             owner: 1,
+            insertion: None,
             outputs: vec![],
             variables: VariableCatalog::before_macro(&document, 1, 0),
             targets: targets(&document),
@@ -825,6 +843,30 @@ mod tests {
         let before = document.clone();
         assert!(check_candidate(&document, 1, Some(10), step.clone()).is_err());
         assert!(check_candidate(&document, 1, None, step).is_err());
+        assert_eq!(document, before);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_binding_candidate_uses_the_captured_insertion_boundary() {
+        let mut document: MkMacroDocument = serde_json::from_value(serde_json::json!({
+            "macros": [{"id": 1, "name": "Owner"}]
+        })).unwrap();
+        let authored = |action| repeat_authoring::authored_step(
+            action, step_fields::Common { repeat: 1, delay: 0 }, action_draft::StepSettings::default(),
+        );
+        for (id, value) in [(10, MkValue::Number(1.0)), (20, MkValue::String("text".into()))] {
+            let mut step = authored(MkAction::SetVariable { name: "value".into(), value });
+            step.id = id;
+            document.macros[0].steps.push(step);
+        }
+        let step = authored(MkAction::WriteClipboardText(multi_launcher::mkmacro::MkWriteClipboardTextPayload {
+            source: MkValueSource::Variable { name: "value".into() },
+        }));
+        let before = document.clone();
+        assert!(check_candidate_at(&document, 1, None, Some(1), step.clone()).is_err());
+        assert!(check_candidate_at(&document, 1, None, Some(2), step.clone()).is_ok());
+        assert!(check_candidate_at(&document, 1, None, Some(3), step.clone()).is_err());
+        assert!(check_candidate_at(&document, 1, None, None, step).is_err());
         assert_eq!(document, before);
     }
 

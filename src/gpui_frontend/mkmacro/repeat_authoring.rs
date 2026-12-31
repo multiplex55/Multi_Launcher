@@ -13,6 +13,62 @@ pub(super) struct Intent {
 }
 
 #[derive(Clone)]
+pub(super) struct OrdinaryInsert {
+    editor: u64,
+    macro_id: u64,
+    revision: Arc<()>,
+    selection_epoch: Arc<()>,
+    selected: Vec<u64>,
+}
+
+impl OrdinaryInsert {
+    pub(super) fn capture(
+        editor: u64, macro_id: u64, revision: &Arc<()>, selection_epoch: &Arc<()>,
+        steps: &[MkStep], selected: &BTreeSet<u64>,
+    ) -> Option<Self> {
+        Some(Self {
+            editor, macro_id, revision: revision.clone(), selection_epoch: selection_epoch.clone(),
+            selected: physical_selection(steps, selected)?,
+        })
+    }
+
+    pub(super) fn current(
+        &self, editor: u64, macro_id: u64, revision: &Arc<()>, selection_epoch: &Arc<()>,
+        steps: &[MkStep], selected: &BTreeSet<u64>,
+    ) -> bool {
+        self.editor == editor && self.macro_id == macro_id
+            && Arc::ptr_eq(&self.revision, revision)
+            && Arc::ptr_eq(&self.selection_epoch, selection_epoch)
+            && physical_selection(steps, selected).as_ref() == Some(&self.selected)
+    }
+
+    pub(super) fn position(&self, steps: &[MkStep]) -> Result<usize, String> {
+        match self.selected.last() {
+            Some(id) => steps.iter().position(|step| step.id == *id)
+                .map(|index| index + 1).ok_or_else(|| "The insertion anchor changed.".into()),
+            None => Ok(steps.len()),
+        }
+    }
+
+    pub(super) fn insert(&self, document: &mut MkMacroDocument, mut step: MkStep) -> Result<u64, String> {
+        let mut owners = document.macros.iter().enumerate()
+            .filter(|(_, item)| item.id == self.macro_id && item.id != 0);
+        let (owner, item) = owners.next().ok_or("The selected macro no longer exists.")?;
+        if owners.next().is_some() { return Err("The selected macro is ambiguous.".into()); }
+        let index = self.position(&item.steps)?;
+        // Assign the new ID after existing IDs have been reserved, even on wraparound.
+        step.id = 0;
+        document.macros[owner].steps.push(step);
+        repair_ids(document);
+        let steps = &mut document.macros[owner].steps;
+        let id = steps.last().filter(|step| step.id != 0)
+            .ok_or("A fresh step ID is unavailable.")?.id;
+        steps[index..].rotate_right(1);
+        Ok(id)
+    }
+}
+
+#[derive(Clone)]
 enum Target {
     Insert {
         selection_epoch: Arc<()>,
@@ -48,6 +104,22 @@ pub(super) fn physical_selection(steps: &[MkStep], selected: &BTreeSet<u64>) -> 
         .collect();
     (ids.len() == selected.len() && ids.iter().copied().collect::<BTreeSet<_>>() == *selected)
         .then_some(ids)
+}
+
+// The editor selects both boundaries after wrapping. Treat that exact pair as
+// the complete block when wrapping again, leaving other partial selections to
+// the checked paired-block operation.
+fn wrapping_selection(steps: &[MkStep], selected: &[u64]) -> Vec<u64> {
+    if let [first, last] = selected {
+        let analysis = analyze_structure(steps);
+        if let Some(block) = analysis.block_for_marker(*first)
+            && block.opener_id == *first && block.closer_id == *last
+            && let Some(rows) = steps.get(block.range.clone())
+        {
+            return rows.iter().map(|step| step.id).collect();
+        }
+    }
+    selected.to_vec()
 }
 
 // Match the catalog's insertion-context stack, including loops around nested If blocks.
@@ -132,7 +204,7 @@ impl Manager {
             return;
         }
         let step = authored_step(kind.default_action(), step_fields::Common { repeat: 1, delay: 0 }, Default::default());
-        match self.apply_block_intent(None, Some(intent), step) {
+        match self.apply_block_intent(None, Some(intent), step, Default::default()) {
             Ok(()) => {
                 self.step_table_epoch = Arc::new(());
                 self.step_reveal = None;
@@ -194,6 +266,7 @@ impl Manager {
         editor_step: Option<u64>,
         intent: Option<Intent>,
         mut opener: MkStep,
+        related: children::activation::RelatedActions,
     ) -> Result<(), String> {
         let Some(intent) = intent.filter(|intent| {
             intent.current(
@@ -213,36 +286,32 @@ impl Manager {
         {
             return Err("Repeat count must be a whole number from 1 to 1,000,000.".into());
         }
-        match intent.target {
+        let mut candidate = self.draft.clone();
+        let owner = self.selected.ok_or("The block macro is no longer selected.")?;
+        let selected_after = match intent.target {
             Target::Insert { physical_ids, .. } => {
-                let owner = self
-                    .selected
-                    .ok_or("The block macro is no longer selected.")?;
-                let mut candidate = self.draft.clone();
                 if matches!(intent.kind, action_draft::Kind::Break | action_draft::Kind::Continue) || intent.kind.is_direct_desktop() {
                     let item = candidate.macros.iter_mut().find(|item| item.id == owner)
                         .ok_or("The selected macro no longer exists.")?;
                     let id = insert_catalog_direct(&mut item.steps, &physical_ids, opener)?;
-                    self.draft.replace_preserving_step_instances(candidate);
-                    self.step_selection.replace([id]);
-                    self.step_selection_epoch = Arc::new(());
-                    return Ok(());
+                    vec![id]
+                } else {
+                    let item = candidate.macros.iter().find(|item| item.id == owner)
+                        .ok_or("The selected macro no longer exists.")?;
+                    let wrap_ids = wrapping_selection(&item.steps, &physical_ids);
+                    let insert = match intent.kind {
+                        action_draft::Kind::Repeat => insert_repeat_block,
+                        action_draft::Kind::If => insert_if_block,
+                        action_draft::Kind::While => insert_while_block,
+                        _ => return Err("This action has no paired-block editor.".into()),
+                    };
+                    let receipt = insert(&mut candidate, owner, &wrap_ids, opener)
+                        .map_err(|error| error.to_string())?;
+                    receipt.boundary_ids.to_vec()
                 }
-                let insert = match intent.kind {
-                    action_draft::Kind::Repeat => insert_repeat_block,
-                    action_draft::Kind::If => insert_if_block,
-                    action_draft::Kind::While => insert_while_block,
-                    _ => return Err("This action has no paired-block editor.".into()),
-                };
-                let receipt = insert(&mut candidate, owner, &physical_ids, opener)
-                    .map_err(|error| error.to_string())?;
-                self.draft.replace_preserving_step_instances(candidate);
-                self.step_selection.replace(receipt.boundary_ids);
-                self.step_selection_epoch = Arc::new(());
             }
             Target::Edit(id) => {
-                let step = self
-                    .selected_mut()
+                let step = candidate.macros.iter_mut().find(|item| item.id == owner)
                     .and_then(|item| {
                         item.steps.iter_mut().find(|step| {
                             step.id == id && action_draft::Kind::of(&step.action) == Some(intent.kind)
@@ -254,11 +323,15 @@ impl Manager {
                 opener.breakpoint = step.breakpoint;
                 opener.metadata = step.metadata.clone();
                 *step = opener;
-                self.step_selection.replace([id]);
-                self.step_selection_epoch = Arc::new(());
-                self.step_reveal = None;
+                vec![id]
             }
-        }
+        };
+        let anchor = *selected_after.first().ok_or("The authored action is unavailable.")?;
+        related.insert(&mut candidate, owner, anchor)?;
+        self.draft.replace_preserving_step_instances(candidate);
+        self.step_selection.replace(selected_after);
+        self.step_selection_epoch = Arc::new(());
+        self.step_reveal = None;
         Ok(())
     }
 }
@@ -266,6 +339,76 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_step(id: u64, action: MkAction) -> MkStep {
+        let mut step = authored_step(action, step_fields::Common { repeat: 1, delay: 0 }, Default::default());
+        step.id = id;
+        step
+    }
+
+    fn test_document(steps: Vec<MkStep>) -> (MkMacroDocument, u64) {
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = steps;
+        (document, id)
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_ordinary_insert_preserves_physical_anchor_and_rejects_stale_offers() {
+        let rows = [9, 2, 48].map(|id| test_step(id, MkAction::Delay(Default::default())));
+        let (mut document, macro_id) = test_document(rows.to_vec());
+        let revision = Arc::new(());
+        let epoch = Arc::new(());
+        let selected = BTreeSet::from([2, 9]);
+        let intent = OrdinaryInsert::capture(7, macro_id, &revision, &epoch, &rows, &selected).unwrap();
+        assert_eq!(intent.position(&rows), Ok(2));
+        assert!(intent.current(7, macro_id, &revision, &epoch, &rows, &selected));
+        assert!(!intent.current(8, macro_id, &revision, &epoch, &rows, &selected));
+        assert!(!intent.current(7, macro_id + 1, &revision, &epoch, &rows, &selected));
+        assert!(!intent.current(7, macro_id, &Arc::new(()), &epoch, &rows, &selected));
+        assert!(!intent.current(7, macro_id, &revision, &Arc::new(()), &rows, &selected));
+        assert!(!intent.current(7, macro_id, &revision, &epoch, &rows, &BTreeSet::from([9, 48])));
+        let id = intent.insert(&mut document, test_step(0, MkAction::Return(Default::default()))).unwrap();
+        let steps = &document.macros[0].steps;
+        assert_eq!(steps.iter().map(|step| step.id).collect::<Vec<_>>(), vec![9, 2, id, 48]);
+        assert!(matches!(steps[2].action, MkAction::Return(_)));
+        assert_eq!(steps[0], rows[0]);
+        assert_eq!(steps[1], rows[1]);
+        assert_eq!(steps[3], rows[2]);
+        let end = OrdinaryInsert::capture(7, macro_id, &revision, &epoch, steps, &BTreeSet::new()).unwrap();
+        assert_eq!(end.position(steps), Ok(steps.len()));
+        assert!(OrdinaryInsert::capture(7, macro_id, &revision, &epoch, steps, &BTreeSet::from([999])).is_none());
+
+        let rows = [u64::MAX, 1].map(|id| test_step(id, MkAction::Delay(Default::default())));
+        let (mut document, owner) = test_document(rows.to_vec());
+        let intent = OrdinaryInsert::capture(8, owner, &revision, &epoch, &rows, &BTreeSet::from([u64::MAX])).unwrap();
+        let id = intent.insert(&mut document, test_step(0, MkAction::Return(Default::default()))).unwrap();
+        assert_eq!(document.macros[0].steps.iter().map(|s| s.id).collect::<Vec<_>>(), [u64::MAX, id, 1]);
+        assert!(![0, 1, u64::MAX].contains(&id));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_repeated_wrapping_expands_only_the_exact_selected_boundary_pair() {
+        let (mut document, owner) = test_document(vec![test_step(41, MkAction::Return(Default::default()))]);
+        let condition = || multi_launcher::mkmacro::MkCondition::All { conditions: vec![] };
+        let first = insert_if_block(&mut document, owner, &[41], test_step(0, MkAction::If(condition()))).unwrap();
+        let selected = first.boundary_ids.to_vec();
+        let steps = &document.macros[0].steps;
+        assert_eq!(wrapping_selection(steps, &selected), vec![selected[0], 41, selected[1]]);
+        assert_eq!(wrapping_selection(steps, &[selected[0], 41]), vec![selected[0], 41]);
+        assert!(insert_repeat_block(&mut document, owner, &[selected[0], 41], test_step(0, MkAction::RepeatStart { count: 2 })).is_err());
+        let wrapped = wrapping_selection(&document.macros[0].steps, &selected);
+        let second = insert_repeat_block(&mut document, owner, &wrapped, test_step(0, MkAction::RepeatStart { count: 2 })).unwrap();
+        let wrapped = wrapping_selection(&document.macros[0].steps, &second.boundary_ids);
+        let third = insert_while_block(&mut document, owner, &wrapped, test_step(0, MkAction::WhileStart { condition: condition() })).unwrap();
+        let steps = &document.macros[0].steps;
+        assert_eq!(steps.iter().map(|step| step.id).collect::<Vec<_>>(), vec![
+            third.boundary_ids[0], second.boundary_ids[0], first.boundary_ids[0], 41,
+            first.boundary_ids[1], second.boundary_ids[1], third.boundary_ids[1],
+        ]);
+        assert!(analyze_structure(steps).diagnostics.is_empty());
+        assert!(matches!(steps[3].action, MkAction::Return(_)));
+    }
 
     #[::core::prelude::v1::test]
     fn mkmacro_virtual_desktop_direct_insertion_uses_current_offer() {

@@ -2,6 +2,8 @@ use super::*;
 use super::super::action_draft::ClickTarget;
 #[path = "condition_visual.rs"]
 mod visual;
+#[path = "condition_monitors.rs"]
+mod monitors;
 use multi_launcher::mkmacro::{
     DiagnosticSeverity, MkCompareOp, MkCondition, MkCoordinateTarget, MkImageRef, MkPoint, MkValue, MkWindowMatcher,
     validate_authored_condition,
@@ -1015,7 +1017,10 @@ impl Pane {
         panel = panel.child(visual_choices(fields, 4, "Search region",
             &["Desktop", "Monitor", "Rectangle", "Window", "Client Area"], route, enabled, cx));
         match fields[4].read(cx).value().as_str() {
-            "Monitor" => panel = panel.child(field(5, "Monitor index")),
+            "Monitor" => {
+                let target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
+                panel = panel.child(self.condition_monitor_controls(target, enabled, cx));
+            }
             "Rectangle" => {
                 for (index, label) in [(0, "X"), (1, "Y"), (2, "Width"), (3, "Height")] {
                     panel = panel.child(field(index, label));
@@ -1032,18 +1037,30 @@ impl Pane {
                     panel = panel.child(field(index, label));
                 }
                 let picker = VisualTarget::capture(self, route, fields, VisualPickerKind::Window, revision, cx);
+                let activation = picker.clone();
                 panel = panel.child(Button::new(("condition-visual-window-picker", route.node))
                     .label("Choose Window…").small().disabled(!enabled)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.open_condition_visual_window_picker(picker.clone(), window, cx);
-                    })));
+                    })))
+                    .when(!draft.is_image() && self.review.is_none(), |panel| panel.child(Button::new(("condition-activate-before", route.node))
+                        .label("Add Activate Window Before").small().disabled(!enabled)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if let Some(region) = activation.test_region(pane, cx) {
+                                pane.queue_activation_region(region, window, cx);
+                            }
+                        }))));
             }
             _ => {}
         }
         let test_target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
         if !draft.is_pixel() {
-            panel = panel.child(self.nested_visual_test_control(test_target.clone(), draft.is_image(), cx))
-                .child(self.nested_region_preview_control(test_target.clone(), cx));
+            panel = panel.child(self.nested_visual_test_control(test_target.clone(), draft.is_image(), cx));
+            if matches!(fields[4].read(cx).value().as_str(), "Desktop" | "Monitor") {
+                panel = panel.child(self.condition_monitor_preview_control(test_target.clone(), enabled, cx));
+            } else {
+                panel = panel.child(self.nested_region_preview_control(test_target.clone(), cx));
+            }
         }
         if draft.is_image() {
             let target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
@@ -1141,6 +1158,8 @@ impl Pane {
         let Some(tree) = &mut editor.condition else {
             return;
         };
+        let refresh_monitors = matches!(&edit, Edit::VisualField { index: 4, value, .. }
+            if matches!(value.as_str(), "Desktop" | "Monitor"));
         let removing = matches!(edit, Edit::Remove(_));
         if removing && tree.root.id == route.node {
             return;
@@ -1244,6 +1263,9 @@ impl Pane {
             }
         }
         editor.error = None;
+        if refresh_monitors && self.visual_monitors.is_none() {
+            self.refresh_visual_monitors(cx);
+        }
         if removing {
             self.focus_field = None;
             self.focus.focus(window, cx);

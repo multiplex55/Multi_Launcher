@@ -29,6 +29,7 @@ pub(super) use binding_form::BindingContext;
 mod repeat_form;
 mod position_picker;
 mod region;
+pub(super) mod activation;
 mod window_picker;
 pub(in crate::gpui_frontend) use native::{ChildHosts, NativeChild};
 
@@ -170,6 +171,7 @@ struct Editor {
     payload: action_draft::Payload,
     payload_field_count: usize,
     block_intent: Option<repeat_authoring::Intent>,
+    related: activation::Queue,
     condition: Option<condition::Tree>,
     fields: Vec<Entity<InputState>>,
     text: Option<Entity<TextareaState>>,
@@ -325,6 +327,7 @@ enum Action {
         action_draft::StepSettings,
         Option<repeat_authoring::Intent>,
         Option<binding_form::OpenTarget>,
+        activation::RelatedActions,
     ),
 }
 
@@ -574,6 +577,7 @@ impl Pane {
             payload,
             payload_field_count,
             block_intent,
+            related: activation::Queue::default(),
             condition,
             fields,
             text,
@@ -1216,7 +1220,7 @@ impl Pane {
         let dispatch_epoch = manager.read(cx).child_dispatch_epoch.clone();
         let manager_host = manager.read(cx).host;
         let manager_mount = manager.read(cx).mount.clone();
-        let navigate = matches!(&action, Action::Apply(_, _, _, _, Some(_)));
+        let navigate = matches!(&action, Action::Apply(_, _, _, _, Some(_), _));
         let editor_native = self.native_host;
         let owner = self.manager.clone();
         let receipt = self.receipt;
@@ -1330,7 +1334,7 @@ impl Pane {
                             manager.rebase_catalog(source, cx);
                         }
                     }
-                    Action::Apply(payload, common, settings, block_intent, target) => {
+                    Action::Apply(payload, common, settings, block_intent, target, related) => {
                         if let Some(target) = &target {
                             if !manager.live(&manager_mount, window)
                                 || manager.host != manager_host
@@ -1373,7 +1377,7 @@ impl Pane {
                             None
                         };
                         let before = manager.draft.revision().clone();
-                        if let Err(error) = manager.apply_action(receipt, payload, common, settings, block_intent, cx) {
+                        if let Err(error) = manager.apply_action(receipt, payload, common, settings, block_intent, related, cx) {
                             if let Some(pane) = manager.action_editor.as_ref() {
                                 pane.update(cx, |pane, cx| {
                                     if let Some(editor) = pane.editor.as_mut() {
@@ -1568,10 +1572,14 @@ impl Pane {
                 (payload, common, settings)
             })
         });
+        let result = result.and_then(|(payload, common, settings)| {
+            let related = editor.related.resolve(&payload, &self.image_assets)?;
+            Ok((payload, common, settings, related))
+        });
         let block_intent = editor.block_intent.clone();
         match result {
-            Ok((payload, common, settings)) => {
-                self.deliver(Action::Apply(payload, common, settings, block_intent, target), window, cx)
+            Ok((payload, common, settings, related)) => {
+                self.deliver(Action::Apply(payload, common, settings, block_intent, target, related), window, cx)
             }
             Err(error) => {
                 editor.error = Some(error.into());
@@ -2963,7 +2971,8 @@ impl Pane {
                 }
                 form = form.child(self.image_test_control(cx));
                 if *kind == action_draft::Kind::ImageFind {
-                    form = form.child(field(17, "Found variable (optional)"))
+                    form = form.child(self.image_auto_populate_control(cx))
+                        .child(field(17, "Found variable (optional)"))
                         .child(field(18, "Point variable (optional)"))
                         .child(field(19, "X variable (optional)"))
                         .child(field(20, "Y variable (optional)"));
@@ -2984,6 +2993,7 @@ impl Pane {
             }
             _ => return Empty.into_any_element(),
         }
+        form = form.child(self.visual_related_controls(cx));
         if let Some(error) = self.region_capture_error.as_deref() {
             form = form.child(Label::new(error.to_owned()).id("visual-capture-error"));
         }
@@ -3384,6 +3394,7 @@ impl Pane {
                 })
             })
             .child(self.annotations_fields(cx))
+            .children(self.related_status(cx))
             .children(step_settings)
             .when(compact, |form| form.child(div().h(px(1.)).w_full().bg(
                 appearance::to_hsla(appearance::current(cx).palette.control_border),

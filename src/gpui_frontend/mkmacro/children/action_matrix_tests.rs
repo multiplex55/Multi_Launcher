@@ -96,6 +96,9 @@ fn mounted_action_catalog_and_condition_editors_cancel_without_mutating_the_draf
             let pane = manager.update(cx, |manager, cx| {
                 manager.draft.replace(document.clone());
                 manager.selected = Some(id);
+                // Restoring the empty fixture also retires the previous applied row.
+                manager.step_selection.clear();
+                manager.step_selection_epoch = Arc::new(());
                 manager.begin_action_payload(None, action.clone(), step_fields::Common { repeat: 1, delay: 0 },
                     Default::default(), None, None, window, cx);
                 manager.action_editor.clone().expect("catalog action must create an editor")
@@ -128,6 +131,8 @@ fn mounted_action_catalog_and_condition_editors_cancel_without_mutating_the_draf
                 assert!(manager.action_editor.is_none());
                 let steps = &manager.selected().unwrap().steps;
                 assert_eq!(steps.len(), 1);
+                assert_eq!(manager.step_selection.ids.len(), 1);
+                assert!(manager.step_selection.ids.contains(&steps[0].id));
                 assert_eq!(steps[0].metadata.label, "Edited label");
                 assert!(matches!(steps[0].action, MkAction::Delay(_)));
             });

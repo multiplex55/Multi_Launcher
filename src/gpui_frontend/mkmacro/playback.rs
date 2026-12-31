@@ -5,6 +5,10 @@ use multi_launcher::mkmacro::{
     MkInvocationSubset,
 };
 mod hotkeys;
+#[cfg(any(windows, test))]
+mod checked_launcher;
+#[cfg(any(windows, test))]
+mod visual_windows;
 
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct Services {
@@ -97,7 +101,11 @@ fn frontend_backends(lifetime: &Lifetime, store: Arc<MkMacroStore>) -> multi_lau
     backends.screenshot_files = Arc::new(NoScreenshotFiles);
     #[cfg(windows)]
     {
-        use multi_launcher::mkmacro::{WindowsOcrBackend, WindowsScreenBackend, WindowsScreenCaptureBackend};
+        use multi_launcher::mkmacro::{Win32WindowBackend, WindowsOcrBackend, WindowsScreenBackend, WindowsScreenCaptureBackend};
+        backends.launcher = Arc::new(checked_launcher::CheckedLauncher::new(
+            backends.launcher.clone(), lifetime.launcher.clone(),
+        ));
+        backends.window = Arc::new(visual_windows::ReadOnlyWindows::new(Arc::new(Win32WindowBackend)));
         backends.screen = Arc::new(WindowsScreenBackend::production(store));
         backends.screenshot_capture = Arc::new(WindowsScreenCaptureBackend::system());
         backends.ocr = Arc::new(WindowsOcrBackend::new());
@@ -215,6 +223,44 @@ fn radial_keyboard_reveal(
     Ok(MacroKeyboardReveal { revision, target })
 }
 
+fn complete_keyboard_handoff(
+    admitted: impl FnOnce() -> bool,
+    activate: impl FnOnce() -> bool,
+    acknowledge: impl FnOnce() -> bool,
+    current: impl FnOnce() -> bool,
+    read_target: impl FnOnce() -> bool,
+) -> bool {
+    admitted() && activate() && acknowledge() && current() && read_target()
+}
+
+#[cfg(windows)]
+fn acknowledge_keyboard_target(target: NativeWindow) -> bool {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_NULL,
+        },
+    };
+    if !native_window_is_valid(target) {
+        return false;
+    }
+    let mut result = 0;
+    // SAFETY: the captured external HWND was revalidated against its process and
+    // thread. WM_NULL carries no pointers. The bounded send waits for the target
+    // thread to process activation before we read back the exact keyboard target.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND(target.identity.hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0),
+            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 20, Some(&mut result),
+        ).0 != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn acknowledge_keyboard_target(_: NativeWindow) -> bool {
+    false
+}
+
 impl KeyboardRun {
     pub(super) fn capture_radial(
         root: &RootWindow, mount: &utility_mount::MountReceipt, native: Option<NativeWindow>,
@@ -284,10 +330,15 @@ impl KeyboardRun {
     pub(super) fn hand_back(&self) -> bool {
         let (hwnd, process_id, thread_id) = self.reveal.target.window();
         let target = NativeWindow { identity: ForegroundIdentity { hwnd, process_id, thread_id } };
-        self.current() && native_window_is_valid(self.native)
-            && current_foreground_identity() == Some(self.native.identity)
-            && native_window_is_valid(target) && activate_native_window(target).is_ok()
-            && self.current() && self.reveal.target.is_current()
+        complete_keyboard_handoff(
+            || self.current() && native_window_is_valid(self.native)
+                && current_foreground_identity() == Some(self.native.identity)
+                && native_window_is_valid(target),
+            || activate_native_window(target).is_ok(),
+            || acknowledge_keyboard_target(target),
+            || self.current(),
+            || self.reveal.target.is_current(),
+        )
     }
 }
 
@@ -730,7 +781,7 @@ fn progress_banner(snapshot: &RuntimeSnapshot, name: &str) -> String {
 
 pub(super) fn step_status(snapshot: &RuntimeSnapshot, macro_id: u64, id: u64) -> &'static str {
     use multi_launcher::mkmacro::runtime::{RuntimePauseReason, StepState};
-    match snapshot.steps.get(&id) {
+    match snapshot.macro_steps.get(&multi_launcher::mkmacro::MacroStepKey::new(macro_id, id)) {
         Some(StepState::Pending) if snapshot.state == RuntimeState::Paused
             && matches!(snapshot.pause_reason, Some(RuntimePauseReason::Breakpoint { step_id, frame })
                 if step_id == id && frame.macro_id == macro_id && snapshot.active_frame() == Some(frame)) => "Paused",
@@ -800,6 +851,11 @@ impl Owner {
     pub(super) fn status(&self) -> Option<&str> {
         self.status.as_deref()
     }
+
+    pub(super) fn editor_status(&self, has_notice: bool) -> Option<&str> {
+        // Preflight may refuse a new run before it reaches the playback owner.
+        self.status().filter(|_| !has_notice || self.active.is_some())
+    }
     pub(super) fn snapshot(&self) -> Option<Arc<RuntimeSnapshot>> {
         self.lifetime.get().map(|pair| pair.playback().snapshot())
     }
@@ -813,12 +869,19 @@ impl Owner {
 
     pub(super) fn start(&mut self, prepared: PreparedExplicitRun, keyboard: Option<KeyboardRun>) -> anyhow::Result<u64> {
         anyhow::ensure!(self.active.is_none(), "A macro is already running.");
+        self.status = None;
         let pair = self
             .lifetime
             .get()
             .ok_or_else(|| anyhow::anyhow!("The macro runtime is unavailable."))?;
         let target = keyboard.as_ref().map(|run| run.reveal.target);
-        let admitted = pair.playback().start_explicit(prepared, target, move || keyboard.as_ref().is_none_or(KeyboardRun::current))?;
+        let admitted = match pair.playback().start_explicit(prepared, target, move || keyboard.as_ref().is_none_or(KeyboardRun::current)) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                return Err(error.into());
+            }
+        };
         let id = admitted.id();
         self.active = Some(admitted);
         self.named_run = None;
@@ -1877,6 +1940,22 @@ mod marker_preflight_tests {
         assert!(radial_keyboard_reveal(7, None).is_err());
     }
 
+    #[::core::prelude::v1::test]
+    fn mkmacro_keyboard_handoff_stops_at_each_failed_boundary() {
+        for failure in (0..5).map(Some).chain([None]) {
+            let visited = std::cell::RefCell::new(Vec::new());
+            let stage = |index| {
+                visited.borrow_mut().push(index);
+                failure != Some(index)
+            };
+            let handed_back = complete_keyboard_handoff(
+                || stage(0), || stage(1), || stage(2), || stage(3), || stage(4),
+            );
+            assert_eq!(handed_back, failure.is_none());
+            assert_eq!(*visited.borrow(), (0..=failure.unwrap_or(4)).collect::<Vec<_>>());
+        }
+    }
+
     fn step(id: u64, action: MkAction) -> MkStep {
         MkStep {
             id,
@@ -1888,6 +1967,37 @@ mod marker_preflight_tests {
             on_error: Default::default(),
             action,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_run_admission_replaces_previous_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut document = MkMacroDocument::default();
+        let id = add_macro(&mut document).unwrap();
+        document.macros[0].steps.push(step(1, MkAction::Delay(Default::default())));
+        std::fs::write(directory.path().join(multi_launcher::mkmacro::MKMACROS_FILE),
+            serde_json::to_vec(&document).unwrap()).unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let prepared = PreparedExplicitRun::compile(&store.authoring_baseline().unwrap(), id).unwrap();
+        let mut owner = Owner::new(Lifetime::default());
+        owner.status = Some("Macro completed.".into());
+        assert_eq!(owner.editor_status(false), Some("Macro completed."));
+        assert_eq!(owner.editor_status(true), None);
+        assert!(owner.start(prepared, None).is_err());
+        assert_ne!(owner.status(), Some("Macro completed."));
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn frontend_backend_admits_only_bound_checked_query_consumer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let store = Arc::new(store);
+        let lifetime = Lifetime::default();
+        assert!(!frontend_backends(&lifetime, store.clone()).launcher.supports_checked_queries());
+        let (wake, _receiver) = std::sync::mpsc::channel();
+        lifetime.bind_wake(wake);
+        assert!(frontend_backends(&lifetime, store).launcher.supports_checked_queries());
     }
 
     #[::core::prelude::v1::test]
@@ -2147,13 +2257,22 @@ mod marker_preflight_tests {
 
     #[::core::prelude::v1::test]
     fn mkmacro_paused_feedback_requires_exact_pending_breakpoint_frame() {
-        use multi_launcher::mkmacro::{ExecutionFrameContext, ExecutionFrameSnapshot,
+        use multi_launcher::mkmacro::{ExecutionFrameContext, ExecutionFrameSnapshot, MacroStepKey,
             runtime::{RuntimePauseReason, StepState}};
         let frame = ExecutionFrameContext::root(7);
+        let child = ExecutionFrameContext { frame_id: 2, macro_id: 8, caller_step_id: Some(19), depth: 2 };
         let mut snapshot = RuntimeSnapshot {
             state: RuntimeState::Paused, completed_steps: 1, total_steps: 3,
+            macro_id: Some(7),
             pause_reason: Some(RuntimePauseReason::Breakpoint { step_id: 19, frame }),
             steps: Arc::new([(19, StepState::Pending), (20, StepState::Pending), (21, StepState::Skipped)].into()),
+            macro_steps: Arc::new([
+                (MacroStepKey::new(7, 19), StepState::Pending),
+                (MacroStepKey::new(7, 20), StepState::Pending),
+                (MacroStepKey::new(7, 21), StepState::Skipped),
+                (MacroStepKey::new(8, 19), StepState::Success),
+                (MacroStepKey::new(8, 20), StepState::Pending),
+            ].into()),
             ..Default::default()
         };
         assert_eq!(progress_banner(&snapshot, "Demo"), "Paused: Demo — step 2/3");
@@ -2164,9 +2283,17 @@ mod marker_preflight_tests {
         assert_eq!(step_status(&snapshot, 7, 19), "Paused");
         assert_eq!(step_status(&snapshot, 7, 20), "Pending");
         assert_eq!(step_status(&snapshot, 7, 21), "–");
-        assert_eq!(step_status(&snapshot, 8, 19), "Pending");
+        assert_eq!(step_status(&snapshot, 8, 19), "✓");
+        assert_eq!(step_status(&snapshot, 8, 21), "");
+        snapshot.call_stack = Arc::new(vec![
+            ExecutionFrameSnapshot { context: frame, macro_name: "Demo".into(), active_step_id: Some(19) },
+            ExecutionFrameSnapshot { context: child, macro_name: "Child".into(), active_step_id: Some(20) },
+        ]);
+        snapshot.pause_reason = Some(RuntimePauseReason::Breakpoint { step_id: 20, frame: child });
+        assert_eq!(step_status(&snapshot, 8, 20), "Paused");
+        assert_eq!(step_status(&snapshot, 7, 20), "Pending");
         snapshot.pause_reason = Some(RuntimePauseReason::User);
-        assert_eq!(step_status(&snapshot, 7, 19), "Pending");
+        assert_eq!(step_status(&snapshot, 8, 20), "Pending");
         snapshot.state = RuntimeState::Running;
         assert_eq!(progress_banner(&snapshot, "Demo"), "Running: Demo — step 2/3");
     }

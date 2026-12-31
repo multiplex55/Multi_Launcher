@@ -645,6 +645,7 @@ mod tests {
             .collect();
         let comment = app.new(|cx| TextareaState::new(window, cx));
         Editor {
+            related: Default::default(),
             binding_context: None,
             catalog_source: None,
             payload,
