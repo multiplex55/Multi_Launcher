@@ -1,7 +1,14 @@
 //! Disposable native windows for launcher acceptance tests.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-const USAGE: &str = "multi_launcher_test_fixture [--cwd-witness] [--input-witness] [--editable-witness | --editable-key-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]\nmulti_launcher_test_fixture --launcher-level PID";
+const USAGE: &str = "multi_launcher_test_fixture [--cwd-witness] [--input-witness] [--editable-witness | --editable-key-witness | --editable-pointer-witness] --window TITLE X Y WIDTH HEIGHT [--window TITLE X Y WIDTH HEIGHT ...]\nmulti_launcher_test_fixture --launcher-level PID";
+
+#[cfg(any(windows, test))]
+fn pointer_witness_text() -> String {
+    (1..=80)
+        .map(|line| format!("Synthetic pointer witness line {line:02}\r\n"))
+        .collect()
+}
 
 #[cfg(any(windows, test))]
 fn level_pid<'a>(mut args: impl Iterator<Item = &'a str>) -> anyhow::Result<u32> {
@@ -17,7 +24,15 @@ fn level_pid<'a>(mut args: impl Iterator<Item = &'a str>) -> anyhow::Result<u32>
 
 #[cfg(test)]
 mod tests {
-    use super::level_pid;
+    use super::{level_pid, pointer_witness_text};
+
+    #[test]
+    fn pointer_witness_has_scrollable_synthetic_lines() {
+        let text = pointer_witness_text();
+        assert!(text.starts_with("Synthetic pointer witness line 01\r\n"));
+        assert!(text.ends_with("Synthetic pointer witness line 80\r\n"));
+        assert_eq!(text.split_inclusive("\r\n").count(), 80);
+    }
 
     #[test]
     fn launcher_level_requires_one_positive_decimal_pid() {
@@ -53,6 +68,7 @@ fn main() -> anyhow::Result<()> {
     let mut input_witness = false;
     let mut editable_witness = false;
     let mut editable_key_witness = false;
+    let mut editable_pointer_witness = false;
     while let Some(flag) = args.next() {
         if flag == "--cwd-witness" {
             ensure!(!cwd_witness, "Specify --cwd-witness only once");
@@ -75,6 +91,14 @@ fn main() -> anyhow::Result<()> {
                 "Specify --editable-key-witness only once"
             );
             editable_key_witness = true;
+            continue;
+        }
+        if flag == "--editable-pointer-witness" {
+            ensure!(
+                !editable_pointer_witness,
+                "Specify --editable-pointer-witness only once"
+            );
+            editable_pointer_witness = true;
             continue;
         }
         ensure!(flag == "--window", "{USAGE}");
@@ -100,6 +124,7 @@ fn main() -> anyhow::Result<()> {
             input_witness: false,
             editable_witness: false,
             editable_key_witness: false,
+            editable_pointer_witness: false,
         });
     }
     ensure!(!windows.is_empty(), "{USAGE}");
@@ -111,11 +136,12 @@ fn main() -> anyhow::Result<()> {
             window.title.push_str(path);
         }
     }
-    if input_witness || editable_witness || editable_key_witness {
+    if input_witness || editable_witness || editable_key_witness || editable_pointer_witness {
         for window in &mut windows {
             window.input_witness = true;
-            window.editable_witness = editable_witness || editable_key_witness;
+            window.editable_witness = editable_witness || editable_key_witness || editable_pointer_witness;
             window.editable_key_witness = editable_key_witness;
+            window.editable_pointer_witness = editable_pointer_witness;
         }
     }
     native::run(windows)
@@ -343,15 +369,19 @@ mod native {
                 SetTextColor, TRANSPARENT, TextOutW,
             },
             System::LibraryLoader::GetModuleHandleW,
-            UI::Input::KeyboardAndMouse::SetFocus,
+            UI::{
+                Controls::{EM_GETFIRSTVISIBLELINE, EM_GETSEL, EM_SETSEL},
+                Input::KeyboardAndMouse::SetFocus,
+            },
             UI::WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_LEFT,
-                GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW,
-                ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_DESTROY,
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+                ES_LEFT, ES_MULTILINE, GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage,
+                RegisterClassW, SB_TOP, SW_SHOW, SendMessageW, ShowWindow, TranslateMessage,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_DESTROY,
                 WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
                 WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SYSCHAR,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW,
-                WS_TABSTOP, WS_VISIBLE,
+                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_VSCROLL, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW,
+                WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
             },
         },
         core::{Error, PCWSTR, w},
@@ -376,6 +406,14 @@ mod native {
         hwnd: HWND,
         observe_keys: bool,
         keys: KeyWitness,
+        pointer: Option<PointerWitness>,
+    }
+
+    #[derive(Default)]
+    struct PointerWitness {
+        left_downs: u64,
+        left_ups: u64,
+        wheels: u64,
     }
 
     #[derive(Default)]
@@ -396,6 +434,7 @@ mod native {
         pub input_witness: bool,
         pub editable_witness: bool,
         pub editable_key_witness: bool,
+        pub editable_pointer_witness: bool,
     }
 
     fn draw_text(dc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str) {
@@ -480,6 +519,37 @@ mod native {
                 16,
                 198,
                 &format!("Last Edit key: {last_key}; logically held: {is_held}"),
+            );
+        }
+        let pointer = EDIT_WITNESSES.with(|edits| {
+            edits.borrow().get(&(hwnd.0 as isize)).and_then(|edit| {
+                edit.pointer.as_ref().map(|pointer| {
+                    (edit.hwnd, pointer.left_downs, pointer.left_ups, pointer.wheels)
+                })
+            })
+        });
+        if let Some((edit, downs, ups, wheels)) = pointer {
+            let (mut start, mut end) = (0u32, 0u32);
+            let first_visible = unsafe {
+                SendMessageW(
+                    edit,
+                    EM_GETSEL,
+                    WPARAM(&mut start as *mut _ as usize),
+                    LPARAM(&mut end as *mut _ as isize),
+                );
+                SendMessageW(edit, EM_GETFIRSTVISIBLELINE, WPARAM(0), LPARAM(0)).0
+            };
+            draw_text(
+                dc,
+                16,
+                258,
+                &format!("Edit pointer: {downs} left down, {ups} left up, {wheels} wheel"),
+            );
+            draw_text(
+                dc,
+                16,
+                282,
+                &format!("Edit selection: {start}..{end}, first visible line: {first_visible}"),
             );
         }
         let _ = unsafe { windows::Win32::Graphics::Gdi::EndPaint(hwnd, &paint) };
@@ -604,6 +674,24 @@ mod native {
         })
     }
 
+    fn observe_edit_pointer(message: &MSG) -> Option<HWND> {
+        if !matches!(message.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL) {
+            return None;
+        }
+        EDIT_WITNESSES.with(|edits| {
+            let mut edits = edits.borrow_mut();
+            let (root, edit) = edits.iter_mut().find(|(_, edit)| edit.hwnd == message.hwnd)?;
+            let pointer = edit.pointer.as_mut()?;
+            match message.message {
+                WM_LBUTTONDOWN => pointer.left_downs = pointer.left_downs.saturating_add(1),
+                WM_LBUTTONUP => pointer.left_ups = pointer.left_ups.saturating_add(1),
+                WM_MOUSEWHEEL => pointer.wheels = pointer.wheels.saturating_add(1),
+                _ => return None,
+            }
+            Some(HWND(*root as *mut _))
+        })
+    }
+
     pub(super) fn run(windows: Vec<WindowSpec>) -> anyhow::Result<()> {
         let class_name = w!("MultiLauncherTestFixture");
         // All class and window calls stay on this thread. Win32 copies each
@@ -651,24 +739,41 @@ mod native {
                     });
                 }
                 if spec.editable_witness {
+                    let pointer_text: Vec<u16> = if spec.editable_pointer_witness {
+                        super::pointer_witness_text()
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect()
+                    } else {
+                        vec![0]
+                    };
+                    let edit_style = if spec.editable_pointer_witness {
+                        WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_LEFT) as u32) | WS_VSCROLL
+                    } else {
+                        WINDOW_STYLE((ES_AUTOHSCROLL | ES_LEFT) as u32)
+                    };
                     let edit = CreateWindowExW(
                         WINDOW_EX_STYLE::default(),
                         w!("EDIT"),
-                        w!(""),
-                        WS_CHILD
-                            | WS_VISIBLE
-                            | WS_TABSTOP
-                            | WS_BORDER
-                            | WINDOW_STYLE((ES_AUTOHSCROLL | ES_LEFT) as u32),
+                        PCWSTR(pointer_text.as_ptr()),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | edit_style,
                         16,
                         132,
                         spec.width.saturating_sub(40).max(160),
-                        28,
+                        if spec.editable_pointer_witness {
+                            116
+                        } else {
+                            28
+                        },
                         hwnd,
                         None,
                         instance,
                         None,
                     )?;
+                    if spec.editable_pointer_witness {
+                        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(0));
+                        SendMessageW(edit, WM_VSCROLL, WPARAM(SB_TOP.0 as usize), LPARAM(0));
+                    }
                     EDIT_WITNESSES.with(|edits| {
                         edits.borrow_mut().insert(
                             hwnd.0 as isize,
@@ -676,6 +781,7 @@ mod native {
                                 hwnd: edit,
                                 observe_keys: spec.editable_key_witness,
                                 keys: KeyWitness::default(),
+                                pointer: spec.editable_pointer_witness.then(PointerWitness::default),
                             },
                         );
                     });
@@ -689,9 +795,13 @@ mod native {
                     -1 => return Err(Error::from_win32().into()),
                     0 => return Ok(()),
                     _ => {
+                        let pointer_root = observe_edit_pointer(&message);
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
                         if let Some(root) = observe_edit_key(&message) {
+                            let _ = InvalidateRect(root, None, BOOL(1));
+                        }
+                        if let Some(root) = pointer_root {
                             let _ = InvalidateRect(root, None, BOOL(1));
                         }
                     }

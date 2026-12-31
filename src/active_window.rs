@@ -54,10 +54,46 @@ impl ExternalKeyboardTarget {
         #[cfg(windows)]
         {
             PhysicalPointerRegion::new(x, y, width, height)
-                .is_some_and(|region| pointer_region_allowed(*self, region))
+                .is_some_and(|region| pointer_region_allowed(*self, region, None))
         }
         #[cfg(not(windows))]
         { let _ = (x, y, width, height); false }
+    }
+
+    /// Check a single vertical wheel notch at a physical screen point. Positive
+    /// deltas scroll up and negative deltas scroll down.
+    pub fn allows_pointer_scroll_at(&self, x: i32, y: i32, delta: i32) -> bool {
+        #[cfg(windows)]
+        {
+            let Some(direction) = VerticalScrollDirection::from_delta(delta) else { return false; };
+            PhysicalPointerRegion::new(x, y, 1, 1)
+                .is_some_and(|region| pointer_region_allowed(*self, region, Some(direction)))
+        }
+        #[cfg(not(windows))]
+        { let _ = (x, y, delta); false }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerticalScrollDirection {
+    Up,
+    Down,
+}
+
+#[cfg(any(windows, test))]
+impl VerticalScrollDirection {
+    fn from_delta(delta: i32) -> Option<Self> {
+        // A checked scroll sends exactly one Windows wheel notch.
+        match delta { 120 => Some(Self::Up), -120 => Some(Self::Down), _ => None }
+    }
+
+    fn allows_position(self, min: i32, max: i32, page: u32, position: i32) -> bool {
+        let min = i64::from(min);
+        let last = i64::from(max) - i64::from(page.saturating_sub(1));
+        let position = i64::from(position);
+        if last <= min || position < min || position > last { return false; }
+        match self { Self::Up => position > min, Self::Down => position < last }
     }
 }
 
@@ -126,7 +162,11 @@ fn confirm_pointer_region(
 }
 
 #[cfg(windows)]
-fn pointer_region_allowed(target: ExternalKeyboardTarget, region: PhysicalPointerRegion) -> bool {
+fn pointer_region_allowed(
+    target: ExternalKeyboardTarget,
+    region: PhysicalPointerRegion,
+    scroll: Option<VerticalScrollDirection>,
+) -> bool {
     use windows::Win32::{
         Foundation::POINT,
         UI::{
@@ -150,7 +190,9 @@ fn pointer_region_allowed(target: ExternalKeyboardTarget, region: PhysicalPointe
     let _dpi = PhysicalDpi(previous);
     let observe = || observe_keyboard_target(target.hwnd, target.process, target.thread);
     let current = observe();
-    if current != Some(target) || !pointer_interaction_idle(target) { return false; }
+    if current != Some(target) || !pointer_interaction_idle(target)
+        || scroll.is_some_and(|direction| !vertical_scroll_available(target, direction))
+    { return false; }
     let bounds = physical_client_bounds(target.focus);
     // WindowFromPoint is checked for every pixel, including the interior, without
     // repeating the blocking Edit password/focus query for each point.
@@ -162,8 +204,42 @@ fn pointer_region_allowed(target: ExternalKeyboardTarget, region: PhysicalPointe
     // The target may have moved or lost focus while the region was inspected.
     confirm_pointer_region(target, region, || {
         observe() == Some(target) && physical_client_bounds(target.focus) == bounds
+            && scroll.is_none_or(|direction| vertical_scroll_available(target, direction))
             && pointer_interaction_idle(target)
     }, |x, y| unsafe { WindowFromPoint(POINT { x, y }) }.0 as usize)
+}
+
+#[cfg(windows)]
+fn vertical_scroll_available(target: ExternalKeyboardTarget, direction: VerticalScrollDirection) -> bool {
+    use windows::Win32::{
+        Foundation::{ERROR_SUCCESS, GetLastError, HWND, SetLastError},
+        UI::{
+            Controls::{STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN, STATE_SYSTEM_UNAVAILABLE},
+            WindowsAndMessaging::{
+                ES_MULTILINE, GWL_STYLE, GetScrollBarInfo, GetScrollInfo, GetWindowLongPtrW,
+                OBJID_VSCROLL, SB_VERT, SCROLLBARINFO, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, WS_VSCROLL,
+            },
+        },
+    };
+    let focus = HWND(target.focus as *mut _);
+    // SAFETY: these read-only queries use the checked Edit HWND and live local buffers.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let style = unsafe { GetWindowLongPtrW(focus, GWL_STYLE) };
+    if (style == 0 && unsafe { GetLastError() } != ERROR_SUCCESS)
+        || style as u32 & ES_MULTILINE as u32 == 0 || style as u32 & WS_VSCROLL.0 == 0
+    { return false; }
+    let mut bar = SCROLLBARINFO { cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32, ..Default::default() };
+    if unsafe { GetScrollBarInfo(focus, OBJID_VSCROLL, &mut bar) }.is_err() { return false; }
+    let unavailable = STATE_SYSTEM_UNAVAILABLE.0 | STATE_SYSTEM_INVISIBLE.0 | STATE_SYSTEM_OFFSCREEN.0;
+    let arrow = match direction { VerticalScrollDirection::Up => 1, VerticalScrollDirection::Down => 5 };
+    if bar.rgstate[0] & unavailable != 0 || bar.rgstate[arrow] & unavailable != 0 { return false; }
+    let mut info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        ..Default::default()
+    };
+    if unsafe { GetScrollInfo(focus, SB_VERT, &mut info) }.is_err() { return false; }
+    direction.allows_position(info.nMin, info.nMax, info.nPage, info.nPos)
 }
 
 #[cfg(windows)]
@@ -536,6 +612,28 @@ mod tests {
         assert!(!confirm_pointer_region(target, point, || false, |_, _| {
             panic!("a failed target check must prevent the final hit test")
         }));
+    }
+
+    #[test]
+    fn pointer_scroll_accepts_only_a_notch_with_room_in_that_direction() {
+        use VerticalScrollDirection::{Down, Up};
+        assert_eq!(VerticalScrollDirection::from_delta(120), Some(Up));
+        assert_eq!(VerticalScrollDirection::from_delta(-120), Some(Down));
+        for delta in [0, 1, -1, 60, -60, 240, -240, i32::MIN, i32::MAX] {
+            assert_eq!(VerticalScrollDirection::from_delta(delta), None);
+        }
+        // Page size 11 makes 90 the last legal position in a 0..=100 range.
+        assert!(!Up.allows_position(0, 100, 11, 0));
+        assert!(Down.allows_position(0, 100, 11, 0));
+        assert!(Up.allows_position(0, 100, 11, 90));
+        assert!(!Down.allows_position(0, 100, 11, 90));
+        assert!(Up.allows_position(0, 100, 11, 45));
+        assert!(Down.allows_position(0, 100, 11, 45));
+        assert!(!Up.allows_position(0, 100, 11, -1));
+        assert!(!Down.allows_position(0, 100, 11, 91));
+        assert!(!Down.allows_position(0, 0, 0, 0));
+        assert!(!Down.allows_position(0, 100, u32::MAX, 0));
+        assert!(Down.allows_position(i32::MIN, i32::MAX, 0, i32::MIN));
     }
 
     struct FakeBackend {

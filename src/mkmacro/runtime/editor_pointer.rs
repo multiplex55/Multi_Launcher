@@ -2,14 +2,14 @@
 use crate::mkmacro::{
     DiagnosticKind, ExecResult, ExecutionDiagnostic, MkAction, MkCompiledProgram,
     MkCoordinateTarget, MkErrorPolicy, MkImageNotFoundPolicy, MkInvocation, MkMacro,
-    MkMacroDocument, MkMouseButton, MkOcrMatchMode, MkPoint, MkStep, MkWaitOptions,
-    RuntimeVariables, ScreenBackend, ScreenRect, SearchRegion,
+    MkMacroDocument, MkMouseButton, MkMouseScrollAxis, MkOcrMatchMode, MkPoint, MkStep,
+    MkWaitOptions, RuntimeVariables, ScreenBackend, ScreenRect, SearchRegion,
 };
 use std::sync::Arc;
 mod visual;
 
 /// A visual result expires on any pause, even when playback has resumed.
-pub(super) fn visual_current(
+pub(super) fn uninterrupted_current(
     current: crate::mkmacro::input::KeyboardRunGuard,
     control: Arc<super::RunControl>,
 ) -> crate::mkmacro::input::KeyboardRunGuard {
@@ -50,16 +50,21 @@ fn invalid(message: &str) -> ExecutionDiagnostic {
     ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message)
 }
 
-fn check_step(step: &MkStep) -> ExecResult {
+fn check_step_metadata(step: &MkStep) -> ExecResult {
     if !step.enabled
         || step.repeat != 1
         || step.delay_after_ms != 0
         || !matches!(step.on_error, MkErrorPolicy::Stop)
     {
         return Err(invalid(
-            "Pointer runs require one enabled, unrepeated step with Stop on error.",
+            "Each pointer step must be enabled, unrepeated, untimed, and use Stop on error.",
         ));
     }
+    Ok(())
+}
+
+fn check_step(step: &MkStep) -> ExecResult {
+    check_step_metadata(step)?;
     match &step.action {
         MkAction::MouseMove(p)
             if p.duration_ms == 0 && matches!(p.target, MkCoordinateTarget::Screen { .. }) =>
@@ -103,6 +108,81 @@ fn check_step(step: &MkStep) -> ExecResult {
     }
 }
 
+fn instant_screen_move(step: &MkStep) -> bool {
+    matches!(&step.action, MkAction::MouseMove(p)
+        if p.duration_ms == 0 && matches!(p.target, MkCoordinateTarget::Screen { .. }))
+}
+
+fn bounded_drag(step: &MkStep) -> bool {
+    let MkAction::MouseDrag(p) = &step.action else {
+        return false;
+    };
+    let (MkCoordinateTarget::Screen { point: from }, MkCoordinateTarget::Screen { point: to }) =
+        (&p.from, &p.to)
+    else {
+        return false;
+    };
+    if p.duration_ms != 0
+        || p.button != MkMouseButton::Left
+        || from == to
+        || from.x.max(to.x) == i32::MAX
+        || from.y.max(to.y) == i32::MAX
+    {
+        return false;
+    }
+    let (Some(width), Some(height)) = (
+        from.x.abs_diff(to.x).checked_add(1),
+        from.y.abs_diff(to.y).checked_add(1),
+    ) else {
+        return false;
+    };
+    u64::from(width) * u64::from(height) <= 16_384
+}
+
+/// Classify the complete source or compiled sequence. Multi-step forms are
+/// admitted only as a unit so no standalone button or wheel action can run.
+pub(super) fn pointer_mode(steps: &[MkStep]) -> ExecResult<crate::mkmacro::input::PointerMode> {
+    use crate::mkmacro::input::PointerMode;
+    for step in steps {
+        check_step_metadata(step)?;
+    }
+    match steps {
+        [step] if bounded_drag(step) => Ok(PointerMode::Drag),
+        [step] if matches!(step.action, MkAction::MouseDrag(_)) => Err(invalid(
+            "Use an instant left drag between distinct Screen points in a rectangle of at most 16,384 pixels.",
+        )),
+        [step] if matches!(step.action, MkAction::MouseDown(_) | MkAction::MouseUp(_)) => Err(
+            invalid("Start with an instant Screen move, then add Left Down and Left Up together."),
+        ),
+        [step] if matches!(step.action, MkAction::MouseScroll { .. }) => Err(invalid(
+            "Start with an instant Screen move, then add one vertical wheel step (+120 or -120).",
+        )),
+        [step] => check_step(step).map(|_| PointerMode::Standard),
+        [move_step, down, up]
+            if instant_screen_move(move_step)
+                && matches!(down.action, MkAction::MouseDown(MkMouseButton::Left))
+                && matches!(up.action, MkAction::MouseUp(MkMouseButton::Left)) =>
+        {
+            Ok(PointerMode::Tap)
+        }
+        [move_step, scroll]
+            if instant_screen_move(move_step)
+                && matches!(
+                    scroll.action,
+                    MkAction::MouseScroll {
+                        axis: MkMouseScrollAxis::Vertical,
+                        i32_delta: 120 | -120
+                    }
+                ) =>
+        {
+            Ok(PointerMode::Scroll)
+        }
+        _ => Err(invalid(
+            "Pointer runs require one supported action, an instant move followed by a left down/up pair, or an instant move followed by one vertical wheel step.",
+        )),
+    }
+}
+
 pub(super) fn check(document: &MkMacroDocument, id: u64) -> ExecResult {
     let mut matching = document.macros.iter().filter(|item| item.id == id);
     let Some(root) = matching.next().filter(|item| item.enabled) else {
@@ -111,7 +191,6 @@ pub(super) fn check(document: &MkMacroDocument, id: u64) -> ExecResult {
     if matching.next().is_some()
         || !root.signature.parameters.is_empty()
         || !root.signature.outputs.is_empty()
-        || root.steps.len() != 1
         || root.playback.random_offset_px != 0
         || root.playback.random_delay_ms != 0
     {
@@ -119,7 +198,7 @@ pub(super) fn check(document: &MkMacroDocument, id: u64) -> ExecResult {
             "Pointer runs require one unambiguous whole macro without parameters, outputs, or random playback.",
         ));
     }
-    check_step(&root.steps[0])
+    pointer_mode(&root.steps).map(|_| ())
 }
 
 pub(super) fn compile(
@@ -137,10 +216,20 @@ pub(super) fn compile(
     let plan = program
         .plan(id)
         .ok_or_else(|| invalid("The selected macro plan is missing."))?;
-    if plan.instructions.len() != 1 {
-        return Err(invalid("The pointer plan must contain exactly one step."));
+    let compiled: Vec<_> = plan
+        .instructions
+        .iter()
+        .map(|row| row.step.as_ref().clone())
+        .collect();
+    let source_mode = pointer_mode(&root.steps)?;
+    let compiled_mode = pointer_mode(&compiled)?;
+    if std::mem::discriminant(&source_mode) != std::mem::discriminant(&compiled_mode)
+        || compiled != root.steps
+    {
+        return Err(invalid(
+            "The compiled pointer plan differs from the reviewed steps.",
+        ));
     }
-    check_step(&plan.instructions[0].step)?;
     Ok((root.clone(), program))
 }
 
@@ -255,19 +344,22 @@ mod tests {
         let clock = Arc::new(TestClock(0.into()));
         let control = Arc::new(super::super::RunControl::default());
         control.reset_with_clock(clock.clone());
-        let current = visual_current(Arc::new(|| true), control.clone());
+        let current = uninterrupted_current(Arc::new(|| true), control.clone());
         assert!(current());
         control.pause();
         clock.0.store(10, Ordering::SeqCst);
         assert!(!current());
         control.resume();
         assert!(!current());
-        let renewed = visual_current(Arc::new(|| true), control.clone());
+        let renewed = uninterrupted_current(Arc::new(|| true), control.clone());
         assert!(renewed());
         control.pause();
         control.resume();
-        assert!(!renewed(), "a zero-duration pause still invalidates the match");
-        let renewed = visual_current(Arc::new(|| true), control.clone());
+        assert!(
+            !renewed(),
+            "a zero-duration pause still invalidates the match"
+        );
+        let renewed = uninterrupted_current(Arc::new(|| true), control.clone());
         assert!(renewed());
         control.stop();
         assert!(!renewed());
@@ -350,7 +442,7 @@ mod tests {
                 from: screen.clone(),
                 to: screen,
                 button: MkMouseButton::Left,
-                duration_ms: 0,
+                duration_ms: 1,
             }),
             MkAction::MouseDown(MkMouseButton::Left),
         ];
@@ -368,6 +460,120 @@ mod tests {
         assert!(check(&doc, 1).is_err());
         doc.macros[0].steps[0].on_error = MkErrorPolicy::Stop;
         doc.macros[0].steps[0].enabled = false;
+        assert!(check(&doc, 1).is_err());
+    }
+
+    #[test]
+    fn admits_only_complete_pointer_sequences() {
+        use crate::mkmacro::input::PointerMode;
+        let target = MkCoordinateTarget::Screen {
+            point: MkPoint { x: 4, y: 5 },
+        };
+        let movement = MkAction::MouseMove(MkMouseMovePayload {
+            target: target.clone(),
+            duration_ms: 0,
+        });
+        let down = MkAction::MouseDown(MkMouseButton::Left);
+        let up = MkAction::MouseUp(MkMouseButton::Left);
+        let wheel = MkAction::MouseScroll {
+            axis: MkMouseScrollAxis::Vertical,
+            i32_delta: -120,
+        };
+        let drag = MkAction::MouseDrag(MkMouseDragPayload {
+            from: target.clone(),
+            to: MkCoordinateTarget::Screen {
+                point: MkPoint { x: 6, y: 5 },
+            },
+            button: MkMouseButton::Left,
+            duration_ms: 0,
+        });
+        let sequence = |actions: Vec<MkAction>| {
+            let mut doc = document(click());
+            let template = doc.macros[0].steps[0].clone();
+            doc.macros[0].steps = actions
+                .into_iter()
+                .enumerate()
+                .map(|(index, action)| {
+                    let mut step = template.clone();
+                    step.id = index as u64 + 1;
+                    step.action = action;
+                    step
+                })
+                .collect();
+            doc
+        };
+        let mut stationary = drag.clone();
+        if let MkAction::MouseDrag(payload) = &mut stationary {
+            payload.to = target.clone();
+        }
+        for (action, hint) in [
+            (stationary, "distinct Screen points"),
+            (down.clone(), "Left Down and Left Up"),
+            (up.clone(), "Left Down and Left Up"),
+            (wheel.clone(), "vertical wheel step"),
+        ] {
+            let doc = sequence(vec![action]);
+            let error = check(&doc, 1).unwrap_err();
+            assert!(error.message.contains(hint));
+        }
+        let doc = sequence(vec![drag]);
+        assert!(matches!(
+            pointer_mode(&doc.macros[0].steps),
+            Ok(PointerMode::Drag)
+        ));
+        assert!(compile(&doc, 1).is_ok());
+        let doc = sequence(vec![movement.clone(), down.clone(), up.clone()]);
+        assert!(matches!(
+            pointer_mode(&doc.macros[0].steps),
+            Ok(PointerMode::Tap)
+        ));
+        assert!(compile(&doc, 1).is_ok());
+        let doc = sequence(vec![movement.clone(), wheel.clone()]);
+        assert!(matches!(
+            pointer_mode(&doc.macros[0].steps),
+            Ok(PointerMode::Scroll)
+        ));
+        assert!(compile(&doc, 1).is_ok());
+        for actions in [
+            vec![MkAction::MouseDrag(MkMouseDragPayload {
+                from: target.clone(),
+                to: target.clone(),
+                button: MkMouseButton::Left,
+                duration_ms: 0,
+            })],
+            vec![MkAction::MouseDrag(MkMouseDragPayload {
+                from: target.clone(),
+                to: MkCoordinateTarget::Screen {
+                    point: MkPoint { x: 200, y: 200 },
+                },
+                button: MkMouseButton::Left,
+                duration_ms: 0,
+            })],
+            vec![down.clone()],
+            vec![up.clone()],
+            vec![wheel.clone()],
+            vec![movement.clone(), down.clone()],
+            vec![movement.clone(), up, down],
+            vec![
+                movement.clone(),
+                MkAction::MouseScroll {
+                    axis: MkMouseScrollAxis::Horizontal,
+                    i32_delta: 120,
+                },
+            ],
+            vec![
+                movement.clone(),
+                MkAction::MouseScroll {
+                    axis: MkMouseScrollAxis::Vertical,
+                    i32_delta: 1,
+                },
+            ],
+            vec![movement.clone(), wheel, movement],
+        ] {
+            assert!(check(&sequence(actions), 1).is_err());
+        }
+        let mut doc = sequence(vec![click()]);
+        doc.macros[0].steps[0].delay_after_ms = 1;
         assert!(check(&doc, 1).is_err());
     }
 
@@ -449,7 +655,7 @@ mod tests {
                 .err()
                 .expect("only a macro editor run can request pointer input");
             assert_eq!(error.kind, DiagnosticKind::InvalidPlan);
-            assert!(error.message.contains("Pointer authority"));
+            assert!(error.message.contains("Input authority"));
         }
     }
 }

@@ -261,6 +261,17 @@ pub trait InputBackend: Send + Sync {
     fn paired_mouse_click(&self, _point: MkPoint, _button: MkMouseButton) -> Option<ExecResult> {
         None
     }
+    /// Called after positioning at the start. A checked backend can submit
+    /// down, movement and release together without leaving a held button.
+    fn paired_mouse_drag(
+        &self,
+        _from: MkPoint,
+        _to: MkPoint,
+        _button: MkMouseButton,
+        _duration: Duration,
+    ) -> Option<ExecResult> {
+        None
+    }
     fn button_down(&self, button: MkMouseButton) -> ExecResult;
     fn button_up(&self, button: MkMouseButton) -> ExecResult;
     fn move_mouse(&self, point: MkPoint) -> ExecResult;
@@ -1590,6 +1601,11 @@ impl InputCleanupGuard {
         Ok(())
     }
     fn hotkey(&mut self, keys: &[MkKey]) -> ExecResult {
+        if let [key] = keys
+            && let Some(result) = self.backend.paired_key_press(key)
+        {
+            return result;
+        }
         let mut pressed = 0;
         let mut result = Ok(());
         for key in keys {

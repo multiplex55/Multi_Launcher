@@ -727,6 +727,7 @@ enum EditorRunProfile {
     EditorClipboard,
     EditorScreenshot,
     EditorPointer,
+    EditorHotkey,
 }
 
 impl EditorRunProfile {
@@ -734,7 +735,7 @@ impl EditorRunProfile {
         match self {
             Self::Existing(kind) => kind,
             Self::Visual | Self::EditorEffects | Self::EditorClipboard | Self::EditorScreenshot => ExplicitRunKind::NoInput,
-            Self::EditorPointer => ExplicitRunKind::Keyboard,
+            Self::EditorPointer | Self::EditorHotkey => ExplicitRunKind::Keyboard,
         }
     }
 }
@@ -762,6 +763,12 @@ fn editor_run_profile(
                 return Ok(EditorRunProfile::Visual);
             }
             if *subset == MkInvocationSubset::Whole {
+                if !debug && document.macros.iter().find(|item| item.id == id).is_some_and(|item|
+                    item.steps.iter().any(|step| step.enabled && matches!(step.action, MkAction::Hotkey(_))))
+                {
+                    return PreparedExplicitRun::check_editor_hotkey_draft(document, id)
+                        .map(|_| EditorRunProfile::EditorHotkey);
+                }
                 if !debug && document.macros.iter().find(|item| item.id == id).is_some_and(|item|
                     item.steps.iter().any(|step| step.enabled && matches!(step.action,
                         MkAction::MouseMove(_) | MkAction::MouseClick(_) | MkAction::ClickWithinRegion(_)
@@ -828,7 +835,8 @@ fn compile_editor_debug_subset(
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
             baseline, id, true, subset, Default::default(),
         ),
-        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot | EditorRunProfile::EditorPointer => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
+        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot
+        | EditorRunProfile::EditorPointer | EditorRunProfile::EditorHotkey => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
             multi_launcher::mkmacro::DiagnosticKind::InvalidSelection,
             "Effectful actions require a whole-macro editor run.",
         )),
@@ -1876,9 +1884,9 @@ impl Manager {
                 let mut baseline = baseline;
                 let mut saved = false;
                 let result = (|| -> anyhow::Result<PreparedExplicitRun> {
-                    if matches!(profile, EditorRunProfile::EditorPointer) {
+                    if matches!(profile, EditorRunProfile::EditorPointer | EditorRunProfile::EditorHotkey) {
                         anyhow::ensure!(!debug && worker_subset == MkInvocationSubset::Whole,
-                            "Pointer actions require a whole-macro Run from the editor.");
+                            "These input actions require a whole-macro Run from the editor.");
                     }
                     if dirty {
                         let checked_kind = match profile {
@@ -1887,6 +1895,7 @@ impl Manager {
                             EditorRunProfile::EditorClipboard => PreparedExplicitRun::validate_editor_clipboard_draft(&draft, id)?,
                             EditorRunProfile::EditorScreenshot => PreparedExplicitRun::validate_editor_screenshot_draft(&draft, id)?,
                             EditorRunProfile::EditorPointer => PreparedExplicitRun::validate_editor_pointer_draft(&draft, id)?,
+                            EditorRunProfile::EditorHotkey => PreparedExplicitRun::validate_editor_hotkey_draft(&draft, id)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
@@ -1935,6 +1944,11 @@ impl Manager {
                             PreparedExplicitRun::compile_editor_screenshot_with_backend(
                                 &baseline, id, debug, arguments, files,
                             )
+                        }
+                        EditorRunProfile::EditorHotkey => {
+                            anyhow::ensure!(!debug && canonical_subset == MkInvocationSubset::Whole,
+                                "Hotkey actions require a whole-macro Run from the editor.");
+                            PreparedExplicitRun::from_editor_hotkey_saved(&baseline, id)
                         }
                         EditorRunProfile::EditorPointer => {
                             anyhow::ensure!(!debug && canonical_subset == MkInvocationSubset::Whole,
@@ -2451,6 +2465,48 @@ mod marker_preflight_tests {
         document.macros[0].steps.pop();
         document.macros[0].steps[0].enabled = false;
         assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn checked_input_sequences_never_offer_partial_or_debug_playback() {
+        use multi_launcher::mkmacro::{
+            MkCoordinateTarget, MkKey, MkMouseButton, MkMouseDragPayload, MkMouseMovePayload,
+            MkMouseScrollAxis, MkPoint,
+        };
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        let screen = |x| MkCoordinateTarget::Screen { point: MkPoint { x, y: 20 } };
+        let movement = step(1, MkAction::MouseMove(MkMouseMovePayload { target: screen(10), duration_ms: 0 }));
+        let down = step(2, MkAction::MouseDown(MkMouseButton::Left));
+        let up = step(3, MkAction::MouseUp(MkMouseButton::Left));
+        let wheel = step(4, MkAction::MouseScroll { axis: MkMouseScrollAxis::Vertical, i32_delta: -120 });
+        let drag = step(5, MkAction::MouseDrag(MkMouseDragPayload {
+            from: screen(10), to: screen(40), duration_ms: 0, button: MkMouseButton::Left,
+        }));
+        let tap = step(6, MkAction::Hotkey(vec![MkKey::Left]));
+        for steps in [
+            vec![movement.clone(), down.clone(), up.clone()],
+            vec![movement.clone(), wheel.clone()],
+            vec![drag],
+            vec![tap],
+        ] {
+            let selected = steps.iter().map(|step| step.id).collect();
+            document.macros[0].steps = steps;
+            for dirty in [false, true] {
+                let profile = editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, dirty).unwrap();
+                assert_eq!(profile.kind(), ExplicitRunKind::Keyboard);
+                assert!(!editor_debug_supported(&document, id));
+                let subsets = NormalSubsets::checked(&document, id, &selected, dirty);
+                assert!(subsets.selected.is_none() && subsets.from.is_none());
+            }
+        }
+        for steps in [
+            vec![down.clone(), up], vec![movement, down], vec![wheel],
+            vec![step(7, MkAction::Hotkey(vec![MkKey::Control, MkKey::Left]))],
+        ] {
+            document.macros[0].steps = steps;
+            assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+        }
     }
 
     #[::core::prelude::v1::test]

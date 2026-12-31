@@ -25,6 +25,7 @@ mod visual_profile;
 mod editor_effects;
 mod editor_screenshot;
 mod editor_pointer;
+mod editor_hotkey;
 
 /// Publication authority for one explicitly reviewed editor screenshot run.
 pub trait EditorScreenshotFiles: Send + Sync {
@@ -496,6 +497,9 @@ impl PreparedRecordingPreview {
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorInput { Pointer, Hotkey }
+
 /// Frozen, validated whole macro from the editor's acknowledged save.
 pub struct PreparedExplicitRun {
     expected: super::MkMacro,
@@ -505,7 +509,7 @@ pub struct PreparedExplicitRun {
     window_backend: Option<Arc<dyn super::WindowBackend>>,
     clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
     screenshot_files: Option<Arc<dyn EditorScreenshotFiles>>,
-    editor_pointer: bool,
+    editor_input: Option<EditorInput>,
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
     subset: MkInvocationSubset,
@@ -513,6 +517,24 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    pub fn check_editor_hotkey_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_hotkey::check(document, id).map(|_| ExplicitRunKind::Keyboard)
+    }
+
+    pub fn validate_editor_hotkey_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_hotkey::compile(document, id).map(|_| ExplicitRunKind::Keyboard)
+    }
+
+    pub fn from_editor_hotkey_saved(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
+        let (expected, program) = editor_hotkey::compile(baseline.document(), id)?;
+        Ok(Self {
+            expected, program, baseline: baseline.clone(), process_pins: Default::default(),
+            window_backend: None, clipboard_backend: None, screenshot_files: None,
+            editor_input: Some(EditorInput::Hotkey), kind: ExplicitRunKind::Keyboard,
+            mode: ExplicitRunMode::Run, subset: MkInvocationSubset::Whole, arguments: Default::default(),
+        })
+    }
+
     pub fn check_editor_pointer_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
         editor_pointer::check(document, id).map(|_| ExplicitRunKind::Keyboard)
     }
@@ -526,7 +548,7 @@ impl PreparedExplicitRun {
         let (expected, program) = editor_pointer::compile(baseline.document(), id)?;
         Ok(Self {
             expected, program, baseline: baseline.clone(), process_pins: Default::default(),
-            window_backend: None, clipboard_backend: None, screenshot_files: None, editor_pointer: true,
+            window_backend: None, clipboard_backend: None, screenshot_files: None, editor_input: Some(EditorInput::Pointer),
             kind: ExplicitRunKind::Keyboard, mode: ExplicitRunMode::Run,
             subset: MkInvocationSubset::Whole, arguments: Default::default(),
         })
@@ -557,7 +579,7 @@ impl PreparedExplicitRun {
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
             expected, program, baseline: baseline.clone(), process_pins: Default::default(),
-            window_backend: None, clipboard_backend: None, screenshot_files: Some(files), editor_pointer: false,
+            window_backend: None, clipboard_backend: None, screenshot_files: Some(files), editor_input: None,
             kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
@@ -589,7 +611,7 @@ impl PreparedExplicitRun {
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
             expected, program, baseline: baseline.clone(), process_pins: Default::default(),
-            window_backend: None, clipboard_backend: Some(clipboard), screenshot_files: None, editor_pointer: false, kind: ExplicitRunKind::NoInput,
+            window_backend: None, clipboard_backend: Some(clipboard), screenshot_files: None, editor_input: None, kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
         })
@@ -658,7 +680,7 @@ impl PreparedExplicitRun {
         )?;
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
-            expected, program, baseline: baseline.clone(), process_pins, window_backend, clipboard_backend: None, screenshot_files: None, editor_pointer: false, kind: ExplicitRunKind::NoInput,
+            expected, program, baseline: baseline.clone(), process_pins, window_backend, clipboard_backend: None, screenshot_files: None, editor_input: None, kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
         })
@@ -706,7 +728,7 @@ impl PreparedExplicitRun {
             window_backend: None,
             clipboard_backend: None,
             screenshot_files: None,
-            editor_pointer: false,
+            editor_input: None,
             kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: subset.clone(),
@@ -972,7 +994,7 @@ impl PreparedExplicitRun {
         };
         invocation.subset = subset.clone();
         let program = super::invocation::compile_invocation_program(document, &invocation)?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, clipboard_backend: None, screenshot_files: None, editor_pointer: false, kind, mode, subset, arguments: prepared.values })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, clipboard_backend: None, screenshot_files: None, editor_input: None, kind, mode, subset, arguments: prepared.values })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -1069,13 +1091,13 @@ struct OwnedRunStartGate {
     window_backend: Mutex<Option<Arc<dyn super::WindowBackend>>>,
     clipboard_backend: Mutex<Option<Arc<dyn super::ClipboardBackend>>>,
     screenshot_files: Mutex<Option<Arc<dyn EditorScreenshotFiles>>>,
-    editor_pointer: bool,
+    pointer_mode: Option<super::input::PointerMode>,
     pointer_visual: Option<(super::ScreenRect, bool)>,
 }
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
-        Self::with_editor_resources(Default::default(), None, None, None, false, None)
+        Self::with_editor_resources(Default::default(), None, None, None, None, None)
     }
 
     fn with_editor_resources(
@@ -1083,7 +1105,7 @@ impl OwnedRunStartGate {
         window_backend: Option<Arc<dyn super::WindowBackend>>,
         clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
         screenshot_files: Option<Arc<dyn EditorScreenshotFiles>>,
-        editor_pointer: bool,
+        pointer_mode: Option<super::input::PointerMode>,
         pointer_visual: Option<(super::ScreenRect, bool)>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -1094,7 +1116,7 @@ impl OwnedRunStartGate {
             window_backend: Mutex::new(window_backend),
             clipboard_backend: Mutex::new(clipboard_backend),
             screenshot_files: Mutex::new(screenshot_files),
-            editor_pointer,
+            pointer_mode,
             pointer_visual,
         })
     }
@@ -1292,9 +1314,9 @@ impl MacroRuntime {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "Screenshot file authority requires an explicit macro editor run."));
         }
-        if prepared.editor_pointer && source != InvocationSource::MacroDialog {
+        if prepared.editor_input.is_some() && source != InvocationSource::MacroDialog {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
-                "Pointer authority requires an explicit macro editor run."));
+                "Input authority requires an explicit macro editor run."));
         }
         if prepared.kind() == ExplicitRunKind::Prompt && !self.checked_prompts {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
@@ -1307,7 +1329,10 @@ impl MacroRuntime {
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(current);
         let keyboard_current = current.clone();
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
-        let pointer_visual = if prepared.editor_pointer {
+        let pointer_mode = (prepared.editor_input == Some(EditorInput::Pointer))
+            .then(|| editor_pointer::pointer_mode(&prepared.expected.steps))
+            .transpose()?;
+        let pointer_visual = if pointer_mode.is_some() {
             let step = prepared.expected.steps.first().ok_or_else(|| ExecutionDiagnostic::new(
                 DiagnosticKind::InvalidPlan, "The pointer step is missing.",
             ))?;
@@ -1315,7 +1340,7 @@ impl MacroRuntime {
         } else { None };
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::with_editor_resources(
-            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend, prepared.screenshot_files, prepared.editor_pointer, pointer_visual,
+            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend, prepared.screenshot_files, pointer_mode, pointer_visual,
         );
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
@@ -2938,12 +2963,13 @@ fn run_one(
             update_active_summary(shared, run_id, |summary| {
                 summary.mark_execution_started();
             });
-            let pointer = owned_start_gate.as_ref().is_some_and(|gate| gate.editor_pointer);
+            let pointer = owned_start_gate.as_ref().and_then(|gate| gate.pointer_mode);
             let mut run_backends = if let Some(ExplicitKeyboardRun { target, current }) = keyboard {
                 let mut checked = Backends::unsupported();
-                if pointer {
-                    let current = if owned_start_gate.as_ref().is_some_and(|gate| gate.pointer_visual.is_some()) {
-                        editor_pointer::visual_current(current, shared.control.clone())
+                if let Some(mode) = pointer {
+                    let current = if mode != super::input::PointerMode::Standard
+                        || owned_start_gate.as_ref().is_some_and(|gate| gate.pointer_visual.is_some()) {
+                        editor_pointer::uninterrupted_current(current, shared.control.clone())
                     } else { current };
                     let strict = editor_pointer::StrictScreen(backends.screen.clone());
                     if let Some((rect, ocr)) = owned_start_gate.as_ref().and_then(|gate| gate.pointer_visual) {
@@ -2961,11 +2987,11 @@ fn run_one(
                         checked.screen = Arc::new(strict);
                     }
                     checked.input = Arc::new(super::input::CheckedPointerInput::system(
-                        target, current, shared.control.clone(),
+                        target, current, shared.control.clone(), mode,
                     ));
                 } else {
                     checked.input = Arc::new(super::input::CheckedKeyboardInput::system(
-                        Arc::new(move || current() && target.is_current()), shared.control.clone(),
+                        Arc::new(move || current() && target.is_current() && current()), shared.control.clone(),
                     ));
                 }
                 checked

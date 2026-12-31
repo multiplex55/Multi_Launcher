@@ -2,10 +2,19 @@ use super::*;
 use crate::mkmacro::{RunControl, VirtualDesktop};
 use std::sync::Mutex;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerMode {
+    Standard,
+    Drag,
+    Tap,
+    Scroll,
+}
+
 #[derive(PartialEq)]
 enum Phase {
     Ready,
     Moved(MkPoint),
+    Released,
     Spent,
 }
 
@@ -14,6 +23,9 @@ pub(crate) struct CheckedPointerInput<S = SystemInputSink> {
     current: KeyboardRunGuard,
     control: Arc<RunControl>,
     allows: Box<dyn Fn(MkPoint) -> bool + Send + Sync>,
+    allows_scroll: Box<dyn Fn(MkPoint, i32) -> bool + Send + Sync>,
+    allows_region: Box<dyn Fn(i32, i32, u32, u32) -> bool + Send + Sync>,
+    mode: PointerMode,
     cursor: Box<dyn Fn() -> ExecResult<MkPoint> + Send + Sync>,
     desktop: fn() -> ExecResult<VirtualDesktop>,
     escape: fn(&Win32InputBackend<S>) -> bool,
@@ -25,12 +37,18 @@ impl CheckedPointerInput {
         target: crate::active_window::ExternalKeyboardTarget,
         current: KeyboardRunGuard,
         control: Arc<RunControl>,
+        mode: PointerMode,
     ) -> Self {
         Self {
             backend: Win32InputBackend::system(LiveInputOptIn::production()),
             current,
             control,
             allows: Box::new(move |point| target.allows_pointer_at(point.x, point.y)),
+            allows_scroll: Box::new(move |p, delta| {
+                target.allows_pointer_scroll_at(p.x, p.y, delta)
+            }),
+            allows_region: Box::new(move |x, y, w, h| target.allows_pointer_region(x, y, w, h)),
+            mode,
             cursor: Box::new(cursor_position),
             desktop: system_virtual_desktop,
             escape: InputBackend::escape_pressed,
@@ -42,7 +60,7 @@ impl CheckedPointerInput {
 fn unsupported<T>() -> ExecResult<T> {
     Err(ExecutionDiagnostic::new(
         DiagnosticKind::InvalidPlan,
-        "Checked pointer playback allows only instant moves and single left clicks.",
+        "The pointer action is outside the approved playback sequence.",
     ))
 }
 
@@ -55,13 +73,31 @@ impl<S: InputSink> CheckedPointerInput<S> {
         Ok(())
     }
 
+    fn take_move(&self, mode: PointerMode) -> ExecResult<MkPoint> {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *phase, Phase::Spent) {
+            Phase::Moved(point) if self.mode == mode => Ok(point),
+            _ => unsupported(),
+        }
+    }
+
     fn check(&self, point: MkPoint, before_move: Option<VirtualDesktop>) -> ExecResult {
+        self.check_with(point, before_move, || Ok(true))
+    }
+
+    fn check_with(
+        &self,
+        point: MkPoint,
+        before_move: Option<VirtualDesktop>,
+        extra: impl Fn() -> ExecResult<bool>,
+    ) -> ExecResult {
         loop {
             // A pause can outlive a foreground window or editor session. Never
             // carry results obtained before a blocking checkpoint into a send.
             self.control.checkpoint()?;
             if !(self.current)()
                 || (before_move.is_some() && Some((self.desktop)()?) != before_move)
+                || !extra()?
                 || !(self.allows)(point)
                 || (before_move.is_none() && (self.cursor)()? != point)
                 // The window and cursor probes can outlive playback authority.
@@ -85,37 +121,116 @@ impl<S: InputSink> CheckedPointerInput<S> {
     }
 
     fn tap(&self, point: MkPoint, button: MkMouseButton) -> ExecResult {
-        self.consume(Phase::Moved(point))?;
+        if self.take_move(PointerMode::Standard)? != point {
+            return unsupported();
+        }
+        self.send_tap(point, button)
+    }
+
+    fn send_tap(&self, point: MkPoint, button: MkMouseButton) -> ExecResult {
         if button != MkMouseButton::Left {
             return unsupported();
         }
-        let event = |flags| RawInputEvent::Mouse {
-            dx: 0,
-            dy: 0,
+        let pair = [
+            button_event(MOUSEEVENTF_LEFTDOWN_),
+            button_event(MOUSEEVENTF_LEFTUP_),
+        ];
+        self.check(point, None)?;
+        self.send_paired(&pair)
+    }
+
+    fn drag(
+        &self,
+        from: MkPoint,
+        to: MkPoint,
+        button: MkMouseButton,
+        duration: Duration,
+    ) -> ExecResult {
+        if self.take_move(PointerMode::Drag)? != from
+            || !duration.is_zero()
+            || button != MkMouseButton::Left
+            || from == to
+        {
+            return unsupported();
+        }
+        let width = from.x.abs_diff(to.x).checked_add(1);
+        let height = from.y.abs_diff(to.y).checked_add(1);
+        let (Some(w), Some(h)) = (width, height) else {
+            return unsupported();
+        };
+        if u64::from(w) * u64::from(h) > 16_384 {
+            return unsupported();
+        }
+        let desktop = (self.desktop)()?;
+        let movement = RawInputEvent::Mouse {
+            dx: absolute_pixel(to.x, desktop.x, desktop.width)?,
+            dy: absolute_pixel(to.y, desktop.y, desktop.height)?,
+            flags: MOUSEEVENTF_MOVE_ | MOUSEEVENTF_ABSOLUTE_ | MOUSEEVENTF_VIRTUALDESK_,
             data: 0,
-            flags,
             extra: MKMACRO_EXTRA_INFO,
         };
-        let pair = [event(MOUSEEVENTF_LEFTDOWN_), event(MOUSEEVENTF_LEFTUP_)];
-        self.check(point, None)?;
+        let events = [
+            button_event(MOUSEEVENTF_LEFTDOWN_),
+            movement,
+            button_event(MOUSEEVENTF_LEFTUP_),
+        ];
+        self.check_with(from, None, || {
+            Ok(
+                (self.allows_region)(from.x.min(to.x), from.y.min(to.y), w, h)
+                    && (self.current)()
+                    && (self.desktop)()? == desktop
+                    && (self.allows)(to),
+            )
+        })?;
+        self.send_paired(&events)?;
+        // The recipient may still hold capture while processing the accepted
+        // batch. A later focus or stop change cannot undo an injected gesture.
+        if (self.cursor)()? != to {
+            return Err(ExecutionDiagnostic::new(
+                DiagnosticKind::InvalidTarget,
+                "The pointer did not reach the approved drag endpoint.",
+            ));
+        }
+        Ok(())
+    }
+
+    // The only batches here are down/up or down/move/up.
+    fn send_paired(&self, events: &[RawInputEvent]) -> ExecResult {
+        let expected = events.len();
         let sent = self
             .backend
             .sink
-            .send(&pair)
-            .map_err(|error| rejected(2, 0, error))?;
-        if sent == 2 {
+            .send(events)
+            .map_err(|error| rejected(expected, 0, error))?;
+        if sent == expected {
             return Ok(());
         }
         // An accepted down belongs to this run even if the target or authority
         // changed during SendInput. Release only that unmatched down.
-        if sent == 1 && !matches!(self.backend.sink.send(&pair[1..]), Ok(1)) {
+        if (1..expected).contains(&sent)
+            && !matches!(self.backend.sink.send(&events[expected - 1..]), Ok(1))
+        {
             return Err(rejected(
-                2,
+                expected,
                 sent,
                 "the compensating left-button release also failed",
             ));
         }
-        Err(rejected(2, sent, "the operating system rejected the click"))
+        Err(rejected(
+            expected,
+            sent,
+            "the operating system rejected the pointer action",
+        ))
+    }
+}
+
+fn button_event(flags: u32) -> RawInputEvent {
+    RawInputEvent::Mouse {
+        dx: 0,
+        dy: 0,
+        data: 0,
+        flags,
+        extra: MKMACRO_EXTRA_INFO,
     }
 }
 
@@ -164,6 +279,16 @@ impl<S: InputSink> InputBackend for CheckedPointerInput<S> {
         Some(self.tap(point, button))
     }
 
+    fn paired_mouse_drag(
+        &self,
+        from: MkPoint,
+        to: MkPoint,
+        button: MkMouseButton,
+        duration: Duration,
+    ) -> Option<ExecResult> {
+        Some(self.drag(from, to, button, duration))
+    }
+
     fn move_mouse_smooth(&self, _: &RunControl, _: MkPoint, _: MkPoint, _: Duration) -> ExecResult {
         unsupported()
     }
@@ -173,17 +298,29 @@ impl<S: InputSink> InputBackend for CheckedPointerInput<S> {
     fn key_up(&self, _: &MkKey) -> ExecResult {
         unsupported()
     }
-    fn button_down(&self, _: MkMouseButton) -> ExecResult {
-        unsupported()
+    fn button_down(&self, button: MkMouseButton) -> ExecResult {
+        let point = self.take_move(PointerMode::Tap)?;
+        self.send_tap(point, button)?;
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = Phase::Released;
+        Ok(())
     }
-    fn button_up(&self, _: MkMouseButton) -> ExecResult {
-        unsupported()
+    fn button_up(&self, button: MkMouseButton) -> ExecResult {
+        self.consume(Phase::Released)?;
+        if self.mode != PointerMode::Tap || button != MkMouseButton::Left {
+            return unsupported();
+        }
+        Ok(())
     }
     fn cursor_position(&self) -> ExecResult<MkPoint> {
         unsupported()
     }
-    fn scroll(&self, _: MkMouseScrollAxis, _: i32) -> ExecResult {
-        unsupported()
+    fn scroll(&self, axis: MkMouseScrollAxis, delta: i32) -> ExecResult {
+        let point = self.take_move(PointerMode::Scroll)?;
+        if axis != MkMouseScrollAxis::Vertical || !matches!(delta, -120 | 120) {
+            return unsupported();
+        }
+        self.check_with(point, None, || Ok((self.allows_scroll)(point, delta)))?;
+        self.backend.mouse(0, 0, delta as u32, MOUSEEVENTF_WHEEL_)
     }
     fn text(&self, _: &MkTextPayload) -> ExecResult {
         unsupported()
@@ -201,16 +338,17 @@ mod tests {
     struct Sink {
         batches: Mutex<Vec<Vec<RawInputEvent>>>,
         stop_after_down: Option<Arc<RunControl>>,
+        partial_move: bool,
     }
 
     impl InputSink for Sink {
         fn send(&self, events: &[RawInputEvent]) -> Result<usize, String> {
             self.batches.lock().unwrap().push(events.to_vec());
-            if events.len() == 2
+            if events.len() >= 2
                 && let Some(control) = &self.stop_after_down
             {
                 control.stop();
-                return Ok(1);
+                return Ok(if self.partial_move { 2 } else { 1 });
             }
             Ok(events.len())
         }
@@ -224,6 +362,9 @@ mod tests {
             control,
             current: Arc::new(|| true),
             allows: Box::new(|_| true),
+            allows_scroll: Box::new(|_, _| true),
+            allows_region: Box::new(|_, _, _, _| true),
+            mode: PointerMode::Standard,
             cursor: Box::new(|| Ok(POINT)),
             escape: |_| false,
             desktop: || {
@@ -235,6 +376,201 @@ mod tests {
                 })
             },
             phase: Mutex::new(Phase::Ready),
+        }
+    }
+
+    #[test]
+    fn explicit_tap_submits_once_and_only_acknowledges_matching_release() {
+        for matching in [false, true] {
+            let mut backend = input();
+            backend.mode = PointerMode::Tap;
+            backend.move_mouse(POINT).unwrap();
+            backend.button_down(MkMouseButton::Left).unwrap();
+            let up = if matching {
+                MkMouseButton::Left
+            } else {
+                MkMouseButton::Right
+            };
+            assert_eq!(backend.button_up(up).is_ok(), matching);
+            assert!(backend.button_up(MkMouseButton::Left).is_err());
+            let batches = backend.backend.sink.batches.lock().unwrap();
+            assert_eq!(batches.len(), 2);
+            assert_eq!(
+                batches[1],
+                [
+                    button_event(MOUSEEVENTF_LEFTDOWN_),
+                    button_event(MOUSEEVENTF_LEFTUP_)
+                ]
+            );
+        }
+        let mut backend = input();
+        backend.mode = PointerMode::Tap;
+        backend.move_mouse(POINT).unwrap();
+        backend.backend.sink.stop_after_down = Some(backend.control.clone());
+        assert!(backend.button_down(MkMouseButton::Left).is_err());
+        assert!(backend.button_up(MkMouseButton::Left).is_err());
+        assert_eq!(
+            backend.backend.sink.batches.lock().unwrap()[2],
+            [button_event(MOUSEEVENTF_LEFTUP_)]
+        );
+    }
+
+    #[test]
+    fn scroll_checks_exact_direction_and_consumes_one_move() {
+        use MkMouseScrollAxis::{Horizontal, Vertical};
+        for (axis, delta, allowed) in [
+            (Vertical, 120, true),
+            (Vertical, -120, true),
+            (Vertical, 240, false),
+            (Horizontal, 120, false),
+            (Vertical, -120, false),
+        ] {
+            let mut backend = input();
+            backend.mode = PointerMode::Scroll;
+            backend.move_mouse(POINT).unwrap();
+            backend.allows_scroll = Box::new(move |p, d| p == POINT && d == delta && allowed);
+            assert_eq!(backend.scroll(axis, delta).is_ok(), allowed);
+            assert!(backend.scroll(axis, delta).is_err());
+            let batches = backend.backend.sink.batches.lock().unwrap();
+            assert_eq!(batches.len(), if allowed { 2 } else { 1 });
+            if allowed {
+                assert_eq!(
+                    batches[1],
+                    [RawInputEvent::Mouse {
+                        dx: 0,
+                        dy: 0,
+                        data: delta as u32,
+                        flags: MOUSEEVENTF_WHEEL_,
+                        extra: MKMACRO_EXTRA_INFO,
+                    }]
+                );
+            }
+        }
+    }
+
+    const END: MkPoint = MkPoint { x: -13, y: 15 };
+
+    fn drag_input() -> CheckedPointerInput<Sink> {
+        let mut backend = input();
+        backend.mode = PointerMode::Drag;
+        backend.move_mouse(POINT).unwrap();
+        let before = AtomicBool::new(true);
+        backend.cursor = Box::new(move || {
+            Ok(if before.swap(false, SeqCst) {
+                POINT
+            } else {
+                END
+            })
+        });
+        backend.allows_region = Box::new(|x, y, w, h| (x, y, w, h) == (-13, 12, 6, 4));
+        backend
+    }
+
+    #[test]
+    fn executor_drag_dispatches_one_move_and_one_complete_gesture() {
+        let mut backend = input();
+        backend.mode = PointerMode::Drag;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        backend.cursor = Box::new(move || {
+            Ok(if reads.fetch_add(1, SeqCst) < 2 { POINT } else { END })
+        });
+        crate::mkmacro::input::drag(
+            &backend,
+            &backend.control,
+            MkMouseButton::Left,
+            POINT,
+            END,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let batches = backend.backend.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[1].len(), 3);
+        assert_eq!(batches[1][0], button_event(MOUSEEVENTF_LEFTDOWN_));
+        assert_eq!(batches[1][2], button_event(MOUSEEVENTF_LEFTUP_));
+    }
+
+    #[test]
+    fn drag_checks_entire_box_and_compensates_each_partial_prefix() {
+        for accepted in 1..=3 {
+            let mut backend = drag_input();
+            if accepted < 3 {
+                backend.backend.sink.stop_after_down = Some(backend.control.clone());
+                backend.backend.sink.partial_move = accepted == 2;
+            }
+            let result = backend
+                .paired_mouse_drag(POINT, END, MkMouseButton::Left, Duration::ZERO)
+                .unwrap();
+            assert_eq!(result.is_ok(), accepted == 3);
+            let batches = backend.backend.sink.batches.lock().unwrap();
+            assert_eq!(batches[1].len(), 3);
+            assert_eq!(batches[1][0], button_event(MOUSEEVENTF_LEFTDOWN_));
+            assert!(
+                matches!(batches[1][1], RawInputEvent::Mouse { flags, extra: MKMACRO_EXTRA_INFO, .. }
+                if flags == MOUSEEVENTF_MOVE_ | MOUSEEVENTF_ABSOLUTE_ | MOUSEEVENTF_VIRTUALDESK_)
+            );
+            assert_eq!(batches[1][2], button_event(MOUSEEVENTF_LEFTUP_));
+            if accepted < 3 {
+                assert_eq!(batches[2], [batches[1][2]]);
+            } else {
+                assert_eq!(batches.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_drag_only_reads_back_the_endpoint() {
+        let mut backend = drag_input();
+        let control = backend.control.clone();
+        let first = AtomicBool::new(true);
+        backend.cursor = Box::new(move || {
+            if first.swap(false, SeqCst) {
+                Ok(POINT)
+            } else {
+                control.stop();
+                Ok(END)
+            }
+        });
+        backend
+            .drag(POINT, END, MkMouseButton::Left, Duration::ZERO)
+            .unwrap();
+        assert!(backend.control.is_stopped());
+        assert_eq!(backend.backend.sink.batches.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn drag_rejects_stale_area_endpoint_cursor_and_authority() {
+        for mode in 0..8 {
+            let mut backend = drag_input();
+            let mut duration = Duration::ZERO;
+            match mode {
+                0 => backend.allows_region = Box::new(|_, _, _, _| false),
+                1 => backend.allows = Box::new(|p| p != END),
+                2 => backend.allows = Box::new(|p| p != POINT),
+                3 => backend.cursor = Box::new(|| Ok(END)),
+                4 => {
+                    let live = Arc::new(AtomicBool::new(true));
+                    let guard = live.clone();
+                    backend.current = Arc::new(move || guard.load(SeqCst));
+                    backend.allows_region = Box::new(move |_, _, _, _| {
+                        live.store(false, SeqCst);
+                        true
+                    });
+                }
+                5 => duration = Duration::from_millis(1),
+                6 => backend.mode = PointerMode::Standard,
+                _ => backend.cursor = Box::new(|| Ok(POINT)),
+            }
+            assert!(
+                backend
+                    .drag(POINT, END, MkMouseButton::Left, duration)
+                    .is_err()
+            );
+            assert_eq!(
+                backend.backend.sink.batches.lock().unwrap().len(),
+                if mode == 7 { 2 } else { 1 }
+            );
         }
     }
 

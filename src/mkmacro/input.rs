@@ -198,7 +198,7 @@ pub(crate) fn checked_tap_key(key: &MkKey) -> Option<u16> {
 pub(crate) type KeyboardRunGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
 mod checked_pointer;
-pub(crate) use checked_pointer::CheckedPointerInput;
+pub(crate) use checked_pointer::{CheckedPointerInput, PointerMode};
 
 pub(crate) struct CheckedKeyboardInput<S = SystemInputSink> {
     backend: Win32InputBackend<S>,
@@ -232,14 +232,24 @@ impl<S: InputSink> CheckedKeyboardInput<S> {
     }
 
     fn check_submission(&self, key: Option<u16>) -> ExecResult {
-        self.control.checkpoint()?;
-        if !(self.current)() {
-            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "The macro keyboard target changed."));
+        loop {
+            self.control.checkpoint()?;
+            let Some(generation) = self.control.uninterrupted_generation() else {
+                if self.control.is_active() && !self.control.is_stopped() { continue; }
+                return Err(ExecutionDiagnostic::new(DiagnosticKind::Cancelled, "Keyboard playback stopped."));
+            };
+            if !(self.current)() {
+                return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "The macro keyboard target changed."));
+            }
+            if !(self.keys_clear)(key) {
+                return Err(ExecutionDiagnostic::new(DiagnosticKind::InputRejected, "Release the held keys and run the macro again."));
+            }
+            // A pause can span the native focus probe. Always recheck the
+            // destination and physical keys after resuming.
+            if self.control.uninterrupted_generation() == Some(generation) {
+                return Ok(());
+            }
         }
-        if !(self.keys_clear)(key) {
-            return Err(ExecutionDiagnostic::new(DiagnosticKind::InputRejected, "Release the held keys and run the macro again."));
-        }
-        self.control.checkpoint()
     }
 }
 
@@ -247,7 +257,7 @@ fn keyboard_keys_clear(key: Option<u16>) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        [0x10, 0x11, 0x12, 0x5B, 0x5C].into_iter().chain(key)
+        [0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x1B, 0x5B, 0x5C].into_iter().chain(key)
             .all(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0)
     }
     #[cfg(not(windows))]
@@ -437,6 +447,9 @@ pub fn drag(
     duration: Duration,
 ) -> ExecResult {
     backend.move_mouse(from)?;
+    if let Some(result) = backend.paired_mouse_drag(from, to, button.clone(), duration) {
+        return result;
+    }
     backend.button_down(button.clone())?;
     let primary = smooth_move(backend, control, from, to, duration);
     let release = backend.button_up(button);
@@ -589,6 +602,26 @@ mod tests {
     }
 
     #[test]
+    fn checked_keyboard_revalidates_after_pause_during_target_probe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sink = Sink::default();
+        let control = Arc::new(super::super::RunControl::default());
+        control.reset();
+        let probe = control.clone();
+        let first = AtomicBool::new(true);
+        let current = Arc::new(move || {
+            if !first.swap(false, Ordering::SeqCst) { return false; }
+            probe.pause();
+            probe.resume();
+            true
+        });
+        let input = CheckedKeyboardInput::with_test_sink(&sink, current, control);
+        let error = input.paired_key_press(&MkKey::Left).unwrap().unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::InvalidTarget);
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn checked_keyboard_stops_typing_on_focus_drift_and_rejects_held_keys() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let sink = Sink::default();
@@ -600,6 +633,7 @@ mod tests {
             control: Arc::new(super::super::RunControl::default()),
             keys_clear: |_| true,
         };
+        input.control.reset();
         let error = input.text(&MkTextPayload { text: "A😀".into(), mode: MkTextMode::Type }).unwrap_err();
         assert_eq!(error.kind, DiagnosticKind::InvalidTarget);
         assert_eq!(sink.0.lock().unwrap().len(), 2);
@@ -616,6 +650,7 @@ mod tests {
     fn checked_keyboard_partial_tap_releases_only_its_accepted_down() {
         let sink = PartialUnicodeSink::default();
         let control = Arc::new(super::super::RunControl::default());
+        control.reset();
         let input = CheckedKeyboardInput {
             backend: Win32InputBackend::with_sink(&sink),
             current: Arc::new(|| true),
