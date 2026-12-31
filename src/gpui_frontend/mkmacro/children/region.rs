@@ -788,25 +788,18 @@ impl Pane {
             .payload
             .compose(values.each_ref().map(|value| value.as_str()))
             .err();
-        let field = |index: usize, label: &'static str| {
-            let characters = values[index].as_str().chars().take(11).count();
-            let width = 40. + 8. * characters.saturating_sub(3) as f32;
+        let field = |index: usize, label: &'static str, cx: &Context<Self>| {
+            let Some(field) = action_numeric::ActionField::for_index(editor, index) else {
+                return Empty.into_any_element();
+            };
             div()
                 .id(("mkmacro-region-field", index as u64))
                 .flex()
                 .items_center()
                 .gap_1()
                 .child(Label::new(label).id("label").text_sm())
-                .child(
-                    div().w(px(width)).child(
-                        Input::new(&editor.fields[index])
-                            .small()
-                            .h(px(28.))
-                            .text_size(px(13.))
-                            .aria_label(label)
-                            .disabled(!enabled),
-                    ),
-                )
+                .child(self.numeric_field(numeric_fields::Field::Action(field), label, true, !enabled, cx))
+                .into_any_element()
         };
         div()
             .id("mkmacro-region-fields")
@@ -823,7 +816,7 @@ impl Pane {
                     ["X", "Y", "Width", "Height"]
                         .into_iter()
                         .enumerate()
-                        .map(|(index, label)| field(index, label)),
+                        .map(|(index, label)| field(index, label, cx)),
                 ),
             )
             .child(
@@ -869,8 +862,8 @@ impl Pane {
                             .text_sm(),
                     ),
             )
-            .child(field(4, "Click count"))
-            .child(field(5, "Edge padding (px)"))
+            .child(field(4, "Click count", cx))
+            .child(field(5, "Edge padding (px)", cx))
             .into_any_element()
     }
 }

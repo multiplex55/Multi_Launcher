@@ -1,5 +1,6 @@
 use super::*;
-use action_draft::{CLICK_PROCESS, CLICK_X, CLICK_Y, ClickTarget};
+use action_draft::{CLICK_PROCESS, ClickTarget};
+use super::mouse_numeric::MouseField;
 use multi_launcher::mkmacro::{
     MkValueType,
     authoring_analysis::{VariableCatalog, VariableValueType},
@@ -100,14 +101,14 @@ impl Pane {
                 }
             }
             ClickTarget::Pixel => {
-                form = form.child(Self::click_input(fields, CLICK_PROCESS, "Search ID", 120., enabled));
+                form = form.child(self.mouse_numeric_input(MouseField::SearchId { start }, "Search ID", 120., enabled, cx));
             }
             _ => return None,
         }
         if matches!(target, ClickTarget::Image | ClickTarget::Pixel) {
             form = form.child(Label::new("Offset").id("mkmacro-coordinate-offset"))
-                .child(Self::click_input(fields, CLICK_X, "X", 100., enabled))
-                .child(Self::click_input(fields, CLICK_Y, "Y", 100., enabled));
+                .child(self.mouse_numeric_input(MouseField::Coordinate { start, target, y: false }, "X", 100., enabled, cx))
+                .child(self.mouse_numeric_input(MouseField::Coordinate { start, target, y: true }, "Y", 100., enabled, cx));
         }
         Some(form.into_any_element())
     }

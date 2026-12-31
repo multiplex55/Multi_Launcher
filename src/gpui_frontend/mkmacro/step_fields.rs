@@ -10,6 +10,7 @@ use multi_launcher::mkmacro::{MkBlockKind, MkInvocationSubset, StructuralBlock, 
 use std::collections::BTreeSet;
 
 pub(super) mod marker_menu;
+mod number;
 pub(super) mod reorder;
 #[cfg(test)]
 mod legacy_uia_tests;
@@ -190,6 +191,7 @@ impl Common {
 
 pub(super) struct Row {
     pub fields: [Entity<InputState>; 2],
+    number: number::State,
     canonical: Common,
     invalid_edits: [bool; 2],
     _subscriptions: [Subscription; 2],
@@ -837,10 +839,22 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.preserves_numeric_text(cx) {
+            return None;
+        }
+        self.admitted_visible_row(receipt, window, cx)
+    }
+
+    fn admitted_visible_row(
+        &self,
+        receipt: &RowReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         if !self.row_host_current(receipt, window, cx)
             || self.field_host != window.window_handle().window_id()
             || !window.is_window_active() || window.has_active_prompt()
-            || cx.has_active_drag() || self.preserves_numeric_text(cx)
+            || cx.has_active_drag()
             || self.draft.macros.iter().filter(|item| item.id != 0 && item.id == receipt.key.0).take(2).count() != 1
         {
             return None;
@@ -1745,28 +1759,7 @@ Normal Run and macro hotkeys ignore breakpoints."
             .into_iter()
             .enumerate()
             {
-                let field = fields.fields[index].clone();
-                let current = field.entity_id();
-                let mount = self.mount.clone();
-                row = row.child(
-                    column
-                        .size_cell(div().id(("mkmacro-row-number", index as u64)))
-                        .overflow_hidden()
-                        .capture_any_mouse_down(cx.listener(
-                            move |view, event: &MouseDownEvent, window, cx| {
-                                if event.button == MouseButton::Left
-                                    && view.live(&mount, window)
-                                    && view.authoring_unblocked(cx)
-                                    && view.selected == Some(key.0)
-                                    && let Some(row) = view.step_rows.get(&key)
-                                    && row.fields[index].entity_id() == current
-                                {
-                                    row.fields[index].focus_handle(cx).focus(window, cx);
-                                }
-                            },
-                        ))
-                        .child(Input::new(&field).aria_label(title).disabled(locked)),
-                );
+                row = row.child(number::cell(fields, &receipt, column, index, title, locked, cx));
             }
         }
         let mut row = row.child(status);
@@ -1975,6 +1968,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         });
         Row {
             fields,
+            number: Default::default(),
             canonical,
             invalid_edits,
             _subscriptions: subscriptions,

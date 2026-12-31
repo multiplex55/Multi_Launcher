@@ -29,6 +29,8 @@ pub(super) use binding_form::BindingContext;
 mod repeat_form;
 mod catalog_terminators;
 mod numeric_fields;
+mod action_numeric;
+mod mouse_numeric;
 mod position_picker;
 mod region;
 mod visual_regions;
@@ -280,6 +282,7 @@ pub(in crate::gpui_frontend) struct Pane {
     repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
     numeric_drag: Option<numeric_fields::NumericDrag>,
     variable_value_epoch: Rc<()>,
+    mouse_numeric_epoch: Rc<()>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
     notification_preview: Option<Rc<()>>,
@@ -446,6 +449,7 @@ impl Pane {
             repeat_form_menu_epoch: Default::default(),
             numeric_drag: None,
             variable_value_epoch: Rc::new(()),
+            mouse_numeric_epoch: Rc::new(()),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
             catalog_trigger: action_draft::Kind::Delay,
             notification_preview: None,
@@ -2116,6 +2120,8 @@ impl Pane {
                                         if mouse_scroll_direction(*axis, *i32_delta) == choice {
                                             return;
                                         }
+                                        pane.numeric_drag = None;
+                                        pane.mouse_numeric_epoch = Rc::new(());
                                         let was_raw = mouse_scroll_notches(*i32_delta).is_none();
                                         apply_mouse_scroll_direction(axis, i32_delta, choice);
                                         if was_raw {
@@ -2139,11 +2145,8 @@ impl Pane {
                     .gap_2()
                     .child(Label::new("Notches").id("mkmacro-mouse-scroll-notches-label"))
                     .child(
-                        div().w(px(112.)).child(
-                            Input::new(&editor.fields[0])
-                                .aria_label("Notches")
-                                .disabled(!enabled),
-                        ),
+                        self.scalar_input(numeric_fields::Field::Mouse(mouse_numeric::MouseField::ScrollNotches),
+                            "Notches", 112., numeric_fields::Style::Normal, !enabled, cx),
                     ),
             );
         } else {
@@ -2260,7 +2263,7 @@ impl Pane {
     #[inline(never)]
     fn pixel_check_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         use action_draft::{ClickTarget, Payload};
-        let Some(Editor { payload: Payload::PixelCheck(draft), fields, .. }) = &self.editor else {
+        let Some(editor @ Editor { payload: Payload::PixelCheck(draft), fields, .. }) = &self.editor else {
             return Empty.into_any_element();
         };
         let enabled = self.interactive(cx);
@@ -2274,7 +2277,7 @@ impl Pane {
                 .child(self.window_picker_trigger(position_picker::PositionSlot::Pixel, enabled, cx));
         }
         if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
-            form = form.child(Self::click_point_fields(fields, enabled))
+            form = form.child(self.mouse_point_fields(0, target, enabled, cx))
                 .child(self.render_position_picker_button(position_picker::PositionSlot::Pixel, target, enabled, cx));
         }
         if let Some(reference) = self.coordinate_reference_fields(target, 0, enabled, cx) {
@@ -2283,7 +2286,7 @@ impl Pane {
         for (index, label) in [(7, "Color (#RRGGBB)"), (8, "RGB tolerance (0–255)")] {
             form = form.child(div().id(("mkmacro-pixel-field", index as u64)).flex().flex_col().gap_1()
                 .child(Label::new(label).id("label"))
-                .child(Input::new(&fields[index]).aria_label(label).disabled(!enabled)));
+                .child(self.visual_input(editor, index, label, enabled, cx)));
         }
         form = form.child(self.pixel_color_control(enabled, cx));
         form = form.child(self.render_position_picker_button(
@@ -2301,7 +2304,7 @@ impl Pane {
 
     #[inline(never)]
     fn mouse_click_fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        use action_draft::{CLICK_COUNT, ClickTarget, Payload};
+        use action_draft::{ClickTarget, Payload};
 
         let Some(Editor {
             payload: Payload::MouseClick { draft, .. },
@@ -2322,7 +2325,7 @@ impl Pane {
             target,
             ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
         )
-        .then(|| Self::click_point_fields(fields, enabled));
+        .then(|| self.mouse_point_fields(0, target, enabled, cx));
         let buttons = self.mouse_button_choice(&draft.button, enabled, cx);
         div()
             .id("mkmacro-click-fields")
@@ -2341,13 +2344,7 @@ impl Pane {
             })
             .child(Label::new("Button").id("mkmacro-click-button-label"))
             .child(buttons)
-            .child(Self::click_input(
-                fields,
-                CLICK_COUNT,
-                "Click count",
-                105.,
-                enabled,
-            ))
+            .child(self.mouse_numeric_input(mouse_numeric::MouseField::ClickCount, "Click count", 105., enabled, cx))
             .into_any_element()
     }
 
@@ -2389,8 +2386,11 @@ impl Pane {
             target,
             ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
         )
-        .then(|| Self::click_point_fields(fields, enabled));
+        .then(|| self.mouse_point_fields(0, target, enabled, cx));
         let mode = draft.mode();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let editor_id = self.editor.as_ref().map(|editor| editor.comment.entity_id());
         let mode_buttons = [
             ("mkmacro-move-instant", "Instant", MoveMode::Instant),
             ("mkmacro-move-smooth", "Smooth", MoveMode::Smooth),
@@ -2401,19 +2401,29 @@ impl Pane {
                 .selected(mode == choice)
                 .disabled(!enabled)
                 .tab_stop(enabled)
-                .on_click(cx.listener(move |pane, _, window, cx| {
-                    if !pane.interactive(cx) {
+                .on_click(cx.listener({
+                    let mount = mount.clone();
+                    move |pane, _, window, cx| {
+                    if !mount.is_current() || !mount.matches(&pane.mount) || pane.receipt != receipt
+                        || !pane.in_host(window) || !pane.interactive(cx) || !window.is_window_active()
+                        || window.has_active_dialog(cx) || window.has_active_prompt()
+                        || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                    {
                         return;
                     }
                     let Some(editor) = pane.editor.as_mut() else {
                         return;
                     };
+                    if Some(editor.comment.entity_id()) != editor_id { return; }
                     let Payload::MouseMove(draft) = &mut editor.payload else {
                         return;
                     };
                     let prior = draft.mode();
+                    if prior != mode || prior == choice { return; }
                     draft.select_mode(choice);
                     if choice != prior {
+                        pane.numeric_drag = None;
+                        pane.mouse_numeric_epoch = Rc::new(());
                         let duration = match choice {
                             MoveMode::Instant => 0,
                             MoveMode::Smooth => DEFAULT_SMOOTH_DURATION_MS,
@@ -2424,7 +2434,7 @@ impl Pane {
                     }
                     editor.error = None;
                     cx.notify();
-                }))
+                }}))
         });
         let mut section = div()
             .id("mkmacro-move-fields")
@@ -2451,20 +2461,15 @@ impl Pane {
             .child(Label::new("Movement").id("mkmacro-move-mode-label"))
             .child(div().flex().gap_1().children(mode_buttons));
         if mode == MoveMode::Smooth {
-            section = section.child(Self::click_input(
-                fields,
-                CLICK_COUNT,
-                "Duration (ms)",
-                120.,
-                enabled,
-            ));
+            section = section.child(self.mouse_numeric_input(mouse_numeric::MouseField::MoveDuration,
+                "Duration (ms)", 120., enabled, cx));
         }
         section.into_any_element()
     }
 
     #[inline(never)]
     fn mouse_drag_fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        use action_draft::{CLICK_COUNT, COORDINATE_FIELD_COUNT, ClickTarget, DragEndpoint, Payload};
+        use action_draft::{COORDINATE_FIELD_COUNT, ClickTarget, DragEndpoint, Payload};
 
         let Some(Editor { payload: Payload::MouseDrag(draft), fields, .. }) = &self.editor else {
             return Empty.into_any_element();
@@ -2493,7 +2498,7 @@ impl Pane {
                     .child(self.window_picker_trigger(position_picker::PositionSlot::Drag(endpoint), enabled, cx));
             }
             if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
-                row = row.child(Self::click_point_fields(values, enabled));
+                row = row.child(self.mouse_point_fields(start, target, enabled, cx));
             }
             if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
                 row = row.child(self.render_position_picker_button(position_picker::PositionSlot::Drag(endpoint), target, enabled, cx));
@@ -2504,7 +2509,7 @@ impl Pane {
             .child(div().flex().items_center().gap(px(6.0))
                 .child(self.mouse_button_choice(&draft.button, enabled, cx))
                 .child(Label::new("Button").id("mkmacro-drag-button-label").text_sm()))
-            .child(Self::click_input(fields, CLICK_COUNT, "Duration (ms)", 100., enabled))
+            .child(self.mouse_numeric_input(mouse_numeric::MouseField::DragDuration, "Duration (ms)", 100., enabled, cx))
             .into_any_element()
     }
 
@@ -2582,6 +2587,8 @@ impl Pane {
                         if let Some(context) = editor.binding_context.as_mut() {
                             context.retire_controls();
                         }
+                        pane.numeric_drag = None;
+                        pane.mouse_numeric_epoch = Rc::new(());
                         for (index, value) in choice.initial_fields() {
                             let value = if choice == ClickTarget::Image && index == action_draft::CLICK_PROCESS {
                                 image.as_deref().unwrap_or(value)
@@ -2676,26 +2683,6 @@ impl Pane {
                         .aria_label(label)
                         .disabled(!enabled),
                 ),
-            )
-            .into_any_element()
-    }
-
-    #[inline(never)]
-    fn click_point_fields(fields: &[Entity<InputState>], enabled: bool) -> AnyElement {
-        use action_draft::{CLICK_X, CLICK_Y};
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(Label::new("Position").id("mkmacro-click-position"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(Self::click_input(fields, CLICK_X, "X", 100., enabled))
-                    .child(Self::click_input(fields, CLICK_Y, "Y", 100., enabled)),
             )
             .into_any_element()
     }
@@ -2976,11 +2963,11 @@ impl Pane {
         let Some(editor) = &self.editor else { return Empty.into_any_element(); };
         let enabled = self.interactive(cx);
         let draft = editor.comment.entity_id();
-        let field = |index: usize, label: &'static str| {
+        let field = |index: usize, label: &'static str, cx: &Context<Self>| {
             div().id(("mkmacro-visual-field", index as u64)).flex().flex_col().gap_1()
                 .child(Label::new(label).id("label"))
                 .child(div().w(px(280.)).max_w_full().child(
-                    Input::new(&editor.fields[index]).aria_label(label).disabled(!enabled)))
+                    self.visual_input(editor, index, label, enabled, cx)))
         };
         let choice = |index: usize, label: &'static str, choices: &'static [&'static str], cx: &mut Context<Self>| {
             let current = editor.fields[index].read(cx).value().to_string();
@@ -3009,6 +2996,10 @@ impl Pane {
                             } else {
                                 editor.fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
                             }
+                            if matches!(index, 4 | 15) {
+                                pane.mouse_numeric_epoch = Rc::new(());
+                                pane.numeric_drag = None;
+                            }
                             pane.region_capture_error = None;
                             if index == 4 && matches!(value, "Monitor" | "Desktop") {
                                 pane.refresh_visual_monitors(cx);
@@ -3022,7 +3013,7 @@ impl Pane {
             .child(choice(4, "Search region", &["Desktop", "Monitor", "Rectangle", "Window", "Client Area"], cx));
         match region.as_str() {
             "Monitor" => {
-                form = form.child(field(5, "Monitor index"))
+                form = form.child(field(5, "Monitor index", cx))
                     .child(Button::new("mkmacro-refresh-monitors").label("Refresh Monitors").small().disabled(!enabled)
                         .on_click(cx.listener(|pane, _, _, cx| {
                             if pane.interactive(cx) { pane.refresh_visual_monitors(cx); }
@@ -3054,7 +3045,7 @@ impl Pane {
                         .on_click(cx.listener(|pane, _, window, cx| pane.begin_region(false, window, cx))));
             }
             "Rectangle" => {
-                form = form.children(["X", "Y", "Width", "Height"].into_iter().enumerate().map(|(i, label)| field(i, label)))
+                form = form.children(["X", "Y", "Width", "Height"].into_iter().enumerate().map(|(i, label)| field(i, label, cx)))
                     .child(div().flex().gap_2().children(
                         [("select", "Select Region", true), ("preview", "Preview Region", false)].map(|(id, label, select)| {
                             Button::new(id).label(label).small().disabled(!enabled)
@@ -3073,7 +3064,7 @@ impl Pane {
                 };
                 form = form.child(self.visual_window_picker_trigger(kind, region == "Client Area", enabled, cx));
                 form = form.children(["Executable", "Title contains", "Title regex", "Class"]
-                    .into_iter().enumerate().map(|(i, label)| field(i + 6, label)))
+                    .into_iter().enumerate().map(|(i, label)| field(i + 6, label, cx)))
                     .child(Button::new("mkmacro-visual-preview-window").label("Preview Region").small().disabled(!enabled)
                         .on_click(cx.listener(|pane, _, window, cx| pane.begin_region(false, window, cx))));
             }
@@ -3093,21 +3084,21 @@ impl Pane {
         }
         match &editor.payload {
             action_draft::Payload::PixelFind(_) => {
-                form = form.child(field(10, "Color (#RRGGBB)"))
+                form = form.child(field(10, "Color (#RRGGBB)", cx))
                     .child(self.pixel_color_control(enabled, cx))
                     .child(self.render_position_picker_button(
                         position_picker::PositionSlot::PixelFindColor, action_draft::ClickTarget::Screen, enabled, cx,
                     ))
-                    .child(field(11, "RGB tolerance (0–255)"))
-                    .child(field(12, "Search ID"))
-                    .child(field(13, "Timeout (ms, 0 = unlimited)"))
-                    .child(field(14, "Poll interval (ms)"))
+                    .child(field(11, "RGB tolerance (0–255)", cx))
+                    .child(field(12, "Search ID", cx))
+                    .child(field(13, "Timeout (ms, 0 = unlimited)", cx))
+                    .child(field(14, "Poll interval (ms)", cx))
                     .child(choice(15, "When not found", &["Continue", "Fail"], cx))
                     .child(self.image_auto_populate_control(cx))
-                    .child(field(16, "Found variable (optional)"))
-                    .child(field(17, "Point variable (optional)"))
-                    .child(field(18, "X variable (optional)"))
-                    .child(field(19, "Y variable (optional)"));
+                    .child(field(16, "Found variable (optional)", cx))
+                    .child(field(17, "Point variable (optional)", cx))
+                    .child(field(18, "X variable (optional)", cx))
+                    .child(field(19, "Y variable (optional)", cx));
                 form = form.child(self.pixel_test_control(cx));
                 if let Some(message) = self.visual_test_feedback_message(None, cx) {
                     form = form.child(Label::new(message.to_owned()).id("pixel-find-test-feedback"));
@@ -3115,43 +3106,43 @@ impl Pane {
             }
             action_draft::Payload::Ocr { kind, .. } => {
                 if *kind != action_draft::Kind::OcrRead {
-                    form = form.child(field(10, "Text or template"));
+                    form = form.child(field(10, "Text or template", cx));
                 }
                 form = form.child(choice(11, "OCR language", &["Auto", "Language tag"], cx));
                 if editor.fields[11].read(cx).value().as_str() == "Language tag" {
-                    form = form.child(field(12, "Language tag"));
+                    form = form.child(field(12, "Language tag", cx));
                 }
                 form = form.child(self.ocr_language_controls(cx));
                 form = form.child(self.ocr_test_control(cx));
                 if *kind == action_draft::Kind::OcrRead {
-                    form = form.child(field(20, "Output variable"));
+                    form = form.child(field(20, "Output variable", cx));
                 } else {
                     form = form.child(choice(13, "Match mode", &["Contains", "Whole word phrase", "Regex"], cx))
                         .child(choice(14, "Case sensitive", &["No", "Yes"], cx))
                         .child(choice(15, "Occurrence", &["First", "Nth"], cx));
                     if editor.fields[15].read(cx).value().as_str() == "Nth" {
-                        form = form.child(field(16, "Occurrence number"));
+                        form = form.child(field(16, "Occurrence number", cx));
                     }
-                    form = form.child(field(17, "Timeout (ms, 0 = unlimited)"))
-                        .child(field(18, "Poll interval (ms)"))
+                    form = form.child(field(17, "Timeout (ms, 0 = unlimited)", cx))
+                        .child(field(18, "Poll interval (ms)", cx))
                         .child(choice(19, "When not found", &["Continue", "Fail"], cx));
                     if *kind == action_draft::Kind::OcrFind {
                         form = form.children([
                             "Found variable (optional)", "Matched text variable (optional)",
                             "Point variable (optional)", "X variable (optional)",
                             "Y variable (optional)", "Match count variable (optional)",
-                        ].into_iter().enumerate().map(|(index, label)| field(20 + index, label)));
+                        ].into_iter().enumerate().map(|(index, label)| field(20 + index, label, cx)));
                     } else {
                         form = form.child(choice(26, "Mouse button", &["Left", "Right", "Middle", "X1", "X2"], cx))
-                            .child(field(27, "Clicks")).child(field(28, "X offset")).child(field(29, "Y offset"));
+                            .child(field(27, "Clicks", cx)).child(field(28, "X offset", cx)).child(field(29, "Y offset", cx));
                     }
                 }
             }
             action_draft::Payload::Image { kind, .. } => {
-                form = form.child(self.image_asset_controls(cx)).child(field(10, "Managed PNG filename"))
-                    .child(field(11, "Timeout (ms, 0 = unlimited)"))
-                    .child(field(12, "Poll interval (ms)"))
-                    .child(field(13, "Color tolerance"))
+                form = form.child(self.image_asset_controls(cx)).child(field(10, "Managed PNG filename", cx))
+                    .child(field(11, "Timeout (ms, 0 = unlimited)", cx))
+                    .child(field(12, "Poll interval (ms)", cx))
+                    .child(field(13, "Color tolerance", cx))
                     .child(choice(14, "Alpha", &["Compare", "Ignore"], cx))
                     .child(choice(15, "Return point", &["Center", "Top Left"], cx));
                 if *kind == action_draft::Kind::ImageFind {
@@ -3163,27 +3154,27 @@ impl Pane {
                 }
                 if *kind == action_draft::Kind::ImageFind {
                     form = form.child(self.image_auto_populate_control(cx))
-                        .child(field(17, "Found variable (optional)"))
-                        .child(field(18, "Point variable (optional)"))
-                        .child(field(19, "X variable (optional)"))
-                        .child(field(20, "Y variable (optional)"));
+                        .child(field(17, "Found variable (optional)", cx))
+                        .child(field(18, "Point variable (optional)", cx))
+                        .child(field(19, "X variable (optional)", cx))
+                        .child(field(20, "Y variable (optional)", cx));
                 }
             }
             action_draft::Payload::Screenshot(_) => {
                 form = form.child(choice(10, "Destination", &["File", "Clipboard", "Both"], cx));
                 if editor.fields[10].read(cx).value().as_str() != "Clipboard" {
-                    form = form.child(field(11, "File path")).child(choice(12, "Format", &["PNG", "JPEG", "BMP"], cx))
+                    form = form.child(field(11, "File path", cx)).child(choice(12, "Format", &["PNG", "JPEG", "BMP"], cx))
                         .child(choice(13, "Existing file", &["Error", "Overwrite", "Unique"], cx))
                         .child(self.screenshot_output_toggle(editor, cx))
-                        .child(field(14, "Path output variable (optional)"));
+                        .child(field(14, "Path output variable (optional)", cx));
                 }
                 form = form.child(Label::new("GPUI playback requires Rectangle and File, an absolute local image path in an existing folder, and Error or Unique.")
                     .id("mkmacro-screenshot-playback-scope").whitespace_normal().text_sm());
             }
             action_draft::Payload::VisualWait(_) => {
-                form = form.child(field(15, "Timeout (ms, 0 = unlimited)"))
-                    .child(field(16, "Poll interval (ms)")).child(field(17, "Change threshold (%)"))
-                    .child(field(18, "Pixel tolerance (optional)")).child(field(19, "Consecutive changed frames (optional)"));
+                form = form.child(field(15, "Timeout (ms, 0 = unlimited)", cx))
+                    .child(field(16, "Poll interval (ms)", cx)).child(field(17, "Change threshold (%)", cx))
+                    .child(field(18, "Pixel tolerance (optional)", cx)).child(field(19, "Consecutive changed frames (optional)", cx));
             }
             _ => return Empty.into_any_element(),
         }

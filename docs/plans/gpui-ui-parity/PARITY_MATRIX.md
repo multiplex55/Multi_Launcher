@@ -77,6 +77,8 @@ The fresh empty disabled macro showed 61 picker rows. Else, End If, End Repeat, 
 
 [mk136–157](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified the fix for nested If and Wait Until editor stack overflows involving Image Search, OCR and Variable conditions. All five aborts passed replay. Saving a leaf beneath 24 NOT conditions retained every wrapper. Add and Remove preserved sibling group ownership. The same build verified initial Enter, arrows and Escape in typed Suggestions across Call, Return, Drag and Write Clipboard Text without external playback.
 
+[mk166–192](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) checked numeric gestures and disk readback for step Repeat/Delay, mouse actions, Window Wait and Move/Resize, Desktop, Wait Until, Click Within Region, visual searches, screenshot and nested pixel targets. Runtime point drags and invalid table edits were exercised. Image tolerance sliders passed first drag after typing, keyboard, invalid input, separate sibling and Pop Out/Dock checks. Find Image preserved X 10000001. Desktop and screenshot controls were edited without dispatch. Signature default and playback property drag speeds have automated coverage. Broader gesture combinations remain open.
+
 The following notes identify exercised parts of C, M, P, X, F and S. The table retains UNVERIFIED where the complete dimension remains open. Action-specific crash replays cover the stated scenarios, not every possible configuration. The log records exact fixtures and outcomes.
 
 | Actions | Scoped evidence and remaining checks |

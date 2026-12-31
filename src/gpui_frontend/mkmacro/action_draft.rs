@@ -374,7 +374,16 @@ pub(super) fn compose_visual_region(original: &SearchRegion, fields: &[&str]) ->
     match fields[4].trim() {
         "Desktop" => Ok(SearchRegion::Desktop),
         "Monitor" => Ok(SearchRegion::Monitor { index: fields[5].trim().parse().map_err(|_| "Enter a monitor index.")? }),
-        "Rectangle" => Ok(SearchRegion::Rectangle { rect: compose_region_rect([fields[0], fields[1], fields[2], fields[3]])? }),
+        "Rectangle" => {
+            // Visual searches use ScreenRect directly. Click Within Region has
+            // narrower authoring bounds that do not apply to imported searches.
+            let coordinate = |field| region_number(field, i32::MIN..=i32::MAX, "Enter a valid screen coordinate.");
+            let dimension = |field| region_number(field, 1..=u32::MAX, "Enter a positive rectangle dimension.");
+            let rect = ScreenRect::new(coordinate(fields[0])?, coordinate(fields[1])?,
+                dimension(fields[2])?, dimension(fields[3])?);
+            rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
+            Ok(SearchRegion::Rectangle { rect })
+        }
         "Window" | "Client Area" => {
             let matcher = match (original, fields[4].trim()) {
                 (SearchRegion::Window { matcher }, "Window")
@@ -2459,6 +2468,22 @@ pub(super) fn compose_region_rect([x, y, width, height]: [&str; 4]) -> Result<Sc
     let rect = ScreenRect::new(coordinate(x)?, coordinate(y)?, dimension(width)?, dimension(height)?);
     rect.validate_capture().map_err(|_| "The screen rectangle is invalid.")?;
     Ok(rect)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn visual_rectangles_keep_full_coordinates_without_relaxing_click_or_capture_checks() {
+    let region = SearchRegion::Rectangle { rect: ScreenRect::new(10_000_001, -10_000_001, 12, 12) };
+    let mut fields = visual_values(&region, None, None);
+    let compose = |values: &[String]| compose_visual_region(&region, &values.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(compose(&fields), Ok(region.clone()));
+    assert!(compose_region_rect(["10000001", "-10000001", "12", "12"]).is_err());
+    fields[0] = i32::MAX.to_string();
+    assert!(compose(&fields).is_err());
+    fields[2] = "1".into();
+    assert!(compose(&fields).is_ok());
+    fields[3] = "0".into();
+    assert!(compose(&fields).is_err());
 }
 
 #[cfg(test)]

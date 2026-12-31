@@ -441,9 +441,9 @@ impl Pane {
                 .id("mkmacro-window-action-regex-help").text_sm());
         }
         if matches!(payload, action_draft::Payload::Window { wait: Some(_), .. }) {
-            form = form.child(Self::click_input(fields, 4, "Timeout (ms)", 165., enabled))
+            form = form.child(self.window_number(4, "Timeout (ms)", 165., enabled, cx))
                 .child(Label::new("0 = wait forever").id("mkmacro-window-action-timeout-help").text_sm())
-                .child(Self::click_input(fields, 5, "Poll (ms)", 165., enabled));
+                .child(self.window_number(5, "Poll (ms)", 165., enabled, cx));
         }
         if matches!(payload, action_draft::Payload::WindowMoveResize(_)) {
             form = form.child(self.window_move_pair_fields(true, enabled, cx))
@@ -507,6 +507,8 @@ impl Pane {
                     if pair.iter().any(|field| field.read(cx).has_active_composition()) { return; }
                     let active = pair.iter().any(|field| !field.read(cx).value().is_empty());
                     let values = if active { ["", ""] } else if moving { ["0", "0"] } else { ["1200", "800"] };
+                    pane.mouse_numeric_epoch = Rc::new(());
+                    pane.numeric_drag = None;
                     for (field, value) in pair.iter().zip(values) {
                         field.update(cx, |input, cx| input.set_value(value, window, cx));
                     }
@@ -517,8 +519,8 @@ impl Pane {
         let mut form = div().flex().flex_col().gap_1().child(button);
         if active {
             let labels = if moving { ["X", "Y"] } else { ["Width", "Height"] };
-            form = form.child(Self::click_input(fields, start, labels[0], 120., enabled))
-                .child(Self::click_input(fields, start + 1, labels[1], 120., enabled));
+            form = form.child(self.window_number(start, labels[0], 120., enabled, cx))
+                .child(self.window_number(start + 1, labels[1], 120., enabled, cx));
         }
         form.into_any_element()
     }

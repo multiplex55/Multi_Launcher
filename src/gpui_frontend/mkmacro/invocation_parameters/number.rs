@@ -62,11 +62,16 @@ impl Scalar {
     }
 
     fn motion(self, origin: Point<Pixels>, value: f64) -> NumberDrag {
-        let (precision, limits) = match self {
-            Self::Number => (Precision::Fractional, f64::MIN..=f64::MAX),
-            Self::Coordinate => (Precision::Whole, f64::from(i32::MIN)..=f64::from(i32::MAX)),
+        // Stock typed values use DragValue's default speeds for f64 and i32.
+        let (speed, precision, limits) = match self {
+            Self::Number => (1., Precision::Fractional, f64::MIN..=f64::MAX),
+            Self::Coordinate => (
+                0.25,
+                Precision::Whole,
+                f64::from(i32::MIN)..=f64::from(i32::MAX),
+            ),
         };
-        NumberDrag::new(origin, value, 1., precision, limits)
+        NumberDrag::new(origin, value, speed, precision, limits)
     }
 }
 
@@ -313,6 +318,7 @@ mod tests {
         assert!(number.update(end, false, false, 2.).is_some());
         assert_eq!(number.sampled_values().0, 9.25);
         let mut coordinate = Scalar::Coordinate.motion(start, -10.);
-        assert_eq!(coordinate.update(end, false, false, 2.), Some(-2.));
+        assert_eq!(coordinate.update(end, false, false, 2.), Some(-8.));
+        assert_eq!(coordinate.sampled_values(), (-8., -8.));
     }
 }

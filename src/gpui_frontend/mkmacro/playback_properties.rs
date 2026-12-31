@@ -31,6 +31,11 @@ impl Field {
         }
     }
 
+    fn gesture(self, origin: Point<Pixels>, value: u64) -> NumberDrag {
+        let (min, max) = self.bounds();
+        NumberDrag::new(origin, value as f64, 0.25, Precision::Whole, f64::from(min)..=f64::from(max))
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Speed => "Speed percentage",
@@ -502,15 +507,8 @@ impl Manager {
                         return;
                     };
                     let value = field.value(&item.playback);
-                    let (min, max) = field.bounds();
                     *press_drag.borrow_mut() = Some(Drag {
-                        gesture: NumberDrag::new(
-                            event.position,
-                            value as f64,
-                            1.,
-                            Precision::Whole,
-                            f64::from(min)..=f64::from(max),
-                        ),
+                        gesture: field.gesture(event.position, value),
                         expected: value,
                     });
                     window.prevent_default();
@@ -614,6 +612,15 @@ impl Manager {
 mod tests {
     use super::{Field, Receipt, utility_mount};
     use std::sync::Arc;
+
+    #[test]
+    fn playback_integer_drag_moves_one_unit_per_four_pixels() {
+        use gpui_kit::{point, px};
+        for field in Field::ALL {
+            let mut drag = field.gesture(point(px(0.), px(0.)), 100);
+            assert_eq!(drag.update(point(px(8.), px(0.)), false, false, 2.), Some(102.));
+        }
+    }
 
     #[test]
     fn playback_receipt_rejects_another_selection_or_reissued_editor() {

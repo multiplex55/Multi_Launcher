@@ -20,6 +20,68 @@ struct Node {
     kind: NodeKind,
 }
 
+/// Numeric fields in a visual condition have different meanings across modes,
+/// even when they share an input slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisualScalar {
+    RegionX,
+    RegionY,
+    RegionWidth,
+    RegionHeight,
+    PixelX,
+    PixelY,
+    PixelSearchId,
+    PixelTolerance,
+    ImageTolerance,
+    OcrOccurrence,
+}
+
+impl VisualScalar {
+    pub(super) fn integer_spec(self) -> super::numeric_fields::IntegerSpec {
+        use super::numeric_fields::IntegerSpec;
+        match self {
+            Self::RegionWidth | Self::RegionHeight => IntegerSpec::new(1, u32::MAX.into()),
+            Self::RegionX | Self::RegionY | Self::PixelX | Self::PixelY => IntegerSpec::new(i32::MIN.into(), i32::MAX.into()),
+            Self::PixelSearchId => IntegerSpec::new(0, u64::MAX.into()),
+            Self::PixelTolerance | Self::ImageTolerance => IntegerSpec::new(0, 255),
+            Self::OcrOccurrence => IntegerSpec::new(1, u32::MAX.into()),
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::RegionX | Self::PixelX => 0,
+            Self::RegionY | Self::PixelY => 1,
+            Self::RegionWidth => 2,
+            Self::RegionHeight => 3,
+            Self::PixelSearchId => 3,
+            Self::PixelTolerance => 8,
+            Self::ImageTolerance => 11,
+            Self::OcrOccurrence => 16,
+        }
+    }
+
+    fn available(self, target: Option<ClickTarget>, image: bool, region: &str, occurrence: &str) -> bool {
+        match self {
+            Self::RegionX | Self::RegionY | Self::RegionWidth | Self::RegionHeight =>
+                target.is_none() && region == "Rectangle",
+            Self::PixelX | Self::PixelY => matches!(target,
+                Some(ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
+                    | ClickTarget::Image | ClickTarget::Pixel)),
+            Self::PixelSearchId => target == Some(ClickTarget::Pixel),
+            Self::PixelTolerance => target.is_some(),
+            Self::ImageTolerance => target.is_none() && image,
+            Self::OcrOccurrence => target.is_none() && !image && occurrence == "Nth",
+        }
+    }
+
+    fn bound_field<'a, T>(
+        self, fields: &'a [T], target: Option<ClickTarget>, image: bool, region: &str, occurrence: &str,
+    ) -> Option<&'a T> {
+        self.available(target, image, region, occurrence).then(|| fields.get(self.index())).flatten()
+    }
+}
+
 /// A flat presentation keeps GPUI layout depth independent of condition depth.
 /// Controls still refer to their owning nodes by stable ID.
 enum PresentationRow<'a> {
@@ -811,14 +873,18 @@ impl Tree {
     }
 
     pub(super) fn numeric_input(
-        &self, node: u64, scalar: super::numeric_fields::ConditionScalar,
+        &self, node: u64, scalar: super::numeric_fields::ConditionScalar, cx: &App,
     ) -> Option<&Entity<InputState>> {
         use super::numeric_fields::ConditionScalar;
-        let NodeKind::Variable { value, .. } = &self.root.find(node)?.kind else { return None; };
-        match (value, scalar) {
-            (Value::Number(field), ConditionScalar::Number) => Some(field),
-            (Value::Point([x, _]), ConditionScalar::X) => Some(x),
-            (Value::Point([_, y]), ConditionScalar::Y) => Some(y),
+        match (&self.root.find(node)?.kind, scalar) {
+            (NodeKind::Variable { value: Value::Number(field), .. }, ConditionScalar::Number) => Some(field),
+            (NodeKind::Variable { value: Value::Point([x, _]), .. }, ConditionScalar::X) => Some(x),
+            (NodeKind::Variable { value: Value::Point([_, y]), .. }, ConditionScalar::Y) => Some(y),
+            (NodeKind::Visual { draft, fields, .. }, ConditionScalar::Visual(scalar)) => {
+                let region = fields.get(4)?.read(cx).value().to_string();
+                let occurrence = fields.get(15).map(|field| field.read(cx).value().to_string()).unwrap_or_default();
+                scalar.bound_field(fields, draft.target(), draft.is_image(), &region, &occurrence)
+            }
             _ => None,
         }
     }
@@ -1120,6 +1186,18 @@ enum Edit {
 
 impl Pane {
     #[inline(never)]
+    fn condition_visual_number(
+        &self, node: u64, scalar: VisualScalar, label: &'static str, enabled: bool, cx: &Context<Self>,
+    ) -> AnyElement {
+        use super::numeric_fields::{ConditionScalar, Field, Style};
+        div().id(("condition-visual-field", scalar.index() as u64)).flex().flex_col().gap_1()
+            .child(Label::new(label).id("condition-visual-label").text_size(px(13.)))
+            .child(self.scalar_input(Field::Condition(node, ConditionScalar::Visual(scalar)),
+                label, 280., Style::Small24, !enabled, cx))
+            .into_any_element()
+    }
+
+    #[inline(never)]
     fn condition_visual_fields(
         &self, draft: &visual::Draft, fields: &[Entity<InputState>], found: bool,
         revision: &Rc<std::cell::Cell<u64>>, route: &Route, enabled: bool, cx: &mut Context<Self>,
@@ -1148,7 +1226,8 @@ impl Pane {
             panel = panel.child(Label::new(format!("Target: {}", target.label())).id("condition-pixel-target-label"))
                 .child(choices);
             if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
-                panel = panel.child(field(0, "X")).child(field(1, "Y"));
+                panel = panel.child(self.condition_visual_number(route.node, VisualScalar::PixelX, "X", enabled, cx))
+                    .child(self.condition_visual_number(route.node, VisualScalar::PixelY, "Y", enabled, cx));
                 if target == ClickTarget::MatchedWindow {
                     for (index, label) in [(3, "Executable"), (4, "Title contains"), (5, "Title regex"), (6, "Class")] {
                         panel = panel.child(field(index, label));
@@ -1165,7 +1244,8 @@ impl Pane {
                 panel = panel.child(field(3, "Point variable"));
             }
             if target == ClickTarget::Pixel {
-                panel = panel.child(field(3, "Search ID"));
+                panel = panel.child(self.condition_visual_number(route.node, VisualScalar::PixelSearchId,
+                    "Search ID", enabled, cx));
             }
             if target == ClickTarget::Image {
                 let current = fields[3].read(cx).value().to_string();
@@ -1214,7 +1294,8 @@ impl Pane {
             }
             if matches!(target, ClickTarget::Image | ClickTarget::Pixel) {
                 panel = panel.child(Label::new("Offset").id("condition-coordinate-offset"))
-                    .child(field(0, "X")).child(field(1, "Y"));
+                    .child(self.condition_visual_number(route.node, VisualScalar::PixelX, "X", enabled, cx))
+                    .child(self.condition_visual_number(route.node, VisualScalar::PixelY, "Y", enabled, cx));
             }
             for (kind, label) in [
                 (VisualPickerKind::Point, "Pick Position"),
@@ -1232,7 +1313,9 @@ impl Pane {
                         }
                     })));
             }
-            return panel.child(field(7, "Color (#RRGGBB)")).child(field(8, "Tolerance (0–255)")).into_any_element();
+            return panel.child(field(7, "Color (#RRGGBB)"))
+                .child(self.condition_visual_number(route.node, VisualScalar::PixelTolerance, "Tolerance (0–255)", enabled, cx))
+                .into_any_element();
         }
         panel = panel.child(visual_choices(fields, 4, "Search region",
             &["Desktop", "Monitor", "Rectangle", "Window", "Client Area"], route, enabled, cx));
@@ -1242,8 +1325,10 @@ impl Pane {
                 panel = panel.child(self.condition_monitor_controls(target, enabled, cx));
             }
             "Rectangle" => {
-                for (index, label) in [(0, "X"), (1, "Y"), (2, "Width"), (3, "Height")] {
-                    panel = panel.child(field(index, label));
+                for (scalar, label) in [(VisualScalar::RegionX, "X"), (VisualScalar::RegionY, "Y"),
+                    (VisualScalar::RegionWidth, "Width"), (VisualScalar::RegionHeight, "Height")]
+                {
+                    panel = panel.child(self.condition_visual_number(route.node, scalar, label, enabled, cx));
                 }
                 let picker = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
                 panel = panel.child(Button::new(("condition-region-picker", route.node))
@@ -1329,7 +1414,7 @@ impl Pane {
                         }
                     })));
             }
-            panel = panel.child(field(11, "Color tolerance"))
+            panel = panel.child(self.condition_visual_number(route.node, VisualScalar::ImageTolerance, "Color tolerance", enabled, cx))
                 .child(visual_choices(fields, 12, "Alpha", &["Compare", "Ignore"], route, enabled, cx))
                 .child(visual_choices(fields, 13, "Return point", &["Center", "Top Left"], route, enabled, cx));
         } else {
@@ -1343,7 +1428,8 @@ impl Pane {
                 .child(visual_choices(fields, 14, "Case sensitive", &["No", "Yes"], route, enabled, cx))
                 .child(visual_choices(fields, 15, "Occurrence", &["First", "Nth"], route, enabled, cx));
             if fields[15].read(cx).value().as_str() == "Nth" {
-                panel = panel.child(field(16, "Occurrence number"));
+                panel = panel.child(self.condition_visual_number(route.node, VisualScalar::OcrOccurrence,
+                    "Occurrence number", enabled, cx));
             }
         }
         let field = fields[0].entity_id();
@@ -1385,6 +1471,7 @@ impl Pane {
         let refresh_monitors = matches!(&edit, Edit::VisualField { index: 4, value, .. }
             if matches!(value.as_str(), "Desktop" | "Monitor"));
         let removing = matches!(edit, Edit::Remove(_));
+        let mut reset_numeric = false;
         let Some(node) = tree.root.find_mut(route.node) else {
             return;
         };
@@ -1461,7 +1548,10 @@ impl Pane {
                     ) else { return; };
                     title_edit.set(edited);
                     revision.set(revision.get().wrapping_add(1));
+                    reset_numeric = true;
                 } else {
+                    // The OCR occurrence selector hides or reuses the same numeric input.
+                    reset_numeric = index == 15;
                     input.update(cx, |input, cx| input.set_value(value, window, cx));
                 }
             }
@@ -1491,7 +1581,12 @@ impl Pane {
                     fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
                 }
                 revision.set(revision.get().wrapping_add(1));
+                reset_numeric = true;
             }
+        }
+        if reset_numeric {
+            self.mouse_numeric_epoch = Rc::new(());
+            self.numeric_drag = None;
         }
         editor.error = None;
         self.region_capture_error = None;
@@ -2001,6 +2096,70 @@ fn visual_condition_validation_rejects_invalid_ocr_and_pixel_targets() {
         target: MkCoordinateTarget::WindowClient { matcher: Default::default(), point: Default::default() },
         color: "#000000".into(), tolerance: 0,
     }).is_err());
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn visual_numeric_controls_bind_only_to_their_current_mode() {
+    use self::VisualScalar as S;
+    for (scalar, index, min, max) in [
+        (S::RegionX, 0, i32::MIN as i128, i32::MAX as i128),
+        (S::RegionY, 1, i32::MIN as i128, i32::MAX as i128),
+        (S::RegionWidth, 2, 1, u32::MAX as i128),
+        (S::RegionHeight, 3, 1, u32::MAX as i128),
+        (S::PixelX, 0, i32::MIN as i128, i32::MAX as i128),
+        (S::PixelY, 1, i32::MIN as i128, i32::MAX as i128),
+        (S::PixelSearchId, 3, 0, u64::MAX as i128),
+        (S::PixelTolerance, 8, 0, 255),
+        (S::ImageTolerance, 11, 0, 255),
+        (S::OcrOccurrence, 16, 1, u32::MAX as i128),
+    ] {
+        let spec = scalar.integer_spec();
+        assert_eq!((scalar.index(), spec.min, spec.max, spec.speed), (index, min, max, 0.25));
+    }
+    for scalar in [S::RegionX, S::RegionY, S::RegionWidth, S::RegionHeight] {
+        assert!(scalar.available(None, true, "Rectangle", "First"));
+        assert!(scalar.available(None, false, "Rectangle", "Nth"));
+        assert!(!scalar.available(None, true, "Desktop", "First"));
+        assert!(!scalar.available(Some(ClickTarget::Screen), false, "Rectangle", "Nth"));
+    }
+    for target in [ClickTarget::Screen, ClickTarget::ActiveWindow, ClickTarget::MatchedWindow,
+        ClickTarget::Image, ClickTarget::Pixel]
+    {
+        assert!(S::PixelX.available(Some(target), false, "", ""));
+        assert!(S::PixelY.available(Some(target), false, "", ""));
+    }
+    assert!(!S::PixelX.available(Some(ClickTarget::Variable), false, "", ""));
+    assert!(S::PixelSearchId.available(Some(ClickTarget::Pixel), false, "", ""));
+    for target in [ClickTarget::Screen, ClickTarget::ActiveWindow, ClickTarget::MatchedWindow,
+        ClickTarget::Variable, ClickTarget::Image]
+    {
+        assert!(!S::PixelSearchId.available(Some(target), false, "Rectangle", "Nth"));
+    }
+    assert!(!S::PixelSearchId.available(None, true, "Rectangle", "Nth"));
+    assert!(S::PixelTolerance.available(Some(ClickTarget::Variable), false, "", ""));
+    assert!(!S::PixelTolerance.available(None, false, "Rectangle", "Nth"));
+    assert!(S::ImageTolerance.available(None, true, "Desktop", ""));
+    assert!(!S::ImageTolerance.available(None, false, "Rectangle", "Nth"));
+    assert!(S::OcrOccurrence.available(None, false, "Desktop", "Nth"));
+    assert!(!S::OcrOccurrence.available(None, false, "Desktop", "First"));
+    assert!(!S::OcrOccurrence.available(None, true, "Desktop", "Nth"));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn pixel_search_id_binding_rejects_other_targets_and_replaced_inputs() {
+    let fields = [EntityId::from(1), EntityId::from(2), EntityId::from(3), EntityId::from(4)];
+    let scalar = VisualScalar::PixelSearchId;
+    let issued = *scalar.bound_field(&fields, Some(ClickTarget::Pixel), false, "", "").unwrap();
+    assert_eq!(issued, fields[3]);
+    assert!(scalar.bound_field(&fields, Some(ClickTarget::Variable), false, "", "").is_none());
+    assert!(scalar.bound_field(&fields, Some(ClickTarget::MatchedWindow), false, "", "").is_none());
+    let mut replacement = fields;
+    replacement[3] = EntityId::from(5);
+    let current = scalar.bound_field(&replacement, Some(ClickTarget::Pixel), false, "", "").unwrap();
+    assert_ne!(issued, *current);
+    assert!(scalar.bound_field(&fields[..3], Some(ClickTarget::Pixel), false, "", "").is_none());
 }
 
 fn visual_choices(
