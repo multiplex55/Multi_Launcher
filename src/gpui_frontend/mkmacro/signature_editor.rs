@@ -41,6 +41,51 @@ impl Editor {
                     .any(|field| field.read(cx).has_active_composition())
         })
     }
+
+    fn edit_state(&self, cx: &App) -> (bool, Vec<(usize, Type)>) {
+        let composing = self.rows.iter().any(|row| {
+            row.description.read(cx).has_active_composition()
+                || row
+                    .inputs()
+                    .any(|field| field.read(cx).has_active_composition())
+        });
+        let invalid_defaults: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                row.default
+                    .as_ref()
+                    .filter(|field| field.value(cx).is_err())
+                    .map(|field| (i, field.parameter.value_type))
+            })
+            .collect();
+        (composing, invalid_defaults)
+    }
+}
+
+// Recovery must retire only the affected field. Other partially typed values
+// have no representation in the document yet.
+fn permits_edit(
+    index: usize,
+    edit: &Edit,
+    composing: bool,
+    invalid_defaults: &[(usize, Type)],
+) -> bool {
+    if composing {
+        return false;
+    }
+    if invalid_defaults.is_empty() {
+        return true;
+    }
+    let Some((_, kind)) = invalid_defaults.iter().find(|(row, _)| *row == index) else {
+        return false;
+    };
+    match edit {
+        Edit::Order(ListEdit::Delete) | Edit::Default(None) => true,
+        Edit::Type(next) => next != kind,
+        _ => false,
+    }
 }
 
 impl Row {
@@ -336,30 +381,47 @@ impl Manager {
             mount: self.mount.clone(),
         };
         let editor = &self.signature_editor;
+        let (composing, invalid_defaults) = editor.edit_state(cx);
         let sig = &item.signature;
         let mut panel = div().id("mkmacro-signature-fields").flex().flex_col().gap_2().w_full()
             .child("Parameters are local inputs. Outputs return named values to callers. IDs stay stable when names or order change.");
-        let invalid = editor.invalid(cx);
         let mut serial = 0usize;
         let mut button =
             |index: usize, label: &str, edit: Edit, disabled: bool, cx: &mut Context<Self>| {
                 serial += 1;
                 let token = receipt.clone();
+                let permitted = permits_edit(index, &edit, composing, &invalid_defaults);
                 Button::new(("signature-action", serial))
                     .small()
                     .label(label.to_owned())
-                    .disabled(locked || disabled || invalid)
+                    .disabled(locked || disabled || !permitted)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if !token.valid(view, cx)
+                        if locked
+                            || disabled
+                            || !token.valid(view, cx)
                             || !view.live(&token.mount, window)
                             || window.has_active_dialog(cx)
                             || window.has_active_prompt()
-                            || view.signature_editor.invalid(cx)
                         {
                             return;
                         }
+                        let (composing, invalid) = view.signature_editor.edit_state(cx);
+                        if !permits_edit(index, &edit, composing, &invalid) {
+                            return;
+                        }
                         if change(&mut view.draft, token.owner, index, edit.clone()) {
-                            view.install_signature_editor(window, cx);
+                            if invalid.is_empty() {
+                                view.install_signature_editor(window, cx);
+                            } else {
+                                if matches!(edit, Edit::Order(ListEdit::Delete)) {
+                                    view.signature_editor.rows.remove(index);
+                                } else {
+                                    // A changed type keeps the previous, incompatible
+                                    // default in the draft until explicit replacement.
+                                    view.signature_editor.rows[index].default = None;
+                                }
+                                view.rebind_signature_fields(cx);
+                            }
                             cx.notify();
                         }
                     }))
@@ -599,6 +661,51 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn invalid_default_allows_only_explicit_same_row_recovery() {
+        let invalid = [(2, Type::Number)];
+        assert!(permits_edit(
+            2,
+            &Edit::Order(ListEdit::Delete),
+            false,
+            &invalid
+        ));
+        assert!(permits_edit(2, &Edit::Type(Type::String), false, &invalid));
+        assert!(permits_edit(2, &Edit::Default(None), false, &invalid));
+        assert!(!permits_edit(
+            2,
+            &Edit::Default(Some(MkValue::Number(0.))),
+            false,
+            &invalid
+        ));
+        assert!(!permits_edit(2, &Edit::Type(Type::Number), false, &invalid));
+        assert!(!permits_edit(
+            2,
+            &Edit::Order(ListEdit::Up),
+            false,
+            &invalid
+        ));
+        assert!(!permits_edit(
+            1,
+            &Edit::Order(ListEdit::Delete),
+            false,
+            &invalid
+        ));
+        assert!(!permits_edit(
+            2,
+            &Edit::Order(ListEdit::Delete),
+            true,
+            &invalid
+        ));
+        let both = [(2, Type::Number), (3, Type::Point)];
+        assert!(permits_edit(2, &Edit::Type(Type::String), false, &both));
+        assert!(permits_edit(3, &Edit::Default(None), false, &both));
+        assert!(!permits_edit(1, &Edit::Default(None), false, &both));
+        assert!(!permits_edit(2, &Edit::Default(None), true, &[]));
+        assert!(permits_edit(1, &Edit::Order(ListEdit::Up), false, &[]));
+    }
+
     #[::core::prelude::v1::test]
     fn signature_editor_rollback_rebinds_edits_before_checked_save() {
         let dir = tempfile::tempdir().unwrap();
