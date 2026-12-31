@@ -34,6 +34,21 @@ enum ImageSource {
 }
 
 impl ImageSource {
+    // Crops can replace only their original reference, through the crop
+    // editor's confirmation. A Save As collision never grants that authority.
+    fn can_replace_collision(&self, collision: bool) -> bool {
+        collision && !matches!(self, Self::Crop { .. })
+    }
+
+    fn permits_publication(&self, choice: Option<&(MkImageRef, ImageImportChoice)>) -> bool {
+        match (self, choice) {
+            (Self::Crop { source, .. }, Some((target, ImageImportChoice::ReplaceExisting))) => source == target,
+            (Self::Crop { .. }, Some((target, ImageImportChoice::SaveAs(name)))) => target == name,
+            (Self::Crop { .. }, _) => false,
+            _ => true,
+        }
+    }
+
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::File(a), Self::File(b)) => a == b,
@@ -70,6 +85,31 @@ impl ImageCollisionOffer {
 mod tests {
     use super::{ImageCollisionOffer, MkImageRef, utility_mount};
     use std::{path::PathBuf, sync::Arc};
+
+    #[::core::prelude::v1::test]
+    fn crop_collisions_allow_renaming_but_never_replace_another_reference() {
+        use super::{ImageImportChoice, ImageSource};
+        let pixels = Arc::new(image::RgbaImage::new(1, 1));
+        let source = MkImageRef::new("source.png").unwrap();
+        let other = MkImageRef::new("existing.png").unwrap();
+        let crop = ImageSource::Crop {
+            source: source.clone(), pixels: pixels.clone(), expected: pixels.clone(),
+        };
+        let overwrite = (source, ImageImportChoice::ReplaceExisting);
+        let replace_other = (other.clone(), ImageImportChoice::ReplaceExisting);
+        let rename = (other.clone(), ImageImportChoice::SaveAs(other));
+        assert!(!crop.can_replace_collision(true));
+        assert!(!crop.can_replace_collision(false));
+        assert!(!crop.permits_publication(Some(&replace_other)));
+        assert!(crop.permits_publication(Some(&overwrite)));
+        assert!(crop.permits_publication(Some(&rename)));
+        assert!(!crop.permits_publication(None));
+        for source in [ImageSource::File("file.png".into()), ImageSource::Capture(pixels)] {
+            assert!(source.can_replace_collision(true));
+            assert!(!source.can_replace_collision(false));
+            assert!(source.permits_publication(Some(&replace_other)));
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn image_auto_populate_matches_stock_names_and_rejects_blank_found() {
@@ -312,7 +352,7 @@ impl Pane {
             form = form.child(Label::new(format!("{} already exists.", pending.offer.image.filename())).id("condition-image-collision-message"));
         }
         for (index, (choice, label)) in [("replace", "Replace Existing"), ("save-as", "Save As"), ("cancel", "Cancel")]
-            .into_iter().filter(|(choice, _)| pending.collision || *choice != "replace").enumerate()
+            .into_iter().filter(|(choice, _)| *choice != "replace" || pending.offer.source.can_replace_collision(pending.collision)).enumerate()
         {
             let offer = pending.offer.clone();
             form = form.child(Button::new(("condition-image-choice", index as u64))
@@ -396,7 +436,7 @@ impl Pane {
             #[cfg(windows)]
             let result = {
                 use multi_launcher::mkmacro::{ScreenCaptureBackend, WindowsScreenCaptureBackend};
-                WindowsScreenCaptureBackend::system()
+                WindowsScreenCaptureBackend::bounded()
                     .capture_rect(rect, &cancelled)
                     .map_err(|error| error.to_string())
             };
@@ -559,7 +599,11 @@ impl Pane {
             );
         }
         let mut rows = div().id("mkmacro-image-library-rows").flex().flex_col()
-            .gap_1().max_h(px(230.)).overflow_y_scroll();
+            .max_h(px(230.)).overflow_y_scroll();
+        if let Some(cache) = &self.image_preview {
+            rows = rows.track_scroll(cache.library_scroll());
+        }
+        self.queue_library_thumbnails(&selected, &query, cx);
         if self.image_assets.is_empty() {
             rows = rows.child(Label::new("No managed PNG images are available. Import or capture an image.").id("image-library-empty"));
         } else if !self.image_assets.iter().any(|image| image_library_matches(image, &selected, &query)) {
@@ -575,7 +619,8 @@ impl Pane {
             let selected = image.clone();
             let mount = self.mount.clone();
             let generation = self.image_refresh.clone();
-            rows = rows.child(
+            rows = rows.child(div().flex().items_center().gap_1().h(px(36.)).flex_shrink_0()
+                .child(self.library_thumbnail(image)).child(
                 Button::new(("mkmacro-image-asset", index as u64))
                     .label(label)
                     .small()
@@ -601,7 +646,7 @@ impl Pane {
                         pane.refresh_image_preview(cx);
                         cx.notify();
                     })),
-            );
+            ));
         }
         form = form.child(rows);
         if !selected.is_empty() {
@@ -656,7 +701,7 @@ impl Pane {
                         ("cancel", "Cancel"),
                     ]
                     .into_iter()
-                    .filter(|(choice, _)| pending.collision || *choice != "replace")
+                    .filter(|(choice, _)| *choice != "replace" || pending.offer.source.can_replace_collision(pending.collision))
                     .enumerate()
                     .map(|(index, (choice, label))| {
                         let offer = pending.offer.clone();
@@ -882,7 +927,7 @@ impl Pane {
             return;
         }
         let choice = match choice {
-            "replace" if pending.collision => (
+            "replace" if pending.offer.source.can_replace_collision(pending.collision) => (
                 pending.offer.image.clone(),
                 ImageImportChoice::ReplaceExisting,
             ),
@@ -934,6 +979,9 @@ impl Pane {
         target: Option<condition::VisualTarget>,
         cx: &mut Context<Self>,
     ) {
+        if !source.permits_publication(choice.as_ref()) {
+            return;
+        }
         if !self
             .editor
             .as_ref()

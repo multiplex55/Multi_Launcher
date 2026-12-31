@@ -8,6 +8,8 @@ The [canonical model](../../../src/mkmacro/model.rs) contains 58 action variants
 
 Each row tracks availability (A), editor opening (E), controls and stock behavior (C), action management (M), persistence and readback (P), native execution and observable result (X), failure and cancellation (F), and crash resistance (S). PASS requires exercised and verified behavior for the whole stated dimension. FAIL records observed incorrect behavior or a reported crash with its provenance. BLOCKED requires a documented prerequisite. UNVERIFIED includes source mapping and partial evidence. N/A requires a reason. The matrix retains the existing criterion and acceptance states. The [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) establishes picker selection and editor opening only where exercised. PASS on A includes the observed context-disabled boundary rows. PASS on E means the editor opened and Cancel returned to the catalog, with exceptions below. P on the image rows covers the saved configurations reopened in the replay. Other dimensions retain their broader scope.
 
+[mk76](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified bounded native Find Image hit and miss, previous results, pixel search, point test, combined image and pixel branching, and Unset including both subset commands. Find Image and Check Pixel retained stale test text after target changes. Wider visual and recovery coverage remains open.
+
 ### Actions
 
 | Canonical variant | Stock catalog | GPUI picker or route | A | E | C | M | P | X | F | S |
@@ -41,7 +43,7 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `VirtualDesktop` | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WaitUntil` | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `ReadClipboardText` | Read Clipboard Text | Read Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `WriteClipboardText` | Write Clipboard Text | Write Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
@@ -54,15 +56,15 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `WhileEnd` | End While | Paired While boundary | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Break` | Break | Break | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Continue` | Continue | Continue | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ImageFind` | Find Image | Find Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `ImageFind` | Find Image | Find Image | PASS | PASS | FAIL | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `ImageClick` | Click Image | Click Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OcrReadText` | Read Text Into Variable | Read Text Into Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `FindPixel` | Find Pixel Color | Find Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `FindPixel` | Find Pixel Color | Find Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `CaptureScreenshot` | Capture Screenshot | Capture Screenshot | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WaitForVisualChange` | Wait for Visual Change | Wait for Visual Change | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | FAIL | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `UiInvoke` | Invoke UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `UiSetValue` | Set UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `UiReadValue` | Read UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
@@ -128,10 +130,10 @@ Conditions are selected within If, While or Wait Until rather than added as inde
 | `Variable` | Variable comparison | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `WindowExists` | Window exists | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `WindowActive` | Window active | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `ImageSearch` | Search image now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ImageSearch` | Search image now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `OcrTextSearch` | Search text now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PreviousImageResult` | Previous image result | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PixelResult` | Pixel matches | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PreviousImageResult` | Previous image result | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `PixelResult` | Pixel matches | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `All` | ALL | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `Any` | ANY | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `Not` | NOT | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |

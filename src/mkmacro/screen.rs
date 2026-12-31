@@ -122,6 +122,15 @@ impl WindowsScreenBackend {
         }
     }
 
+    /// Live geometry with pixel reads restricted to the requested physical region.
+    #[cfg(windows)]
+    pub fn system_bounded() -> Self {
+        Self {
+            geometry: Arc::new(SystemWindowsGeometry),
+            visual: Arc::new(BoundedSystemVisualSearch),
+        }
+    }
+
     /// Constructs the live geometry/capture adapter while keeping asset access
     /// explicit.  This is the constructor used by the runtime; tests use the
     /// same adapter shape with fake capture and geometry boundaries.
@@ -137,8 +146,21 @@ impl WindowsScreenBackend {
         }
     }
 
+    /// Opt-in capture path for editors that must avoid reading unrelated pixels.
+    #[cfg(windows)]
+    pub fn production_bounded(store: Arc<crate::mkmacro::MkMacroStore>) -> Self {
+        let capture: Arc<dyn ScreenCaptureBackend> =
+            Arc::new(WindowsScreenCaptureBackend::bounded());
+        Self {
+            geometry: Arc::new(SystemWindowsGeometry),
+            visual: Arc::new(crate::mkmacro::image_search::ProductionVisualSearch::new(
+                store, capture,
+            )),
+        }
+    }
+
     #[cfg(test)]
-    fn new(geometry: Arc<dyn WindowsGeometry>, visual: Arc<dyn VisualSearch>) -> Self {
+    pub(crate) fn new(geometry: Arc<dyn WindowsGeometry>, visual: Arc<dyn VisualSearch>) -> Self {
         Self { geometry, visual }
     }
 
@@ -424,6 +446,22 @@ impl VisualSearch for SystemVisualSearch {
     }
     fn read_pixel(&self, point: MkPoint) -> ExecResult<[u8; 4]> {
         WindowsScreenCaptureBackend::system().read_pixel(point)
+    }
+}
+
+#[cfg(windows)]
+struct BoundedSystemVisualSearch;
+#[cfg(windows)]
+impl VisualSearch for BoundedSystemVisualSearch {
+    fn find_image_match(
+        &self,
+        id: u64,
+        payload: &MkImagePayload,
+    ) -> ExecResult<Option<ImageSearchMatch>> {
+        SystemVisualSearch.find_image_match(id, payload)
+    }
+    fn read_pixel(&self, point: MkPoint) -> ExecResult<[u8; 4]> {
+        WindowsScreenCaptureBackend::bounded().read_pixel(point)
     }
 }
 
@@ -796,6 +834,14 @@ struct CaptureMonitor {
 
 trait MonitorCapture: Send + Sync {
     fn capture(&self) -> ExecResult<RgbaImage>;
+    /// Capture only a validated monitor-local rectangle. Implementations must
+    /// never fall back to a whole-monitor capture.
+    fn capture_area(&self, _: ScreenRect) -> ExecResult<RgbaImage> {
+        Err(ExecutionDiagnostic::new(
+            DiagnosticKind::UnsupportedOperation,
+            "bounded monitor capture is unavailable",
+        ))
+    }
 }
 
 trait CapturePlatform: Send + Sync {
@@ -808,6 +854,7 @@ trait CapturePlatform: Send + Sync {
 /// [`WindowsScreenBackend`]; this type owns only capture geometry and pixels.
 pub struct WindowsScreenCaptureBackend {
     platform: Arc<dyn CapturePlatform>,
+    bounded: bool,
 }
 
 impl WindowsScreenCaptureBackend {
@@ -815,12 +862,26 @@ impl WindowsScreenCaptureBackend {
     pub fn system() -> Self {
         Self {
             platform: Arc::new(SystemCapturePlatform),
+            bounded: false,
+        }
+    }
+
+    /// Capture only requested physical pixels, including intersections across
+    /// monitors. This opt-in path never captures a full monitor as a fallback.
+    #[cfg(windows)]
+    pub fn bounded() -> Self {
+        Self {
+            platform: Arc::new(SystemCapturePlatform),
+            bounded: true,
         }
     }
 
     #[cfg(test)]
     fn new(platform: Arc<dyn CapturePlatform>) -> Self {
-        Self { platform }
+        Self {
+            platform,
+            bounded: false,
+        }
     }
 
     fn monitors(&self) -> ExecResult<Vec<CaptureMonitor>> {
@@ -938,6 +999,15 @@ fn compose_monitors(
     monitors: &[CaptureMonitor],
     cancelled: &dyn Fn() -> bool,
 ) -> ExecResult<RgbaImage> {
+    compose_monitors_with_mode(target, monitors, cancelled, false)
+}
+
+fn compose_monitors_with_mode(
+    target: ScreenRect,
+    monitors: &[CaptureMonitor],
+    cancelled: &dyn Fn() -> bool,
+    bounded: bool,
+) -> ExecResult<RgbaImage> {
     target
         .validate_capture()
         .map_err(|error| invalid(format!("invalid capture rectangle: {error}")))?;
@@ -953,7 +1023,29 @@ fn compose_monitors(
         if cancelled() {
             return Err(cancelled_error());
         }
-        let source = monitor.source.capture().map_err(|e| {
+        let sx = u32::try_from(i64::from(overlap.x) - i64::from(monitor.bounds.x))
+            .map_err(|_| invalid("monitor-local X offset overflow"))?;
+        let sy = u32::try_from(i64::from(overlap.y) - i64::from(monitor.bounds.y))
+            .map_err(|_| invalid("monitor-local Y offset overflow"))?;
+        if sx
+            .checked_add(overlap.width)
+            .is_none_or(|v| v > monitor.bounds.width)
+            || sy
+                .checked_add(overlap.height)
+                .is_none_or(|v| v > monitor.bounds.height)
+        {
+            return Err(invalid("monitor intersection exceeds monitor bounds"));
+        }
+        let source = if bounded {
+            let x = i32::try_from(sx).map_err(|_| invalid("monitor-local X offset overflow"))?;
+            let y = i32::try_from(sy).map_err(|_| invalid("monitor-local Y offset overflow"))?;
+            monitor
+                .source
+                .capture_area(ScreenRect::new(x, y, overlap.width, overlap.height))
+        } else {
+            monitor.source.capture()
+        }
+        .map_err(|e| {
             e.context("operation", "capture monitor").context(
                 "monitor",
                 format!(
@@ -962,23 +1054,25 @@ fn compose_monitors(
                 ),
             )
         })?;
-        if source.dimensions() != (monitor.bounds.width, monitor.bounds.height) {
+        let expected = if bounded {
+            (overlap.width, overlap.height)
+        } else {
+            (monitor.bounds.width, monitor.bounds.height)
+        };
+        if source.dimensions() != expected {
             return Err(ExecutionDiagnostic::new(
                 DiagnosticKind::Backend,
                 format!(
                     "monitor capture returned {}x{} for {}x{} monitor",
                     source.width(),
                     source.height(),
-                    monitor.bounds.width,
-                    monitor.bounds.height
+                    expected.0,
+                    expected.1
                 ),
             )
             .context("operation", "validate monitor capture"));
         }
-        let sx = u32::try_from(i64::from(overlap.x) - i64::from(monitor.bounds.x))
-            .map_err(|_| invalid("monitor-local X offset overflow"))?;
-        let sy = u32::try_from(i64::from(overlap.y) - i64::from(monitor.bounds.y))
-            .map_err(|_| invalid("monitor-local Y offset overflow"))?;
+        let (sx, sy) = if bounded { (0, 0) } else { (sx, sy) };
         let dx = u32::try_from(i64::from(overlap.x) - i64::from(target.x))
             .map_err(|_| invalid("destination X offset overflow"))?;
         let dy = u32::try_from(i64::from(overlap.y) - i64::from(target.y))
@@ -1061,7 +1155,12 @@ impl ScreenCaptureBackend for WindowsScreenCaptureBackend {
         if cancelled() {
             return Err(cancelled_error());
         }
-        compose_monitors(rect, &self.monitors()?, cancelled)
+        let monitors = self.monitors()?;
+        if self.bounded {
+            compose_monitors_with_mode(rect, &monitors, cancelled, true)
+        } else {
+            compose_monitors(rect, &monitors, cancelled)
+        }
     }
 }
 
@@ -1083,6 +1182,37 @@ impl MonitorCapture for ScreenshotMonitor {
                 ExecutionDiagnostic::new(
                     DiagnosticKind::Backend,
                     format!("screenshots monitor capture failed: {e}"),
+                )
+            })
+    }
+
+    fn capture_area(&self, rect: ScreenRect) -> ExecResult<RgbaImage> {
+        // The screenshots Windows API takes physical monitor-local coordinates
+        // here. Its checked API applies DPI scaling, so validate before using
+        // the unscaled API instead.
+        if rect.x < 0
+            || rect.y < 0
+            || rect.is_empty()
+            || rect.width > i32::MAX as u32
+            || rect.height > i32::MAX as u32
+            // screenshots 0.8.10 multiplies the signed dimensions before
+            // converting the buffer length to usize.
+            || u64::from(rect.width) * u64::from(rect.height) > i32::MAX as u64
+            || (rect.x as u32)
+                .checked_add(rect.width)
+                .is_none_or(|v| v > self.0.display_info.width)
+            || (rect.y as u32)
+                .checked_add(rect.height)
+                .is_none_or(|v| v > self.0.display_info.height)
+        {
+            return Err(invalid("bounded capture exceeds monitor bounds"));
+        }
+        self.0
+            .capture_area_ignore_area_check(rect.x, rect.y, rect.width, rect.height)
+            .map_err(|e| {
+                ExecutionDiagnostic::new(
+                    DiagnosticKind::Backend,
+                    format!("screenshots bounded capture failed: {e}"),
                 )
             })
     }
@@ -1611,6 +1741,131 @@ mod windows_backend_tests {
         fn capture(&self) -> ExecResult<RgbaImage> {
             Ok(self.0.clone())
         }
+    }
+
+    struct RecordingMonitor {
+        image: RgbaImage,
+        calls: Arc<std::sync::Mutex<Vec<Option<ScreenRect>>>>,
+        bad_area: bool,
+    }
+    impl MonitorCapture for RecordingMonitor {
+        fn capture(&self) -> ExecResult<RgbaImage> {
+            self.calls.lock().unwrap().push(None);
+            Ok(self.image.clone())
+        }
+        fn capture_area(&self, rect: ScreenRect) -> ExecResult<RgbaImage> {
+            self.calls.lock().unwrap().push(Some(rect));
+            if self.bad_area {
+                return Ok(RgbaImage::new(1, 1));
+            }
+            Ok(image::imageops::crop_imm(
+                &self.image,
+                rect.x as u32,
+                rect.y as u32,
+                rect.width,
+                rect.height,
+            )
+            .to_image())
+        }
+    }
+
+    fn recording_monitor(
+        id: u64,
+        bounds: ScreenRect,
+        calls: Arc<std::sync::Mutex<Vec<Option<ScreenRect>>>>,
+        bad_area: bool,
+    ) -> CaptureMonitor {
+        CaptureMonitor {
+            bounds,
+            stable_id: id,
+            source: Arc::new(RecordingMonitor {
+                image: RgbaImage::from_fn(bounds.width, bounds.height, |x, y| {
+                    image::Rgba([id as u8, x as u8, y as u8, 255])
+                }),
+                calls,
+                bad_area,
+            }),
+        }
+    }
+
+    #[test]
+    fn bounded_capture_requests_only_monitor_local_intersections() {
+        let left = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let right = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let platform = Arc::new(CaptureFixture {
+            desktop: (-4, -2, 9, 4),
+            monitors: vec![
+                recording_monitor(2, ScreenRect::new(1, -1, 4, 3), right.clone(), false),
+                recording_monitor(1, ScreenRect::new(-4, -2, 4, 4), left.clone(), false),
+            ],
+        });
+        let backend = WindowsScreenCaptureBackend {
+            platform: platform.clone(),
+            bounded: true,
+        };
+        let image = backend
+            .capture_rect(ScreenRect::new(-2, 0, 5, 1), &|| false)
+            .unwrap();
+        assert_eq!(
+            *left.lock().unwrap(),
+            vec![Some(ScreenRect::new(2, 2, 2, 1))]
+        );
+        assert_eq!(
+            *right.lock().unwrap(),
+            vec![Some(ScreenRect::new(0, 1, 2, 1))]
+        );
+        assert_eq!(image.get_pixel(0, 0).0, [1, 2, 2, 255]);
+        assert_eq!(image.get_pixel(2, 0).0, [0, 0, 0, 255]);
+        assert_eq!(image.get_pixel(4, 0).0, [2, 1, 1, 255]);
+        left.lock().unwrap().clear();
+        right.lock().unwrap().clear();
+        backend.read_pixel(MkPoint { x: -3, y: -1 }).unwrap();
+        assert_eq!(
+            *left.lock().unwrap(),
+            vec![Some(ScreenRect::new(1, 1, 1, 1))]
+        );
+        assert!(right.lock().unwrap().is_empty());
+        left.lock().unwrap().clear();
+        WindowsScreenCaptureBackend::new(platform)
+            .capture_rect(ScreenRect::new(-3, -1, 1, 1), &|| false)
+            .unwrap();
+        assert_eq!(*left.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn bounded_capture_rejects_bad_dimensions_and_cancellation_without_fallback() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let monitors = vec![recording_monitor(
+            1,
+            ScreenRect::new(-2, 0, 3, 2),
+            calls.clone(),
+            true,
+        )];
+        let rect = ScreenRect::new(-1, 0, 2, 1);
+        assert_eq!(
+            compose_monitors_with_mode(rect, &monitors, &|| true, true)
+                .unwrap_err()
+                .kind,
+            DiagnosticKind::Cancelled
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            compose_monitors_with_mode(rect, &monitors, &|| false, true)
+                .unwrap_err()
+                .kind,
+            DiagnosticKind::Backend
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![Some(ScreenRect::new(1, 0, 2, 1))]
+        );
+        let unsupported = vec![monitor(2, ScreenRect::new(0, 0, 2, 2), [0; 4])];
+        assert_eq!(
+            compose_monitors_with_mode(ScreenRect::new(0, 0, 1, 1), &unsupported, &|| false, true)
+                .unwrap_err()
+                .kind,
+            DiagnosticKind::UnsupportedOperation
+        );
     }
     struct FailingSource;
     impl MonitorCapture for FailingSource {

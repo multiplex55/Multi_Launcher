@@ -106,8 +106,8 @@ fn frontend_backends(lifetime: &Lifetime, store: Arc<MkMacroStore>) -> multi_lau
             backends.launcher.clone(), lifetime.launcher.clone(),
         ));
         backends.window = Arc::new(visual_windows::ReadOnlyWindows::new(Arc::new(Win32WindowBackend)));
-        backends.screen = Arc::new(WindowsScreenBackend::production(store));
-        backends.screenshot_capture = Arc::new(WindowsScreenCaptureBackend::system());
+        backends.screen = Arc::new(WindowsScreenBackend::production_bounded(store));
+        backends.screenshot_capture = Arc::new(WindowsScreenCaptureBackend::bounded());
         backends.ocr = Arc::new(WindowsOcrBackend::new());
     }
     #[cfg(not(windows))]
@@ -821,10 +821,11 @@ impl NormalSubsets {
         let local_only = item.steps.iter().all(|step| matches!(step.action,
             MkAction::Delay(_) | MkAction::SetVariable { .. }))
             && matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput));
-        let visual = !local_only && item.steps.iter().all(|step| !matches!(step.action, MkAction::UnsetVariable { .. }))
+        let visual = !local_only
             && PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok();
         if !item.enabled || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
             || !(local_only || visual) || !step_fields::flat_step_rows(&item.steps)
+            || item.steps.iter().any(|step| step.action.is_structural())
         { return Self::default(); }
         let Some(selected) = selected_step_subset(Some(item), ids) else { return Self::default() };
         let Some(&first) = ids.first() else { return Self::default() };
@@ -2474,15 +2475,58 @@ mod marker_preflight_tests {
         let disabled = NormalSubsets::checked(&document, id, &[30].into(), false);
         assert!(disabled.selected.is_none());
         assert_eq!(disabled.from, Some(MkInvocationSubset::From(30)));
+        document.macros[0].steps[3].action = MkAction::UnsetVariable { name: "score".into() };
+        let unset = NormalSubsets::checked(&document, id, &[41, 2].into(), false);
+        assert_eq!(unset.selected, Some(MkInvocationSubset::Selected(vec![41, 2])));
+        assert_eq!(unset.from, Some(MkInvocationSubset::From(2)));
+        refused(NormalSubsets::checked(&document, id, &[41, 2].into(), true));
+        document.macros[0].steps[3].enabled = false;
+        refused(NormalSubsets::checked(&document, id, &[2].into(), false));
+        document.macros[0].steps[3].enabled = true;
         document.macros[0].signature.outputs.push(MkMacroOutput {
             id: MkSignatureId(1), name: "answer".into(), value_type: MkValueType::Number,
             description: String::new(),
         });
         refused(NormalSubsets::checked(&document, id, &ids, false));
         document.macros[0].signature.outputs.clear();
-        for action in [MkAction::EndIf, MkAction::UnsetVariable { name: "score".into() }] {
+        for action in [
+            MkAction::EndIf,
+            MkAction::Break,
+            MkAction::Text(multi_launcher::mkmacro::MkTextPayload {
+                text: "excluded".into(), mode: multi_launcher::mkmacro::MkTextMode::Type,
+            }),
+        ] {
             document.macros[0].steps[2].action = action;
             refused(NormalSubsets::checked(&document, id, &ids, false));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_normal_unset_subsets_compile_through_checked_visual_profile() {
+        use multi_launcher::mkmacro::MkValue;
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = vec![
+            step(1, MkAction::SetVariable { name: "score".into(), value: MkValue::Number(42.) }),
+            step(2, MkAction::UnsetVariable { name: "score".into() }),
+            step(3, MkAction::Delay(Default::default())),
+        ];
+        let baseline = store.save_authoring(&store.authoring_baseline().unwrap(), document).unwrap();
+        let item = baseline.document().macros.iter().find(|item| item.id == id).unwrap();
+        let first = item.steps[0].id;
+        let unset = item.steps[1].id;
+        let subsets = NormalSubsets::checked(baseline.document(), id, &[first, unset].into(), false);
+        for subset in [subsets.selected.unwrap(), subsets.from.unwrap()] {
+            assert!(matches!(
+                editor_run_profile(baseline.document(), id, false, &subset, false),
+                Ok(EditorRunProfile::Visual)
+            ));
+            let prepared = PreparedExplicitRun::compile_visual_with_arguments(
+                &baseline, id, false, &subset, Default::default(),
+            ).unwrap();
+            assert_eq!(prepared.kind(), ExplicitRunKind::NoInput);
         }
     }
 

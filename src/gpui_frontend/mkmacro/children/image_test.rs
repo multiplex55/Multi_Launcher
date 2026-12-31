@@ -351,7 +351,7 @@ impl Pane {
                 };
                 let search = ProductionVisualSearch::new(
                     store,
-                    Arc::new(WindowsScreenCaptureBackend::system()),
+                    Arc::new(WindowsScreenCaptureBackend::bounded()),
                 );
                 Some(
                     search

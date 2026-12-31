@@ -588,7 +588,7 @@ impl Pane {
             {
                 use multi_launcher::mkmacro::{WindowsOcrBackend, WindowsScreenCaptureBackend};
                 Some(run_test(
-                    &WindowsScreenCaptureBackend::system(),
+                    &WindowsScreenCaptureBackend::bounded(),
                     &WindowsOcrBackend::new(),
                     &spec,
                     &cancelled,

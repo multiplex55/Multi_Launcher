@@ -37,14 +37,14 @@ fn run_test(action: &MkAction, cancelled: &dyn Fn() -> bool) -> Result<String, S
     };
     evaluate(action, |payload| {
         let rgb = parse_rgb(&payload.color).map_err(|error| error.to_string())?;
-        let frame = WindowsScreenCaptureBackend::system().capture(&payload.region, cancelled)
+        let frame = WindowsScreenCaptureBackend::bounded().capture(&payload.region, cancelled)
             .map_err(|error| error.to_string())?;
         find_pixel(&frame, image::Rgba([rgb[0], rgb[1], rgb[2], 255]), payload.tolerance,
             AlphaPolicy::Ignore, PixelScanOrder::TopLeftRows, cancelled)
             .map(|point| point.map(|(x, y)| MkPoint { x, y })).map_err(|error| error.to_string())
     }, |target, color, tolerance| {
         if cancelled() { return Err("Pixel test cancelled.".into()); }
-        WindowsScreenBackend::system().pixel_matches(target, color, tolerance, &Default::default())
+        WindowsScreenBackend::system_bounded().pixel_matches(target, color, tolerance, &Default::default())
             .map_err(|error| error.to_string())
     })
 }

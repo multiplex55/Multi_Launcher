@@ -318,9 +318,9 @@ impl Pane {
         let owner = cx.weak_entity();
         let events = owner.clone();
         let paint = canvas(
-            move |bounds, _, app| {
+            move |bounds, window, app| {
                 owner
-                    .update(app, |pane, _| {
+                    .update(app, |pane, cx| {
                         let loaded = pane
                             .image_crop
                             .as_mut()
@@ -328,6 +328,17 @@ impl Pane {
                             .loaded
                             .as_mut()?;
                         if loaded.bounds != Some(bounds) {
+                            // The fit percentage is known only after layout.
+                            if loaded.zoom.is_none() && loaded.bounds.map(|old| old.size) != Some(bounds.size) {
+                                let owner = cx.weak_entity();
+                                window.defer(cx, move |_, app| {
+                                    let _ = owner.update(app, |pane, cx| {
+                                        if pane.image_crop.as_ref().is_some_and(|crop| crop.name.entity_id() == id) {
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }
                             loaded.drag = None;
                             loaded.bounds = Some(bounds);
                         }
@@ -595,10 +606,14 @@ impl Pane {
             ));
         } else if let Some(loaded) = &crop.loaded {
             let rect = loaded.selection;
+            let zoom = loaded.bounds.map_or_else(
+                || "Fit".to_owned(),
+                |bounds| format!("Zoom {:.0}%", loaded.view(bounds).zoom * 100.),
+            );
             panel = panel
                 .child(
                     Label::new(format!(
-                        "{} × {} px · Selection {}, {} · {} × {} px",
+                        "{} × {} px · Selection {}, {} · {} × {} px · {zoom}",
                         loaded.pixels.width(),
                         loaded.pixels.height(),
                         rect.x,

@@ -620,9 +620,6 @@ impl Pane {
                     pane.initialize_image_browser(window, cx);
                 }
                 pane.refresh_image_assets(cx);
-                if visual {
-                    pane.refresh_image_preview(cx);
-                }
             });
         });
     }
@@ -2511,6 +2508,9 @@ impl Pane {
                         }
                         pane.position_capture_error = None;
                         editor.error = None;
+                        if choice == ClickTarget::Image {
+                            pane.refresh_image_preview(cx);
+                        }
                         cx.notify();
                     }
                 }))

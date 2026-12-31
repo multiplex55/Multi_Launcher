@@ -41,14 +41,25 @@ impl Pane {
                 }
             }
             ClickTarget::Image => {
-                let current = fields[CLICK_PROCESS].read(cx).value();
+                let current = fields[CLICK_PROCESS].read(cx).value().to_string();
                 form = form.child(Label::new(if current.is_empty() {
                     "No reference image selected".to_owned()
-                } else { current.to_string() }).id("mkmacro-coordinate-image-current"))
+                } else { current.clone() }).id("mkmacro-coordinate-image-current"))
+                    .child(Label::new("Uses the selected image-search result without running a new search.")
+                        .id("mkmacro-coordinate-image-description").text_sm())
                     .child(Button::new("mkmacro-coordinate-image-refresh").label("Refresh Images").small()
                         .disabled(!enabled).on_click(cx.listener(|pane, _, _, cx| {
                             if pane.interactive(cx) { pane.refresh_image_assets(cx); }
                         })));
+                if !current.is_empty() {
+                    let image = multi_launcher::mkmacro::MkImageRef::from_filename(current.clone());
+                    if self.image_assets.contains(&image) {
+                        form = form.child(self.image_reference_preview(&image, cx));
+                    } else {
+                        form = form.child(Label::new(format!("Missing reference image · {current}"))
+                            .id("mkmacro-coordinate-image-missing").text_sm());
+                    }
+                }
                 for (index, image) in self.image_assets.iter().enumerate() {
                     let image = image.clone();
                     let mount = self.mount.clone();
@@ -56,7 +67,7 @@ impl Pane {
                     let field = fields[CLICK_PROCESS].entity_id();
                     form = form.child(Button::new(("mkmacro-coordinate-image", index as u64))
                         .label(image.filename().to_owned()).small().disabled(!enabled)
-                        .selected(current.as_str() == image.filename())
+                        .selected(current == image.filename())
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             if !mount.is_current() || !mount.matches(&pane.mount) || !pane.in_host(window)
                                 || !pane.interactive(cx) || window.has_active_dialog(cx) || window.has_active_prompt()
@@ -67,7 +78,9 @@ impl Pane {
                                     && editor.payload.coordinate_target_at(start) == Some(target)
                                     && editor.fields[start + CLICK_PROCESS].entity_id() == field
                             }) else { return; };
+                            if editor.fields[start + CLICK_PROCESS].read(cx).has_active_composition() { return; }
                             editor.fields[start + CLICK_PROCESS].update(cx, |field, cx| field.set_value(image.filename(), window, cx));
+                            pane.refresh_image_preview(cx);
                             cx.notify();
                         })));
                 }

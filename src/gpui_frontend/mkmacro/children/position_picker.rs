@@ -565,7 +565,7 @@ impl Pane {
         let task = cx.background_executor().spawn(async move {
             #[cfg(windows)]
             {
-                multi_launcher::mkmacro::WindowsScreenCaptureBackend::system().read_pixel(point)
+                multi_launcher::mkmacro::WindowsScreenCaptureBackend::bounded().read_pixel(point)
                     .map(|rgba| multi_launcher::mkmacro::format_rgb([rgba[0], rgba[1], rgba[2]]))
                     .map_err(|error| error.to_string())
             }
