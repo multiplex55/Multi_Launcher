@@ -3,6 +3,7 @@ use super::copy::{CopyAction, CopyHost};
 use super::*;
 use crate::gpui_frontend::note_editor::number_drag::{NumberDrag, Precision, number_drag_area};
 use eframe::egui::style::NumericColorSpace::{self, GammaByte, Linear};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::{
     Sizable as _,
     radio::{Radio, RadioGroup},
@@ -96,6 +97,44 @@ fn owns_channel<T: PartialEq>(
     (index != 3 || alpha_visible) && inputs.get(index) == Some(source)
 }
 
+fn format_help(space: NumericColorSpace) -> &'static str {
+    match space {
+        GammaByte => "Showing color values in 0-255 gamma space",
+        Linear => "Showing color values in 0-1 linear space",
+    }
+}
+
+fn format_key(key: &str, modifiers: Modifiers) -> bool {
+    modifiers == Modifiers::default() && matches!(key, "enter" | "space")
+}
+
+fn switch_format<T: ChannelHost>(
+    view: &mut T,
+    token: &Entity<InputState>,
+    space: NumericColorSpace,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    if !view.channel_current(0, token, window, cx)
+        || view.numeric_channels().is_none_or(|row| row.space != space || row.composing(cx))
+    {
+        return;
+    }
+    let next = match space {
+        GammaByte => Linear,
+        Linear => GammaByte,
+    };
+    // The replacement row has new input identities. Retire any pointer
+    // capture from this popup generation before installing it.
+    view.color_picker().focus.focus(window, cx);
+    view.color_picker_mut().invalidate_controls();
+    cx.set_global(NumericFormat(next));
+    view.open_channels(next, window, cx);
+    if let Some(row) = view.numeric_channels() {
+        row.format_focus.focus(window, cx);
+    }
+}
+
 pub(in crate::gpui_frontend) trait ChannelHost: ColorPopupHost {
     const FORMAT_ID: &'static str;
     const CHANNEL_ID: &'static str;
@@ -152,6 +191,7 @@ pub(in crate::gpui_frontend) struct NumericChannels {
     pub(super) copy: CopyAction,
     pub(super) space: NumericColorSpace,
     pub(in crate::gpui_frontend) inputs: [Entity<InputState>; 4],
+    format_focus: FocusHandle,
     drags: [Rc<RefCell<Option<NumberDrag>>>; 4],
     _subscriptions: Vec<Subscription>,
 }
@@ -203,6 +243,7 @@ impl NumericChannels {
             copy: CopyAction::new(cx),
             space,
             inputs,
+            format_focus: cx.focus_handle().tab_stop(true),
             drags: std::array::from_fn(|_| Rc::default()),
             _subscriptions: subscriptions,
         }
@@ -273,28 +314,43 @@ impl NumericChannels {
     ) -> AnyElement {
         let token = self.inputs[0].clone();
         let space = self.space;
+        let key_token = token.clone();
+        let key_focus = self.format_focus.clone();
+        let border = cx.theme().border;
+        let ring = cx.theme().ring;
         let toggle = div()
             .id(T::FORMAT_ID)
             .role(Role::Button)
-            .aria_label("Switch between gamma bytes and linear color values")
+            .aria_label(format!("Color value format {}", space))
+            .track_focus(&self.format_focus)
+            .tab_stop(true)
+            .tooltip(move |_, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(format_help(space))).into()
+            })
             .cursor_pointer()
             .flex_none()
+            .border_1()
+            .border_color(border)
+            .rounded(px(3.))
+            .px(px(3.))
+            .focus(move |style| style.border_color(ring))
             .text_sm()
             .child(space.to_string())
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if view.channel_current(0, &token, window, cx)
-                    && view
-                        .numeric_channels()
-                        .is_some_and(|row| !row.composing(cx))
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if !key_focus.is_focused(window)
+                    || !format_key(event.keystroke.key.as_str(), event.keystroke.modifiers)
+                    || !view.channel_current(0, &key_token, window, cx)
                 {
-                    let next = match space {
-                        GammaByte => Linear,
-                        Linear => GammaByte,
-                    };
-                    view.color_picker().focus.focus(window, cx);
-                    cx.set_global(NumericFormat(next));
-                    view.open_channels(next, window, cx);
+                    return;
                 }
+                window.prevent_default();
+                cx.stop_propagation();
+                if !event.is_held {
+                    switch_format(view, &key_token, space, window, cx);
+                }
+            }))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                switch_format(view, &token, space, window, cx);
                 cx.stop_propagation();
             }));
         div()
@@ -455,9 +511,9 @@ impl NumericChannels {
 
 #[cfg(test)]
 mod tests {
-    use super::owns_channel;
+    use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn popup_channel_rejects_replaced_rows_wrong_slots_and_hidden_alpha() {
         let initial = [1, 2, 3, 4];
         let replacement = [5, 6, 7, 8];
@@ -467,5 +523,114 @@ mod tests {
         assert!(!owns_channel(&initial, 3, &4, false));
         assert!(owns_channel(&initial, 3, &4, true));
         assert!(!owns_channel(&initial, 4, &4, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_keys_and_hover_help_match_the_two_stock_modes() {
+        assert!(format_key("enter", Modifiers::default()));
+        assert!(format_key("space", Modifiers::default()));
+        assert!(!format_key("tab", Modifiers::default()));
+        assert!(!format_key("enter", Modifiers { control: true, ..Modifiers::default() }));
+        assert_eq!(format_help(GammaByte), "Showing color values in 0-255 gamma space");
+        assert_eq!(format_help(Linear), "Showing color values in 0-1 linear space");
+    }
+
+    struct FormatHost {
+        picker: Picker,
+        channels: Option<NumericChannels>,
+    }
+
+    impl ColorPopupHost for FormatHost {
+        const SWATCH_ID: &'static str = "test-swatch";
+        const SWATCH_LABEL: &'static str = "Test swatch";
+        fn color_picker(&self) -> &Picker { &self.picker }
+        fn color_picker_mut(&mut self) -> &mut Picker { &mut self.picker }
+        fn picker_color(&self, _: &App) -> Option<[u8; 4]> { None }
+        fn picker_enabled(&self, _: &App) -> bool { true }
+        fn color_popup_current(&self, _: &mut Window, _: &mut Context<Self>) -> bool { true }
+        fn apply_pick(&mut self, _: Hsva, _: &mut Window, _: &mut Context<Self>) {}
+        fn popup_opened(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+        fn close_color_popup(&mut self, cx: &mut Context<Self>) {
+            self.channels = None;
+            self.picker.close(cx);
+        }
+    }
+
+    impl ChannelHost for FormatHost {
+        const FORMAT_ID: &'static str = "test-format";
+        const CHANNEL_ID: &'static str = "test-channel";
+        const BLEND_IDS: [&'static str; 3] = ["test-group", "test-normal", "test-additive"];
+        fn numeric_channels(&self) -> Option<&NumericChannels> { self.channels.as_ref() }
+        fn open_channels(&mut self, space: NumericColorSpace, window: &mut Window, cx: &mut Context<Self>) {
+            self.channels = Some(NumericChannels::new(space, self.picker.hsv.into(), window, cx));
+            cx.notify();
+        }
+        fn edit_channel(&mut self, _: usize, _: NumericColorSpace, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+    }
+
+    impl CopyHost for FormatHost {
+        const COPY_ID: &'static str = "test-copy";
+        fn numeric_channels_mut(&mut self) -> Option<&mut NumericChannels> { self.channels.as_mut() }
+        fn copy_source(&self, _: &FocusHandle, _: &mut Window, _: &mut Context<Self>) -> Option<copy::CopySource> { None }
+    }
+
+    impl Render for FormatHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.picker.focus)
+                .when_some(self.channels.as_ref(), |row, channels| row.child(channels.render(px(240.), true, cx)))
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn popup_format_is_in_tab_order_and_enter_keeps_focus_after_replacement() {
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let mut view = None;
+        let (_, visual) = app.add_window_view(|window, cx| {
+            let host = cx.new(|cx| {
+                let mut picker = Picker::new(window, cx);
+                picker.open = true;
+                let mut host = FormatHost { picker, channels: None };
+                host.open_channels(Linear, window, cx);
+                host
+            });
+            view = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let host = view.unwrap();
+        visual.update(|window, cx| {
+            window.activate_window();
+            let row = host.read(cx).channels.as_ref().unwrap();
+            row.inputs[0].focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        visual.simulate_keystrokes("shift-tab");
+        visual.update(|window, cx| {
+            let row = host.read(cx).channels.as_ref().unwrap();
+            assert!(row.copy.focus_handle().is_focused(window));
+            assert!(host.read(cx).picker.open);
+        });
+        visual.simulate_keystrokes("shift-tab");
+        visual.update(|window, cx| {
+            let row = host.read(cx).channels.as_ref().unwrap();
+            assert!(row.format_focus.is_focused(window));
+            assert!(host.read(cx).picker.open);
+        });
+        visual.simulate_keystrokes("enter");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let row = host.read(cx).channels.as_ref().unwrap();
+            assert_eq!(row.space, GammaByte);
+            assert!(row.format_focus.is_focused(window));
+            assert!(host.read(cx).picker.open);
+        });
+        visual.simulate_keystrokes("space");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let row = host.read(cx).channels.as_ref().unwrap();
+            assert_eq!(row.space, Linear);
+            assert!(row.format_focus.is_focused(window));
+            assert!(host.read(cx).picker.open);
+        });
     }
 }

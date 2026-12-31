@@ -57,6 +57,7 @@ pub(super) fn list_live_status_label(status: &PinLiveStatus) -> String {
         PinLiveStatus::Paused => "Paused".into(),
         PinLiveStatus::TemporarilyUnavailable(reason) => format!("Temporarily unavailable · {reason}"),
         PinLiveStatus::SourceClosed => "Source closed · frozen frame".into(),
+        PinLiveStatus::Cancelled => "Capture cancelled · frozen frame".into(),
         PinLiveStatus::Error(error) => format!("Error · {error}"),
     }
 }
@@ -66,7 +67,7 @@ pub(super) fn list_live_toggle_label(status: &PinLiveStatus) -> &'static str {
 }
 
 pub(super) fn list_live_toggle_available(status: &PinLiveStatus) -> bool {
-    !matches!(status, PinLiveStatus::SourceClosed | PinLiveStatus::Error(_))
+    !matches!(status, PinLiveStatus::SourceClosed | PinLiveStatus::Cancelled | PinLiveStatus::Error(_))
 }
 
 fn list_live_action(rendered: &PinLiveStatus, current: &PinLiveStatus) -> Option<Control> {
@@ -292,6 +293,9 @@ impl Render for PinView {
                 multi_launcher::pinboard::live::PinLiveStatus::SourceClosed => {
                     "Source closed".to_owned()
                 }
+                multi_launcher::pinboard::live::PinLiveStatus::Cancelled => {
+                    "Capture cancelled · frozen frame".to_owned()
+                }
                 multi_launcher::pinboard::live::PinLiveStatus::Error(reason) => {
                     format!("Capture error: {reason}")
                 }
@@ -301,6 +305,7 @@ impl Render for PinView {
                     status,
                     multi_launcher::pinboard::live::PinLiveStatus::Paused
                         | multi_launcher::pinboard::live::PinLiveStatus::SourceClosed
+                        | multi_launcher::pinboard::live::PinLiveStatus::Cancelled
                         | multi_launcher::pinboard::live::PinLiveStatus::Error(_)
                 ))
             }))
@@ -826,6 +831,7 @@ impl PinWindow {
                             let mut last = None;
                             loop {
                                 let status = source.status();
+                                let cancelled = matches!(status, PinLiveStatus::Cancelled);
                                 let frame = source.current_frame();
                                 let pixels = if let Some(frame) =
                                     frame.filter(|frame| Some(frame.sequence) != last)
@@ -862,6 +868,10 @@ impl PinWindow {
                                         }
                                         let _ = live_owner.update(cx, |root, cx| {
                                             if root.pinboard_host.windows.get(&id).is_some_and(|host| host.mount == mount && host.active.load(Ordering::Acquire)) {
+                                                if cancelled {
+                                                    root.pinboard.update(cx, |board, _| board.begin_cancelled_live_retirement(id));
+                                                    root.drive_retired_pin_workers(cx);
+                                                }
                                                 if let Some(list) = &root.pinboard_list_view
                                                     && root.floating_workspace_mount_is_current(pinboard_list::KEY, list.read(cx).mount, cx)
                                                 { list.update(cx, |_, cx| cx.notify()); }
@@ -1733,6 +1743,22 @@ pub(super) fn change_from_list(
 }
 
 impl RootWindow {
+    fn drive_retired_pin_workers(&mut self, cx: &mut Context<Self>) {
+        let workers = self.pinboard.read(cx).claim_live_retirements();
+        for worker in workers {
+            cx.spawn(async move |root, cx| {
+                let result = cx.background_executor().spawn(async move { worker.join() }).await;
+                if let Err(error) = result { tracing::error!(%error, "Could not retire live pin"); }
+                let _ = root.update(cx, |root, cx| {
+                    root.pinboard.update(cx, |board, cx| {
+                        board.retired_live_workers_drained();
+                        cx.notify();
+                    });
+                });
+            }).detach();
+        }
+    }
+
     pub(super) fn cancel_pin_for_close(&mut self, cx: &mut Context<Self>) {
         self.restart_status = Some(WAIT.into());
         self.pinboard_host.cancel();
@@ -1755,6 +1781,7 @@ impl RootWindow {
                 board.close(mount.id);
                 cx.notify();
             });
+            self.drive_retired_pin_workers(cx);
             if let Some(list) = &self.pinboard_list_view {
                 list.update(cx, |_, cx| cx.notify());
             }
@@ -1994,6 +2021,7 @@ impl RootWindow {
             }
             cx.notify();
         }
+        self.drive_retired_pin_workers(cx);
         progress
     }
 
@@ -2337,12 +2365,13 @@ mod tests {
         assert!(!session.click(list_receipt.is_current(), true, mount, mount, &PinLiveStatus::Live));
         let status = session.status.clone();
         assert!(session.click(list_receipt.is_current(), true, mount, mount, &status));
-        for terminal in [PinLiveStatus::SourceClosed, PinLiveStatus::Error("lost".into())] {
+        for terminal in [PinLiveStatus::SourceClosed, PinLiveStatus::Cancelled, PinLiveStatus::Error("lost".into())] {
             session.status = terminal.clone();
             assert!(!list_live_toggle_available(&terminal));
             assert!(!session.click(list_receipt.is_current(), true, mount, mount, &terminal));
         }
         assert_eq!(list_live_status_label(&PinLiveStatus::SourceClosed), "Source closed · frozen frame");
+        assert_eq!(list_live_status_label(&PinLiveStatus::Cancelled), "Capture cancelled · frozen frame");
         assert_eq!(list_live_status_label(&PinLiveStatus::Error("lost".into())), "Error · lost");
         list.retire();
         session.status = PinLiveStatus::Paused;

@@ -271,14 +271,20 @@ pub(super) fn checked_launch_with(
     anyhow::bail!("Indexed applications require Windows")
 }
 
+#[cfg(any(windows, test))]
+fn submit_index(coordinator: &IndexCoordinator, config: IndexConfig, activity: &multi_launcher::activity::ActivityCenter) -> Result<u64, multi_launcher::indexer::coordinator::CoordinatorError> {
+    coordinator.submit_with_activity(config, activity)
+}
+
 fn scan(
     config: IndexConfig,
     cancelled: Arc<AtomicBool>,
     slot: Arc<Mutex<Option<Arc<IndexCoordinator>>>>,
+    activity: multi_launcher::activity::ActivityCenter,
 ) -> anyhow::Result<Snapshot> {
     #[cfg(not(windows))]
     {
-        let _ = (config, cancelled, slot);
+        let _ = (config, cancelled, slot, activity);
         anyhow::bail!("Indexed applications require Windows")
     }
     #[cfg(windows)]
@@ -312,7 +318,7 @@ fn scan(
             }
             *guard = Some(coordinator.clone());
         }
-        let generation = coordinator.submit(config.clone())?;
+        let generation = submit_index(&coordinator, config.clone(), &activity)?;
         let _ = coordinator.wait_for_completion(generation)?;
         let receipt = coordinator
             .take_result()
@@ -485,9 +491,10 @@ impl RootWindow {
         let cancelled = operation.cancelled.clone();
         let slot = operation.coordinator.clone();
         let scan_config = config.clone();
+        let activity = self.activity_center.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { scan(scan_config, cancelled, slot) });
+            .spawn(async move { scan(scan_config, cancelled, slot, activity) });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let result = task.await;
@@ -527,6 +534,10 @@ impl RootWindow {
                         root.indexed_applications.status =
                             Some("Index result was superseded.".into())
                     }
+                    Err(error) if matches!(error.downcast_ref::<multi_launcher::indexer::coordinator::CoordinatorError>(),
+                        Some(multi_launcher::indexer::coordinator::CoordinatorError::Cancelled(_))) => {
+                        root.indexed_applications.status = Some("Index scan cancelled.".into());
+                    }
                     Err(error) => {
                         root.indexed_applications.status =
                             Some(format!("Could not scan application index: {error:#}"))
@@ -545,6 +556,17 @@ mod tests {
     use multi_launcher::actions::Action;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, atomic::AtomicBool};
+
+    #[::core::prelude::v1::test]
+    fn index_submission_publishes_to_shared_activity() {
+        use multi_launcher::activity::{ActivityCenter, ActivityOperation, ActivityOwner};
+        use multi_launcher::indexer::coordinator::{IndexConfig, IndexCoordinator};
+        let center = ActivityCenter::new();
+        let coordinator = IndexCoordinator::new().unwrap();
+        let generation = super::submit_index(&coordinator, IndexConfig::new(Vec::new(), None), &center).unwrap();
+        assert!(center.snapshot().rows.iter().any(|row| row.key.owner() == ActivityOwner::Indexing
+            && row.key.incarnation().get() == generation && row.operation == ActivityOperation::IndexActions));
+    }
 
     fn row(path: &str) -> Action {
         Action {

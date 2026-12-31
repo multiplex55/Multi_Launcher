@@ -12,6 +12,12 @@ use multi_launcher::file_search::{
     settings::FileSearchSettings,
 };
 
+fn activity_coordinator(settings: FileSearchSettings, activity: &multi_launcher::activity::ActivityCenter) -> SearchCoordinator {
+    let mut coordinator = SearchCoordinator::from_settings(settings);
+    coordinator.attach_activity_center(activity.clone());
+    coordinator
+}
+
 mod diagnostics;
 mod jump;
 mod rg_recovery;
@@ -496,6 +502,7 @@ pub(super) struct FileSearchView {
     title_focus: FocusHandle,
     resize_focus: FocusHandle,
     coordinator: SearchCoordinator,
+    activity_center: multi_launcher::activity::ActivityCenter,
     term: Entity<InputState>,
     filter: Entity<InputState>,
     refinement: refinement::Refinement,
@@ -573,6 +580,7 @@ impl FileSearchView {
         cx: &mut Context<Self>,
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
+        activity: multi_launcher::activity::ActivityCenter,
         settings: FileSearchSettings,
         native: Option<NativeWindow>,
     ) -> Self {
@@ -631,7 +639,8 @@ impl FileSearchView {
             collapsed: false, title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             root,
             admission,
-            coordinator: SearchCoordinator::from_settings(settings.clone()),
+            coordinator: activity_coordinator(settings.clone(), &activity),
+            activity_center: activity,
             settings,
             term,
             filter,
@@ -1019,7 +1028,7 @@ impl FileSearchView {
         if self.active.take().is_some() {
             self.coordinator.cancel_and_retire();
             // Close the retired receiver so queued results cannot delay the next search.
-            self.coordinator = SearchCoordinator::from_settings(self.settings.clone());
+            self.coordinator = activity_coordinator(self.settings.clone(), &self.activity_center);
         }
         self.validating = false;
         self.pending_row_search = None;
@@ -4125,7 +4134,8 @@ impl RootWindow {
             let root = cx.entity().downgrade();
             let admission = self.restart_admission.clone();
             let settings = self.file_search_settings.clone();
-            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, settings, Some(native)));
+            let activity = self.activity_center.clone();
+            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, activity, settings, Some(native)));
             view.update(cx, |view, cx| {
                 view.gesture_cold = Some(GestureColdFileSearch { owner: cx.entity().entity_id(), previous, receipt,
                     origin: origin.clone(), source: view.mount_receipt.clone() });
@@ -4147,7 +4157,8 @@ impl RootWindow {
         let view = if let Some(view) = &self.file_search { view.clone() } else {
             let root = cx.entity().downgrade(); let admission = self.restart_admission.clone();
             let settings = self.file_search_settings.clone();
-            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, settings, Some(native)));
+            let activity = self.activity_center.clone();
+            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, activity, settings, Some(native)));
             self.file_search = Some(view.clone()); view
         };
         let started = view.update(cx, |view, cx| {
@@ -4183,7 +4194,8 @@ impl RootWindow {
             let admission = Arc::clone(&self.restart_admission);
             let settings = self.file_search_settings.clone();
             let native = self.native_window;
-            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, settings, native));
+            let activity = self.activity_center.clone();
+            let view = cx.new(|cx| FileSearchView::new(window, cx, root, admission, activity, settings, native));
             self.file_search = Some(view.clone());
             view
         };
@@ -4232,7 +4244,7 @@ mod layout_tests {
         let handle = app.open_window(size(px(1518.0), px(970.0)), |window, cx| {
             AttachedHost(cx.new(|cx| FileSearchView::new(
                 window, cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()),
-                FileSearchSettings::default(), None,
+                multi_launcher::activity::ActivityCenter::new(), FileSearchSettings::default(), None,
             )))
         });
         let view = handle.update(&mut app, |host, _, _| host.0.clone()).unwrap();
@@ -4288,6 +4300,34 @@ mod typed_tests {
     use super::{ProbeOwner, ProbeRequest, ScopedReceipt, TypedIntent, validated_root_matches};
     use multi_launcher::file_search::request::RootScope;
     use std::{collections::HashSet, path::PathBuf};
+
+    #[::core::prelude::v1::test]
+    fn search_coordinators_share_activity_after_replacement() {
+        use multi_launcher::activity::{ActivityCenter, ActivityOperation, ActivityOwner};
+        use multi_launcher::file_search::{model::{SearchKind, SearchRequest, SearchScope}, settings::FileSearchSettings};
+        let center = ActivityCenter::new();
+        let mut coordinator = super::activity_coordinator(FileSearchSettings::default(), &center);
+        let request = || SearchRequest {
+            kind: SearchKind::Filename, scope: SearchScope::Roots { roots: Vec::new() },
+            text: "needle".into(), case_sensitive: false, include_hidden_files: false,
+            max_results: 10, max_file_size_bytes: 1024, included_extensions: Vec::new(),
+            excluded_extensions: Vec::new(), excluded_directory_names: Vec::new(),
+            filename_match_mode: multi_launcher::file_search::model::FilenameMatchMode::RankedSubstring,
+            content_match_mode: multi_launcher::file_search::model::ContentMatchMode::ExactPhrase,
+            whole_word: false, file_type_filter: multi_launcher::file_search::model::FileTypeFilter::FilesAndDirectories,
+            metadata_preferences: Default::default(), metadata: Default::default(),
+        };
+        let first = coordinator.start_search(request());
+        coordinator.cancel_and_retire();
+        drop(coordinator);
+        let mut replacement = super::activity_coordinator(FileSearchSettings::default(), &center);
+        let second = replacement.start_search(request());
+        let snapshot = center.snapshot();
+        assert_eq!(snapshot.rows.iter().filter(|row| row.key.owner() == ActivityOwner::FileSearch
+            && row.operation == ActivityOperation::SearchFiles).count(), 2);
+        assert_eq!(first, second); // The center also assigns a distinct operation ID.
+        replacement.cancel_and_retire();
+    }
 
     #[test]
     fn gesture_cold_commit_and_rollback_require_exact_live_hosts() {

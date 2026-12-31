@@ -455,7 +455,7 @@ impl Render for HashGeneratorWindow {
                         .text_size(px(metrics.small_text_size))
                         .line_height(px(metrics.line_height)))
                     .child(
-                        jump_render.wrap(Textarea::new(&self.expected)
+                        jump_render.wrap(Input::new(&self.expected)
                             .font_family(mono_family.clone())
                             .text_size(mono_size)
                             .aria_label("Expected digest")
@@ -588,7 +588,59 @@ impl Render for HashGeneratorWindow {
 #[cfg(test)]
 mod tests {
     use super::{comparison_feedback, ComparisonFeedback};
+    use super::super::{hash_expected_draft, new_hash_expected_input, Input, InputState};
     use multi_launcher::hash_generator::HashComparison;
+
+    #[::core::prelude::v1::test]
+    fn expected_digest_preserves_loaded_text_until_the_field_is_edited() {
+        assert_eq!(hash_expected_draft(" 00aF ", " 00aF "), " 00aF ");
+        assert_eq!(hash_expected_draft("ABCDEF", "ABC\r\nDEF"), "ABC\r\nDEF");
+        assert_eq!(hash_expected_draft("ABCXDEF", "ABC\r\nDEF"), "ABCXDEF");
+        assert_eq!(hash_expected_draft("new", "old"), "new");
+    }
+
+    #[::core::prelude::v1::test]
+    fn expected_digest_is_single_line_and_transfers_selection_between_hosts() {
+        use gpui_kit::{AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, Window, px, size};
+        struct Probe { source: Entity<InputState>, destination: Entity<InputState> }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui_kit::div().child(Input::new(&self.source)).child(Input::new(&self.destination))
+            }
+        }
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let host = app.open_window(size(px(500.), px(160.)), |window, cx| {
+            let source = cx.new(|cx| new_hash_expected_input(window, cx, "ABC\r\nDEF".into(), false));
+            let destination = cx.new(|cx| new_hash_expected_input(window, cx, "ABC\r\nDEF".into(), true));
+            Probe { source, destination }
+        });
+        let mut visual = gpui_test::VisualTestContext::from_window(host.into(), &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        host.update(&mut app, |probe, window, cx| {
+            let source = probe.source.read(cx);
+            assert!(source.is_single_line());
+            assert_eq!(source.value().as_str(), "ABCDEF");
+            source.focus_handle(cx).focus(window, cx);
+        }).unwrap();
+        visual.simulate_keystrokes("enter shift-enter");
+        host.update(&mut app, |probe, window, cx| {
+            let source = probe.source.clone(); let destination = probe.destination.clone();
+            assert_eq!(source.read(cx).value().as_str(), "ABCDEF");
+            assert!(source.read(cx).focus_handle(cx).is_focused(window));
+            source.update(cx, |source, cx| source.set_selected_range_with_direction(1..4, true, cx));
+            let receipt = source.read(cx).preflight_transfer_to(&destination.read(cx)).unwrap();
+            let transfer = source.read(cx).validate_transfer_to(&destination.read(cx), receipt).unwrap();
+            source.update(cx, |source, cx| destination.update(cx, |destination, cx|
+                destination.apply_prevalidated_transfer_from(source, transfer, cx))).unwrap();
+            assert_eq!(destination.read(cx).value().as_str(), "ABCDEF");
+            assert_eq!(destination.read(cx).selected_range(), 1..4);
+            assert!(destination.read(cx).is_selection_reversed());
+            let receipt = source.read(cx).preflight_transfer_to(&destination.read(cx)).unwrap();
+            destination.update(cx, |destination, cx| destination.set_value("changed", window, cx));
+            assert!(source.read(cx).validate_transfer_to(&destination.read(cx), receipt).is_err());
+        }).unwrap();
+    }
 
     #[test]
     fn comparison_feedback_matches_stock_wording_and_semantics() {

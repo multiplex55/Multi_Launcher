@@ -943,10 +943,29 @@ impl PreparedPaths {
         token: &super::worker::CancellationToken,
         report: impl FnMut(super::folder_runtime::FolderScanProgress),
     ) -> Result<(), String> {
+        self.load_folder_observed(token, None, report)
+    }
+
+    /// Publish checked scans and content comparisons to the shared Activity center.
+    pub fn load_folder_with_activity(
+        &mut self,
+        token: &super::worker::CancellationToken,
+        center: &crate::activity::ActivityCenter,
+        report: impl FnMut(super::folder_runtime::FolderScanProgress),
+    ) -> Result<(), String> {
+        self.load_folder_observed(token, Some(center), report)
+    }
+
+    fn load_folder_observed(
+        &mut self,
+        token: &super::worker::CancellationToken,
+        center: Option<&crate::activity::ActivityCenter>,
+        report: impl FnMut(super::folder_runtime::FolderScanProgress),
+    ) -> Result<(), String> {
         let DiffView::FolderCompare(state) = &mut self.view else {
             return Err("Expected a Folder comparison.".into());
         };
-        self.roots = Some(super::folder_runtime::scan_prepared(state, token, report, self.roots.as_ref())?);
+        self.roots = Some(super::folder_runtime::scan_prepared(state, token, report, self.roots.as_ref(), center)?);
         Ok(())
     }
 

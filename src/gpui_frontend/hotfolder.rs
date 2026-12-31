@@ -1399,13 +1399,8 @@ fn directory_label(text: String) -> Label {
     Label::new(text).w_full().min_w(px(0.)).whitespace_normal()
 }
 
-fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
-    let state = if rule.enabled {
-        "Enabled in saved rules"
-    } else {
-        "Disabled"
-    };
-    let action = match &rule.action {
+fn action_summary(action: &RuleAction) -> String {
+    match action {
         RuleAction::Rename { prefix, suffix } => {
             format!("Rename with prefix {prefix:?} and suffix {suffix:?}")
         }
@@ -1415,7 +1410,10 @@ fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
             format!("Registered action {}", reference.action_id)
         }
         RuleAction::MkMacro { macro_id, .. } => format!("MkMacro ID {macro_id}"),
-    };
+    }
+}
+
+fn scope_summary(rule: &HotFolderRule) -> String {
     let trigger = match rule.trigger {
         RuleTrigger::NewFile => "new file",
         RuleTrigger::ModifiedFile => "modified file",
@@ -1439,6 +1437,22 @@ fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
         (None, false) => format!("extensions {}", rule.filter.extensions.join(", ")),
         (None, true) => "all filenames".into(),
     };
+    format!("{trigger} · {scope} · {filter} · temporary files {temporary}")
+}
+
+fn capability_summary(capability: &ActionCapability) -> String {
+    match capability {
+        ActionCapability::Supported { enablement } => format!("Available ({enablement:?})"),
+        ActionCapability::Unsupported { reason }
+        | ActionCapability::Unavailable { reason }
+        | ActionCapability::Invalid { reason } => (*reason).to_owned(),
+    }
+}
+
+fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
+    let state = if rule.enabled { "Enabled in saved rules" } else { "Disabled" };
+    let action = action_summary(&rule.action);
+    let scope = scope_summary(rule);
     div()
         .id(SharedString::from(rule.id.as_str().to_owned()))
         .flex()
@@ -1452,9 +1466,7 @@ fn rule_row(rule: &HotFolderRule) -> impl IntoElement + use<> {
             "Watching: {}",
             rule.watched_root.display()
         )).id(format!("hf-rule-root-{}", rule.id.as_str())))
-        .child(Label::new(format!(
-            "{trigger} · {scope} · {filter} · temporary files {temporary}"
-        )).id(format!("hf-rule-trigger-{}", rule.id.as_str())))
+        .child(Label::new(scope).id(format!("hf-rule-trigger-{}", rule.id.as_str())))
 }
 
 impl Render for HotFolderView {
@@ -1505,9 +1517,15 @@ impl HotFolderView {
                 _ => None,
             };
             return body
-                .child(Label::new(format!("Confirm enabling {}", preview.rule.name)).id("hf-enable-name"))
-                .child(Label::new(format!("Watching: {}", preview.rule.watched_root.display())).id("hf-enable-root"))
-                .child(Label::new(format!("Action: {:?}", preview.rule.action)).id("hf-enable-action"))
+                .child(directory_label(format!("Confirm enabling {}", preview.rule.name)).id("hf-enable-name"))
+                .child(directory_label(format!("Watching: {}", preview.rule.watched_root.display())).id("hf-enable-root"))
+                .child(directory_label(format!("Action: {}", action_summary(&preview.rule.action))).id("hf-enable-action"))
+                .child(directory_label(scope_summary(&preview.rule)).id("hf-enable-scope"))
+                .child(directory_label(format!(
+                    "This authorization is bound to rule revision {} and the selected target configuration fingerprint.",
+                    preview.resulting_revision,
+                )).id("hf-enable-revision"))
+                .child(directory_label(format!("Capability: {}", capability_summary(&preview.capability))).id("hf-enable-capability"))
                 .when_some(path_notice, |body, notice| body.child(Label::new(notice).id("hf-enable-notice").w_full().whitespace_normal()))
                 .child(div().flex().gap_1()
                     .child(self.jump.button(Button::new("hotfolder-confirm-enable").small().label("Confirm Enable").on_click(cx.listener(move |view, _, window, cx| view.preview_action(receipt, id, true, window, cx))), "hotfolder-confirm-enable", "Confirm Enable", self.snapshot.as_ref().is_some_and(|s| s.revision == preview.expected_revision), cx))
@@ -2454,6 +2472,46 @@ mod tests {
     };
     use multi_launcher::{platform::app_data::AppDataRoot, hotfolder::{HOT_FOLDER_RULES_FORMAT_VERSION, HotFolderStoreError, HotFolderRulesStore, HotFolderRulesSnapshot}};
     use std::collections::{HashMap, HashSet};
+
+    #[::core::prelude::v1::test]
+    fn enable_review_summarizes_scope_and_actions_without_configuration_data() {
+        use super::{action_summary, capability_summary, scope_summary, ActionCapability, HotFolderRule, RuleAction, RuleTrigger};
+        use multi_launcher::universal_actions::{action_ids, PersistableActionTargetRef, PersistedUniversalActionRef};
+        let fingerprint: multi_launcher::hotfolder::ConfigurationFingerprint =
+            serde_json::from_value(serde_json::json!("a".repeat(64))).unwrap();
+        let mut rule = HotFolderRule::new("Review", "watch", RuleAction::Copy { destination: "out".into() });
+        assert_eq!(action_summary(&rule.action), "Copy → out");
+        assert!(scope_summary(&rule).contains("new file · direct children · all filenames · temporary files skipped"));
+        rule.trigger = RuleTrigger::ModifiedFile;
+        rule.include_subfolders = true;
+        rule.include_temporary_files = true;
+        rule.filter.glob = Some("*.txt".into());
+        rule.filter.extensions = vec!["txt".into(), "md".into()];
+        let scope = scope_summary(&rule);
+        assert!(scope.contains("modified file · root and subfolders"));
+        assert!(scope.contains("glob \"*.txt\" and extensions txt, md"));
+        assert!(scope.contains("temporary files included"));
+        assert_eq!(action_summary(&RuleAction::Move { destination: "out".into() }), "Move → out");
+        assert!(action_summary(&RuleAction::Rename { prefix: "pre".into(), suffix: "post".into() }).contains("prefix \"pre\" and suffix \"post\""));
+        assert_eq!(action_summary(&RuleAction::MkMacro { macro_id: 42, configuration_fingerprint: fingerprint.clone() }), "MkMacro ID 42");
+        let registered = RuleAction::RegisteredLauncherAction {
+            reference: PersistedUniversalActionRef {
+                target: Some(PersistableActionTargetRef::CustomAction {
+                    action: multi_launcher::actions::Action {
+                        label: "Tool".into(), desc: String::new(), action: "tool.exe".into(),
+                        args: Some("--private-argument".into()),
+                    },
+                }),
+                action_id: action_ids::RESULT_EXECUTE,
+            },
+            configuration_fingerprint: fingerprint,
+        };
+        let summary = action_summary(&registered);
+        assert!(summary.contains("Registered action"));
+        assert!(!summary.contains(&"a".repeat(64)));
+        assert!(!summary.contains("--private-argument"));
+        assert_eq!(capability_summary(&ActionCapability::Unavailable { reason: "Unavailable" }), "Unavailable");
+    }
 
     #[test]
     fn typed_cached_controls_pause_and_resume_the_retained_driver() {

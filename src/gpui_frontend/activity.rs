@@ -83,7 +83,7 @@ fn owner_available(owner: ActivityOwner) -> bool {
 enum NavigationReceipt {
     Tool,
     LauncherFocus,
-    Folder(u64, u64),
+    Diff(super::diff_view::ActivityDiffReceipt),
     Screenshot(u64, floating_workspace::MountIdentity),
     #[cfg(windows)]
     Transfer(multi_launcher::file_transfer::TransferJobId),
@@ -115,9 +115,9 @@ fn navigation_receipt(root: &RootWindow, key: ActivityKey, cx: &App) -> Option<N
     if !owner_available(key.owner()) { return None; }
     match key.owner() {
         ActivityOwner::Indexing | ActivityOwner::Ocr => Some(NavigationReceipt::LauncherFocus),
-        ActivityOwner::FolderCompare => {
-            root.activity_folder_receipt(cx).map(|(session, id)| NavigationReceipt::Folder(session, id))
-        }
+        ActivityOwner::FolderCompare => root.activity_diff_receipt(cx).map(NavigationReceipt::Diff),
+        ActivityOwner::FileSearch if root.plugin_membership_uncertain || !root.file_search_membership_enabled() => None,
+        ActivityOwner::Macro if !root.mkmacro_open_allowed() => None,
         ActivityOwner::Screenshot => root.screenshot_editors.iter().filter_map(|(&id, editor)| {
             let mount = editor.read(cx).activity_mount()?;
             root.floating_workspace_mount_is_current(
@@ -187,7 +187,7 @@ impl ActivityView {
             || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx) { return None; }
         let contexts = window.context_stack();
         if ["PopupMenu", "Dialog", "AlertDialog", "List"].iter().any(|name| context_stack_has_primary(&contexts, name)) { return None; }
-        self.root.update(cx, |root, cx| {
+        self.root.update(cx, |root, _| {
             if !root.activity_view.as_ref().is_some_and(|view| view.entity_id() == expected_view)
                 || !root.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
                 || root.favorites_toolbar_visibility_revision(window).is_none()
@@ -255,40 +255,41 @@ impl ActivityView {
                     }) { return; }
                 let key_current = root.activity_center.snapshot().rows.iter().any(|row| row.key == key);
                 if !navigation_still_current(key_current, receipt, navigation_receipt(root, key, cx)) {
-                    #[cfg(windows)]
-                    if key.owner() == ActivityOwner::FileTransfer {
-                        let owner = cx.weak_entity();
-                        window.defer(cx, move |window, app| {
-                            let _ = owner.update(app, |root, cx| {
-                                if root.restart_admission.is_fenced() || !window.is_window_active()
-                                    || window.has_active_prompt() || window.has_active_dialog(cx)
-                                    || root.native_window != Some(native) || !native_window_is_valid(native)
-                                    || current_foreground_identity() != Some(native.identity)
-                                    || checked_native_window(window).ok().flatten() != Some(native)
-                                    || !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                                    || !root.root_visibility.is_current(revision, true)
-                                    || root.action_sheet.is_some() || root.context_favorite_popup.is_some()
-                                    || !root.activity_view.as_ref().is_some_and(|view| {
-                                        let view = view.read(cx);
-                                        closed_activity_current(view.open, closed_epoch, view.refresh_epoch)
-                                    }) { return; }
-                                root.open_activity(None, window, cx);
-                                if let Some(view) = &root.activity_view {
-                                    view.update(cx, |view, cx| {
-                                        view.cancel_status = Some("Transfer activity has expired.");
-                                        cx.notify();
+                    let owner = cx.weak_entity();
+                    window.defer(cx, move |window, app| {
+                        let _ = owner.update(app, |root, cx| {
+                            if root.restart_admission.is_fenced() || !window.is_window_active()
+                                || window.has_active_prompt() || window.has_active_dialog(cx)
+                                || root.native_window != Some(native) || !native_window_is_valid(native)
+                                || current_foreground_identity() != Some(native.identity)
+                                || checked_native_window(window).ok().flatten() != Some(native)
+                                || !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                || !root.root_visibility.is_current(revision, true)
+                                || root.action_sheet.is_some() || root.context_favorite_popup.is_some()
+                                || !root.activity_view.as_ref().is_some_and(|view| {
+                                    let view = view.read(cx);
+                                    closed_activity_current(view.open, closed_epoch, view.refresh_epoch)
+                                }) { return; }
+                            root.open_activity(None, window, cx);
+                            if let Some(view) = &root.activity_view {
+                                view.update(cx, |view, cx| {
+                                    view.cancel_status = Some(if key.owner() == ActivityOwner::FileTransfer {
+                                        "Transfer activity has expired."
+                                    } else {
+                                        "This activity is no longer available."
                                     });
-                                }
-                            });
+                                    cx.notify();
+                                });
+                            }
                         });
-                    }
+                    });
                     return;
                 }
                 match key.owner() {
                     ActivityOwner::Indexing | ActivityOwner::Ocr => root.query.focus_handle(cx).focus(window, cx),
                     ActivityOwner::FolderCompare => {
-                        if let NavigationReceipt::Folder(session, id) = receipt {
-                            root.reveal_activity_folder((session, id), window, cx);
+                        if let NavigationReceipt::Diff(receipt) = receipt {
+                            root.reveal_activity_diff(receipt, key, window, cx);
                         }
                     }
                     ActivityOwner::Screenshot => {
@@ -543,7 +544,8 @@ impl Render for ActivityView {
                     line.child(Label::new("Transfer activity has expired.").id(format!("activity-expired-{}", key.operation_id().get()))))
                 .when(can_navigate, |line| line.child(
                     Button::new(SharedString::from(format!("activity-open-{}", key.operation_id().get())))
-                        .label("Open owner tool").on_click(cx.listener(move |this, _, window, cx| this.navigate(key, view_id, epoch, window, cx)))
+                        .label("Open owner tool").tab_stop(true)
+                        .on_click(cx.listener(move |this, _, window, cx| this.navigate(key, view_id, epoch, window, cx)))
                 ))
                 .when(eligible_cancel(row, key, current_hash), |line| line.child(
                     Button::new(SharedString::from(format!("activity-cancel-{}", key.operation_id().get())))
@@ -635,12 +637,22 @@ mod tests {
     #[::core::prelude::v1::test]
     fn expired_navigation_restores_only_the_same_closed_activity() {
         use super::NavigationReceipt;
+        use super::super::diff_view::ActivityDiffReceipt;
         assert!(super::navigation_still_current(true, NavigationReceipt::Tool, Some(NavigationReceipt::Tool)));
         assert!(!super::navigation_still_current(false, NavigationReceipt::Tool, Some(NavigationReceipt::Tool)));
         assert!(!super::navigation_still_current(true, NavigationReceipt::Tool, None));
         assert!(super::closed_activity_current(false, 7, 7));
         assert!(!super::closed_activity_current(true, 7, 7));
         assert!(!super::closed_activity_current(false, 7, 8));
+        let diff = NavigationReceipt::Diff(ActivityDiffReceipt::Retained(3, 7));
+        assert!(super::navigation_still_current(true, diff, Some(diff)));
+        assert!(!super::navigation_still_current(false, diff, Some(diff)));
+        assert!(!super::navigation_still_current(true, diff,
+            Some(NavigationReceipt::Diff(ActivityDiffReceipt::Retained(3, 8)))));
+        assert!(!super::navigation_still_current(true, diff,
+            Some(NavigationReceipt::Diff(ActivityDiffReceipt::Retained(4, 7)))));
+        assert!(!super::navigation_still_current(true, diff,
+            Some(NavigationReceipt::Diff(ActivityDiffReceipt::Cold))));
     }
 
     #[::core::prelude::v1::test]

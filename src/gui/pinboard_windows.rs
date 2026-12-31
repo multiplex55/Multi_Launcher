@@ -190,7 +190,7 @@ impl LiveDisplayPreparation {
     fn is_terminal(&self) -> bool {
         matches!(
             self.status(),
-            PinLiveStatus::SourceClosed | PinLiveStatus::Error(_)
+            PinLiveStatus::SourceClosed | PinLiveStatus::Cancelled | PinLiveStatus::Error(_)
         )
     }
 
@@ -432,7 +432,9 @@ fn spawn_live_display_preparation(
                 let published_sequence = prepared_frame.sequence;
                 drop(frame);
 
-                if source.is_cancelled() {
+                if source.is_cancelled()
+                    && source.current_frame().is_none_or(|current| current.sequence != published_sequence)
+                {
                     continue;
                 }
                 if let Ok(mut state) = prepared.lock() {
@@ -474,7 +476,7 @@ fn spawn_live_display_preparation(
 fn is_terminal_live_status(status: &PinLiveStatus) -> bool {
     matches!(
         status,
-        PinLiveStatus::SourceClosed | PinLiveStatus::Error(_)
+        PinLiveStatus::SourceClosed | PinLiveStatus::Cancelled | PinLiveStatus::Error(_)
     )
 }
 
@@ -486,6 +488,7 @@ fn live_status_label(status: &PinLiveStatus) -> String {
             format!("Temporarily unavailable · {reason}")
         }
         PinLiveStatus::SourceClosed => "Source closed · frozen frame".into(),
+        PinLiveStatus::Cancelled => "Capture cancelled · frozen frame".into(),
         PinLiveStatus::Error(error) => format!("Error · {error}"),
     }
 }
@@ -813,6 +816,7 @@ pub(crate) struct PinWindowPresenter {
     actions: PinActionWorker,
     capture_feedback: Option<String>,
     capture_feedback_closed: Arc<AtomicBool>,
+    cancelled_live_wake: Arc<AtomicBool>,
     capture_feedback_viewport_id: egui::ViewportId,
     pending_parent_cleanup: bool,
     pin_list_focus_requested: bool,
@@ -874,6 +878,7 @@ impl PinWindowPresenter {
             actions: PinActionWorker::with_action_targets(save_picker, clipboard),
             capture_feedback: None,
             capture_feedback_closed: Arc::new(AtomicBool::new(false)),
+            cancelled_live_wake: Arc::new(AtomicBool::new(false)),
             capture_feedback_viewport_id: egui::ViewportId::from_hash_of((
                 "pinboard-capture-feedback",
                 process_id,
@@ -962,6 +967,7 @@ impl PinWindowPresenter {
         let mut callbacks = Vec::new();
         let mut close_viewports = Vec::new();
         let mut removed_retired = false;
+        let cancelled_live_wake = self.cancelled_live_wake.clone();
         let (root_native_identity, shutting_down, native_api) = {
             let Ok(mut registry) = self.registry.lock() else {
                 return;
@@ -1089,6 +1095,7 @@ impl PinWindowPresenter {
                     });
                     if let Some(preparation) = runtime.image_source.live_preparation() {
                         let child_ctx = ctx.clone();
+                        let callback_cancelled_live_wake = cancelled_live_wake.clone();
                         let weak_runtime = Arc::downgrade(&runtime);
                         let weak_preparation = Arc::downgrade(preparation);
                         let notifier: PinLiveChildWake = Arc::new(move || {
@@ -1103,11 +1110,19 @@ impl PinWindowPresenter {
                             }
                             if let Some(preparation) = weak_preparation.upgrade() {
                                 preparation.wake();
+                                if matches!(preparation.status(), PinLiveStatus::Cancelled) {
+                                    callback_cancelled_live_wake.store(true, Ordering::Release);
+                                    child_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                }
                             }
                             child_ctx.request_repaint_of(runtime.viewport_id);
                         });
                         preparation.set_child_wake(Arc::clone(&notifier));
                         pin.set_live_child_wake_notifier(Some(notifier));
+                        if pin.live_status() == Some(PinLiveStatus::Cancelled) {
+                            cancelled_live_wake.store(true, Ordering::Release);
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                     }
                     registry.pins.insert(pin.id(), runtime);
                 }
@@ -1777,6 +1792,31 @@ impl PinWindowPresenter {
 
     /// Applies child lifecycle and worker receipts on the launcher logic tick.
     pub(crate) fn poll(&mut self, ctx: &egui::Context, board: &mut Pinboard) {
+        // Activity cancellation leaves the pin and its frozen image open.
+        // Retain the worker on the board while joining it off the UI thread.
+        if self.cancelled_live_wake.swap(false, Ordering::AcqRel) {
+            let cancelled = board.pins().filter(|pin| pin.live_status() == Some(PinLiveStatus::Cancelled))
+                .map(|pin| pin.id()).collect::<Vec<_>>();
+            for id in cancelled {
+                board.begin_cancelled_live_retirement(id);
+            }
+            board.retired_live_workers_drained();
+            for worker in board.claim_live_retirements() {
+                let wake = ctx.clone();
+                let retry = worker.clone();
+                let pending = self.cancelled_live_wake.clone();
+                if let Err(error) = std::thread::Builder::new().name("pin-live-retirement".into()).spawn(move || {
+                    if let Err(error) = worker.join() { tracing::error!(%error, "Could not retire cancelled live pin"); }
+                    pending.store(true, Ordering::Release);
+                    wake.request_repaint_of(egui::ViewportId::ROOT);
+                }) {
+                    retry.release_background_join();
+                    self.cancelled_live_wake.store(true, Ordering::Release);
+                    tracing::error!(%error, "Could not start live pin retirement waiter");
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            }
+        }
         if let Ok(mut registry) = self.registry.lock() {
             registry.root_context = Some(ctx.clone());
         }

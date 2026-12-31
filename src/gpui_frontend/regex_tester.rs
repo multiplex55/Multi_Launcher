@@ -1677,6 +1677,7 @@ impl RegexWorkspace {
                     .child(
                         self.mount.jump.wrap(
                             Input::new(&self.pattern)
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .disabled(self.rehosting || self.admission.is_fenced())
                                 .aria_label("Pattern"),
                             super::regex_jump::Role::Pattern,
@@ -1736,6 +1737,7 @@ impl RegexWorkspace {
                     element.child(
                         self.mount.jump.wrap(
                             div().relative().size_full().child(Textarea::new(&self.text)
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .readonly(self.rehosting || self.admission.is_fenced())
                                 .h_full()
                                 .aria_label("Test Text"))

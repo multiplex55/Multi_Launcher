@@ -33,6 +33,7 @@ pub enum PinLiveStatus {
     Paused,
     TemporarilyUnavailable(String),
     SourceClosed,
+    Cancelled,
     Error(String),
 }
 
@@ -61,6 +62,7 @@ struct FrameSlotState {
     frame: Option<PinLiveFrameLease>,
     status: PinLiveStatus,
     cancelled: bool,
+    retain_cancelled_frame: bool,
     publication_epoch: u64,
 }
 
@@ -83,6 +85,7 @@ impl PinLiveFrameSlot {
                     "Waiting for the first source frame".into(),
                 ),
                 cancelled: false,
+                retain_cancelled_frame: false,
                 publication_epoch: 0,
             }),
         }
@@ -123,7 +126,11 @@ impl PinLiveFrameSlot {
 
     fn current_frame(&self) -> Option<PinLiveFrameLease> {
         let state = self.state.lock().ok()?;
-        (!state.cancelled).then(|| state.frame.clone()).flatten()
+        // An Activity cancellation freezes the last published frame for the
+        // still-open pin. Closing the pin still revokes the frame normally.
+        (!state.cancelled || state.retain_cancelled_frame)
+            .then(|| state.frame.clone())
+            .flatten()
     }
 
     fn status(&self) -> PinLiveStatus {
@@ -219,7 +226,20 @@ impl PinLiveFrameSlot {
             && let Ok(mut state) = self.state.lock()
         {
             state.cancelled = true;
+            state.retain_cancelled_frame = false;
         }
+    }
+
+    fn cancel_from_activity(&self, generation: PinCaptureGeneration) {
+        let Ok(mut state) = self.state.lock() else { return; };
+        if generation != self.generation || state.cancelled {
+            return;
+        }
+        state.cancelled = true;
+        state.retain_cancelled_frame = true;
+        state.status = PinLiveStatus::Cancelled;
+        drop(state);
+        self.notify_child();
     }
 
     fn has_frame(&self) -> bool {
@@ -232,7 +252,7 @@ impl PinLiveFrameSlot {
 fn is_terminal_status(status: &PinLiveStatus) -> bool {
     matches!(
         status,
-        PinLiveStatus::SourceClosed | PinLiveStatus::Error(_)
+        PinLiveStatus::SourceClosed | PinLiveStatus::Cancelled | PinLiveStatus::Error(_)
     )
 }
 
@@ -515,7 +535,7 @@ impl PinLiveCaptureSession {
                     signal.cancel();
                 }
                 if let Some(slot) = cancel_slot.upgrade() {
-                    slot.cancel(generation);
+                    slot.cancel_from_activity(generation);
                 }
             });
         }
@@ -630,6 +650,14 @@ impl PinLiveCaptureSession {
         self.source.status()
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.source.is_cancelled()
+    }
+
+    pub(crate) fn owns_worker(&self) -> bool {
+        self.worker.is_some()
+    }
+
     pub(crate) fn set_child_wake_notifier(&self, notifier: Option<PinLiveChildWake>) {
         self.source.set_child_wake_notifier(notifier);
     }
@@ -713,10 +741,20 @@ impl PinLiveCaptureSession {
 
     pub(crate) fn cancel_and_take_worker(&mut self) -> Option<RetiredLiveWorker> {
         self.cancel();
-        self.worker.take().map(|worker| RetiredLiveWorker {
-            worker,
-            activity: self.activity.take(),
-        })
+        self.take_worker()
+    }
+
+    /// Move the cancelled worker to its joining owner while retaining the
+    /// frozen frame and source status in the open pin.
+    pub(crate) fn take_cancelled_worker(&mut self) -> Option<RetiredLiveWorker> {
+        if self.status() != PinLiveStatus::Cancelled {
+            return None;
+        }
+        self.take_worker()
+    }
+
+    fn take_worker(&mut self) -> Option<RetiredLiveWorker> {
+        self.worker.take().map(|worker| RetiredLiveWorker::new(worker, self.activity.take()))
     }
 
     /// Creates a real bounded live-session owner for the generated native
@@ -831,26 +869,89 @@ impl Drop for PinLiveCaptureSession {
     }
 }
 
-pub(crate) struct RetiredLiveWorker {
-    worker: JoinHandle<()>,
-    activity: Option<ActivityTask>,
+/// The board and an optional background waiter share ownership of one join.
+/// Keeping the receipt on the board preserves shutdown and worker-budget checks.
+#[derive(Clone)]
+#[must_use = "join the live capture worker to confirm retirement"]
+pub struct RetiredLiveWorker {
+    inner: Arc<RetiredLiveWorkerInner>,
+}
+
+struct RetiredLiveWorkerInner {
+    state: Mutex<RetiredLiveWorkerState>,
+    changed: Condvar,
+    join_scheduled: AtomicBool,
+}
+
+enum RetiredLiveWorkerState {
+    Pending(JoinHandle<()>, Option<ActivityTask>),
+    Joining,
+    Joined(bool),
 }
 
 impl RetiredLiveWorker {
-    pub(crate) fn is_finished(&self) -> bool {
-        self.worker.is_finished()
+    fn new(worker: JoinHandle<()>, activity: Option<ActivityTask>) -> Self {
+        Self {
+            inner: Arc::new(RetiredLiveWorkerInner {
+                state: Mutex::new(RetiredLiveWorkerState::Pending(worker, activity)),
+                changed: Condvar::new(),
+                join_scheduled: AtomicBool::new(false),
+            }),
+        }
     }
 
-    pub(crate) fn join(self) -> thread::Result<()> {
-        let result = self.worker.join();
-        if let Some(activity) = self.activity {
+    pub(crate) fn is_finished(&self) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*state {
+            RetiredLiveWorkerState::Pending(worker, _) => {
+                !self.inner.join_scheduled.load(Ordering::Acquire) && worker.is_finished()
+            }
+            RetiredLiveWorkerState::Joining => false,
+            RetiredLiveWorkerState::Joined(_) => true,
+        }
+    }
+
+    pub(crate) fn claim_background_join(&self) -> bool {
+        !self.inner.join_scheduled.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn release_background_join(&self) {
+        self.inner.join_scheduled.store(false, Ordering::Release);
+    }
+
+    /// May block until the native capture worker exits. Call off the UI thread.
+    pub fn join(&self) -> Result<(), String> {
+        let (worker, activity) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match &*state {
+                    RetiredLiveWorkerState::Pending(..) => {
+                        let RetiredLiveWorkerState::Pending(worker, activity) =
+                            std::mem::replace(&mut *state, RetiredLiveWorkerState::Joining)
+                        else { unreachable!() };
+                        break (worker, activity);
+                    }
+                    RetiredLiveWorkerState::Joining => {
+                        state = self.inner.changed.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    RetiredLiveWorkerState::Joined(ok) => {
+                        return if *ok { Ok(()) } else { Err("window capture worker terminated unexpectedly".into()) };
+                    }
+                }
+            }
+        };
+        let result = worker.join();
+        if let Some(activity) = activity {
             if result.is_ok() {
                 activity.retirement_confirmed();
             } else {
                 activity.retirement_unavailable();
             }
         }
-        result
+        *self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            RetiredLiveWorkerState::Joined(result.is_ok());
+        self.inner.changed.notify_all();
+        result.map_err(|_| "window capture worker terminated unexpectedly".to_owned())
     }
 }
 
@@ -2081,7 +2182,7 @@ mod tests {
     use crate::activity::{ActivityCancelResult, ActivityLifecycle};
     use crate::mkmacro::ScreenRect;
     use crate::pinboard::source::PinSourceWindowIdentity;
-    use crate::pinboard::{PinCaptureGeneration, SharedImageBudget};
+    use crate::pinboard::{PinCaptureGeneration, PinCaptureIdentity, PinCaptureOperationId, Pinboard, SharedImageBudget};
     use std::sync::atomic::Ordering;
 
     fn binding(crop: PinSourceCrop) -> PinSourceBinding {
@@ -2094,6 +2195,72 @@ mod tests {
             captured_bounds: ScreenRect::new(-20, 15, 12, 10),
             crop,
         }
+    }
+
+    fn staged_activity_pin(center: &ActivityCenter) -> (Pinboard, PinCaptureIdentity) {
+        let mut board = Pinboard::default();
+        let identity = board.reserve_live_capture(PinCaptureOperationId::new(1).unwrap()).unwrap();
+        board.reserve_selected_rect(identity, ScreenRect::new(-17, 17, 2, 2)).unwrap();
+        let reservation = board.take_live_reservation(identity).unwrap();
+        let binding = binding(PinSourceCrop { x: 3, y: 2, width: 2, height: 2 });
+        let backend = test_support::FakePinLiveCaptureBackend {
+            first_image: RgbaImage::from_pixel(2, 2, image::Rgba([7, 8, 9, 255])),
+            first_content_size: (12, 10),
+            stream: Mutex::new(None),
+            first_frame_gate: None,
+        };
+        let mut session = backend.start_with_activity(
+            binding, identity.generation, reservation, board.gpu_budget(), center.clone(),
+        ).unwrap();
+        session.wait_first_frame_result(Duration::from_secs(2)).unwrap().unwrap();
+        board.stage_live_capture(identity, binding, session).unwrap();
+        (board, identity)
+    }
+
+    #[test]
+    fn activity_cancelled_published_pin_keeps_frame_and_retires_without_closing() {
+        let center = ActivityCenter::new();
+        let (mut board, identity) = staged_activity_pin(&center);
+        let id = board.commit_capture(identity).unwrap();
+        let source = board.get(id).unwrap().live_frame_source().unwrap();
+        let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes = wake_count.clone();
+        source.set_child_wake_notifier(Some(Arc::new(move || { wakes.fetch_add(1, Ordering::AcqRel); })));
+        let frame = source.current_frame().unwrap();
+        let key = center.snapshot().rows[0].key;
+        assert_eq!(center.request_cancel(key), ActivityCancelResult::Requested);
+        assert!(wake_count.load(Ordering::Acquire) > 0);
+        assert_eq!(source.status(), PinLiveStatus::Cancelled);
+        assert_eq!(source.current_frame().unwrap().sequence, frame.sequence);
+        assert_eq!(board.get(id).unwrap().current_image_handle().unwrap().pixels().get_pixel(0, 0).0, [7, 8, 9, 255]);
+        assert!(!board.pause_live(id));
+        assert!(!board.resume_live(id));
+        assert!(board.begin_cancelled_live_retirement(id));
+        assert!(!board.begin_cancelled_live_retirement(id));
+        let workers = board.claim_live_retirements();
+        assert_eq!(workers.len(), 1);
+        assert!(board.claim_live_retirements().is_empty());
+        workers[0].join().unwrap();
+        assert!(board.retired_live_workers_drained());
+        let row = center.snapshot().rows.remove(0);
+        assert_eq!(row.lifecycle, ActivityLifecycle::Terminal(ActivityOutcome::Cancelled));
+        assert_eq!(row.retirement, ActivityRetirement::Confirmed);
+        assert!(board.close(id));
+        assert!(source.current_frame().is_none());
+    }
+
+    #[test]
+    fn activity_cancel_between_staging_and_commit_never_publishes_a_pin() {
+        let center = ActivityCenter::new();
+        let (mut board, identity) = staged_activity_pin(&center);
+        let key = center.snapshot().rows[0].key;
+        assert_eq!(center.request_cancel(key), ActivityCancelResult::Requested);
+        assert_eq!(board.commit_capture(identity), Err(crate::pinboard::PinboardError::CaptureNotReady));
+        assert!(board.is_empty());
+        board.shutdown_live_sessions_and_join().unwrap();
+        let row = center.snapshot().rows.remove(0);
+        assert_eq!(row.lifecycle, ActivityLifecycle::Terminal(ActivityOutcome::Cancelled));
+        assert_eq!(row.retirement, ActivityRetirement::Confirmed);
     }
 
     #[test]

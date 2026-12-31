@@ -9,6 +9,9 @@ pub(super) fn attach(
     activity: &ActivityCenter,
     macros: &Lifetime,
 ) {
+    // Playback has its own activity lifecycle and remains available without
+    // the timer session.
+    macros.bind_activity(activity.clone());
     let Some(session) = session else { return };
     session.enable_calendar();
     // TransferJobs reports through this same center. Its terminal facts are

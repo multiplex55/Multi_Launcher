@@ -5,6 +5,7 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use multi_launcher::{
+    activity::ActivityCenter,
     diff::{
         folder_runtime::FolderScanProgress,
         model::{
@@ -63,9 +64,14 @@ fn remounted_diff(old: MountIdentity, generation: u64) -> MountIdentity {
     MountIdentity { generation, session_epoch: old.session_epoch }
 }
 
-fn retained_folder_receipt(mount: MountIdentity, workspace: &DiffWorkspace) -> Option<(u64, u64)> {
-    matches!(workspace.current_view.view, DomainView::FolderCompare(_))
-        .then_some((mount.session_epoch, workspace.current_view.id))
+fn retained_diff_receipt(mount: MountIdentity, workspace: &DiffWorkspace) -> (u64, u64) {
+    (mount.session_epoch, workspace.current_view.id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivityDiffReceipt {
+    Cold,
+    Retained(u64, u64),
 }
 
 fn show_text_draft(view: &DomainView, view_id: u64, folder_draft: Option<u64>) -> bool {
@@ -262,7 +268,7 @@ fn load_prepared(
     settings: DiffConfigV1,
     cancellation: &CancellationToken,
 ) -> Result<LoadedPaths, String> {
-    load_with_progress(prepared, settings, cancellation, false, false, |_| {})
+    load_with_progress(prepared, settings, cancellation, false, false, None, |_| {})
 }
 
 fn load_with_progress(
@@ -271,6 +277,7 @@ fn load_with_progress(
     cancellation: &CancellationToken,
     start_watch: bool,
     start_file_watch: bool,
+    activity_center: Option<&ActivityCenter>,
     report: impl FnMut(FolderScanProgress),
 ) -> Result<LoadedPaths, String> {
     let mut watch = None;
@@ -305,7 +312,11 @@ fn load_with_progress(
             if start_watch {
                 watch = Some(prepared.watch_folder().map(Box::new));
             }
-            prepared.load_folder(cancellation, report)?;
+            if let Some(center) = activity_center {
+                prepared.load_folder_with_activity(cancellation, center, report)?;
+            } else {
+                prepared.load_folder(cancellation, report)?;
+            }
             let DomainView::FolderCompare(state) = prepared.view() else {
                 return Err("Expected a Folder comparison.".into());
             };
@@ -630,19 +641,33 @@ mod tests {
         assert!(!super::diff_transfer_allowed(true, false, true, false, false, false, true));
     }
     #[::core::prelude::v1::test]
-    fn retained_folder_receipt_survives_remount_and_rejects_replacement() {
+    fn retained_diff_receipt_survives_remount_and_rejects_replacement() {
         let mount = MountIdentity { generation: 2, session_epoch: 2 };
         let mut workspace = super::DiffWorkspace::default();
         let prepared = super::PreparedPaths::from_folder_rescan(Default::default());
         let id = workspace.adopt_prepared_paths(prepared);
         let before = workspace.current_view.view.clone();
-        let receipt = super::retained_folder_receipt(mount, &workspace).unwrap();
+        let receipt = super::retained_diff_receipt(mount, &workspace);
         let remounted = super::remounted_diff(mount, 3);
-        assert_eq!(super::retained_folder_receipt(remounted, &workspace), Some((2, id)));
+        assert_eq!(super::retained_diff_receipt(remounted, &workspace), (2, id));
         assert_eq!(workspace.current_view.view, before);
         let replacement = workspace.adopt_prepared_paths(super::PreparedPaths::from_folder_rescan(Default::default()));
         assert_ne!(replacement, id);
-        assert_ne!(super::retained_folder_receipt(remounted, &workspace), Some(receipt));
+        assert_ne!(super::retained_diff_receipt(remounted, &workspace), receipt);
+    }
+
+    #[::core::prelude::v1::test]
+    fn activity_diff_receipt_preserves_a_text_child_and_back_stack() {
+        let mount = MountIdentity { generation: 2, session_epoch: 2 };
+        let mut workspace = super::DiffWorkspace::default();
+        let parent = workspace.adopt_prepared_paths(super::PreparedPaths::from_folder_rescan(Default::default()));
+        let child = workspace.push_memory_text_compare();
+        let child_view = workspace.current_view.view.clone();
+        assert_ne!(child, parent);
+        assert_eq!(super::retained_diff_receipt(mount, &workspace), (2, child));
+        assert_eq!(workspace.current_view.view, child_view);
+        assert!(workspace.back());
+        assert_eq!(super::retained_diff_receipt(mount, &workspace), (2, parent));
     }
 
     #[::core::prelude::v1::test]
@@ -955,6 +980,37 @@ mod tests {
         assert!(refresh.load_folder(&token, |_| {}).is_err());
         assert!(watcher.close_and_wait(Duration::from_secs(3)));
         assert!(replacement_watch.close_and_wait(Duration::from_secs(3)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn checked_folder_load_publishes_both_scan_activities() {
+        use multi_launcher::activity::{ActivityCenter, ActivityLifecycle, ActivityOperation, ActivityOutcome, ActivityOwner};
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = ["left", "right"].map(|side| {
+            let path = fixture.path().join(side);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join(format!("{side}.txt")), side).unwrap();
+            path.to_string_lossy().into_owned()
+        });
+        let token = CancellationToken::default();
+        let prepared = super::PreparedPaths::resolve(paths, &DiffConfigV1::default(), &token).unwrap();
+        let center = ActivityCenter::new();
+        let loaded = super::load_with_progress(prepared, DiffConfigV1::default(), &token, false, false,
+            Some(&center), |_| {}).unwrap();
+        assert!(matches!(loaded.prepared.view(), super::DomainView::FolderCompare(_)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let rows = loop {
+            let rows = center.snapshot().rows;
+            if rows.len() == 2 && rows.iter().all(|row| row.lifecycle.is_terminal()) { break rows; }
+            assert!(Instant::now() < deadline, "folder scans did not settle: {rows:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(rows.iter().all(|row| row.key.owner() == ActivityOwner::FolderCompare
+            && row.operation == ActivityOperation::CompareFolders
+            && row.lifecycle == ActivityLifecycle::Terminal(ActivityOutcome::Completed)));
+        assert_ne!(rows[0].key, rows[1].key);
     }
 
     #[test]
@@ -1455,6 +1511,7 @@ pub(super) struct DiffView {
     pub(super) mount: MountIdentity,
     root: WeakEntity<RootWindow>,
     running: Rc<std::cell::Cell<bool>>,
+    activity_center: ActivityCenter,
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
     popout_focus: FocusHandle,
@@ -1666,10 +1723,6 @@ impl DiffView {
         diff_callback_current(self.mount, mount, self.current(window, cx))
     }
 
-    pub(super) fn activity_folder_receipt(&self) -> Option<(u64, u64)> {
-        retained_folder_receipt(self.mount, &self.workspace)
-    }
-
     pub(super) fn picker_pending(&self) -> bool {
         self.path_picker.is_some() || self.export.pending() || self.save.pending() || self.input_read.pending()
     }
@@ -1680,6 +1733,7 @@ impl DiffView {
         receipt: MountReceipt,
         root: WeakEntity<RootWindow>,
         running: Rc<std::cell::Cell<bool>>,
+        activity_center: ActivityCenter,
         settings: DiffConfigV1,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1700,6 +1754,7 @@ impl DiffView {
             mount,
             root,
             running,
+            activity_center,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             popout_focus: cx.focus_handle(),
@@ -2015,6 +2070,7 @@ impl DiffView {
         }.unwrap_or(&self.workspace.settings).clone();
         let worker_cancellation = cancellation.clone();
         let worker_progress = progress.clone();
+        let activity_center = self.activity_center.clone();
         let task = cx.background_executor().spawn(async move {
             let start_watch = matches!(
                 &target,
@@ -2047,6 +2103,7 @@ impl DiffView {
                 &worker_cancellation,
                 start_watch,
                 start_file_watch,
+                Some(&activity_center),
                 |snapshot| {
                     if let Ok(mut latest) = worker_progress.lock() {
                         *latest = Some(snapshot);
@@ -3157,7 +3214,8 @@ impl RootWindow {
                 let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
                 let root = cx.weak_entity();
                 let running = self.diff_running.clone();
-                self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, self.diff_preferences.clone(), window, cx)));
+                self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running,
+                    self.activity_center.clone(), self.diff_preferences.clone(), window, cx)));
                 self.floating_workspace.mount(KEY, mount);
                 Some(mount)
             };
@@ -3177,7 +3235,8 @@ impl RootWindow {
             let mount = MountIdentity { generation: mount_receipt.generation(), session_epoch: mount_receipt.owner_identity() };
             let root = cx.weak_entity();
             let running = self.diff_running.clone();
-            cx.new(|cx| DiffView::new(mount, owner, mount_receipt, root, running, self.diff_preferences.clone(), window, cx))
+            cx.new(|cx| DiffView::new(mount, owner, mount_receipt, root, running,
+                self.activity_center.clone(), self.diff_preferences.clone(), window, cx))
         };
         let mount = view.update(cx, |view, cx| {
             if retained { view.replace_host(source.host, Some(native), window, cx); }
@@ -3253,14 +3312,30 @@ impl RootWindow {
         }
     }
 
-    pub(super) fn activity_folder_receipt(&self, cx: &App) -> Option<(u64, u64)> {
-        let view = self.diff_view.as_ref()?.read(cx);
-        if view.open && if view.popout {
-            !self.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == view.host && p.native == view.native)
-        } else { !self.floating_workspace.is_mounted(KEY, view.mount) } {
+    pub(super) fn activity_diff_receipt(&self, cx: &App) -> Option<ActivityDiffReceipt> {
+        if self.plugin_membership_uncertain
+            || !self.diff_membership_enabled()
+            || self.restart_admission.is_fenced()
+        {
             return None;
         }
-        view.activity_folder_receipt()
+        let Some(view) = self.diff_view.as_ref().map(|view| view.read(cx)) else {
+            return (self.diff_host.popup.is_none() && !self.diff_host.blocks_close()
+                && !self.diff_running.get()).then_some(ActivityDiffReceipt::Cold);
+        };
+        if view.rehosting || view.provisional_open.is_some() || view.gesture_open.is_some()
+            || if view.open {
+                !view.receipt.is_current() || if view.popout {
+                    !self.diff_host.popup.as_ref().is_some_and(|p| p.window.window_id() == view.host && p.native == view.native)
+                } else { !self.floating_workspace.is_mounted(KEY, view.mount) }
+            } else {
+                self.diff_host.popup.is_some() || self.diff_host.blocks_close() || view.action_blocked(cx)
+            }
+        {
+            return None;
+        }
+        let (session, id) = retained_diff_receipt(view.mount, &view.workspace);
+        Some(ActivityDiffReceipt::Retained(session, id))
     }
 
     fn attach_retained_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<MountIdentity> {
@@ -3287,19 +3362,31 @@ impl RootWindow {
         Some(mount)
     }
 
-    pub(super) fn reveal_activity_folder(&mut self, receipt: (u64, u64), window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() || self.activity_folder_receipt(cx) != Some(receipt) {
+    pub(super) fn reveal_activity_diff(&mut self, receipt: ActivityDiffReceipt, key: multi_launcher::activity::ActivityKey,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.activity_diff_receipt(cx) != Some(receipt)
+            || !self.activity_center.snapshot().rows.iter().any(|row| row.key == key) {
             return;
         }
         if self.diff_host.popup.is_some() {
             self.reveal_hosted_popup_if::<DiffView>(window, cx,
-                move |root, cx| root.activity_folder_receipt(cx) == Some(receipt),
+                move |root, cx| root.activity_diff_receipt(cx) == Some(receipt)
+                    && root.activity_center.snapshot().rows.iter().any(|row| row.key == key),
                 |view, window, cx| view.focus(window, cx));
             return;
         }
-        if let Some(mount) = self.attach_retained_diff(window, cx) {
-            self.raise_floating_workspace_window(KEY, mount, window, cx);
-            cx.notify();
+        match receipt {
+            ActivityDiffReceipt::Cold => {
+                // There is no retained workspace. An empty payload opens the default
+                // workspace and open_payload returns before changing any inputs.
+                self.open_diff_view(DiffOpenPayload { left: None, right: None }, window, cx);
+            }
+            ActivityDiffReceipt::Retained(..) => {
+                if let Some(mount) = self.attach_retained_diff(window, cx) {
+                    self.raise_floating_workspace_window(KEY, mount, window, cx);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -3334,7 +3421,8 @@ impl RootWindow {
             let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
             let root = cx.weak_entity();
             let running = self.diff_running.clone();
-            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running, self.diff_preferences.clone(), window, cx)));
+            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, owner, receipt, root, running,
+                self.activity_center.clone(), self.diff_preferences.clone(), window, cx)));
             self.floating_workspace.mount(KEY, mount);
             mount
         };

@@ -3353,7 +3353,7 @@ impl RootWindow {
         self.open_mkmacro_destination(None, window, cx);
     }
 
-    fn mkmacro_open_allowed(&self) -> bool {
+    pub(super) fn mkmacro_open_allowed(&self) -> bool {
         !(self.restart_admission.is_fenced() || self.plugin_membership_uncertain
             || self.plugin_membership_pending == Some(multi_launcher::settings::PluginMembershipTarget::MkMacro)
             || self.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("mkmacro")))

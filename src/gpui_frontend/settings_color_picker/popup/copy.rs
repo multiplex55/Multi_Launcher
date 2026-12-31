@@ -64,6 +64,11 @@ impl CopyAction {
         self.error = None;
     }
 
+    #[cfg(test)]
+    pub(super) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     pub(super) fn button<T: CopyHost>(
         &self,
         token: Entity<InputState>,

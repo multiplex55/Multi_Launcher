@@ -121,6 +121,7 @@ pub enum CoordinatorError {
     WorkerSpawn(String),
     Closed,
     WorkerTerminated(WorkerTermination),
+    Cancelled(u64),
     GenerationExhausted,
     NotifierIdExhausted,
     NotifierAlreadyAttached,
@@ -143,6 +144,7 @@ impl std::fmt::Display for CoordinatorError {
             Self::WorkerTerminated(reason) => {
                 write!(formatter, "index worker terminated: {reason:?}")
             }
+            Self::Cancelled(generation) => write!(formatter, "index request {generation} was cancelled"),
             Self::GenerationExhausted => formatter.write_str("index request generation exhausted"),
             Self::NotifierIdExhausted => formatter.write_str("index notifier ID exhausted"),
             Self::NotifierAlreadyAttached => {
@@ -226,6 +228,7 @@ struct CoordinatorState {
     active_cancellation: Option<Arc<AtomicBool>>,
     pending: Option<ScanRequest>,
     result: Option<Arc<IndexCompletion>>,
+    cancelled_generation: Option<u64>,
     acknowledged_generation: Option<u64>,
     notifier: Option<AttachedNotifier>,
     next_notifier_id: Option<u64>,
@@ -244,6 +247,7 @@ impl Default for CoordinatorState {
             active_cancellation: None,
             pending: None,
             result: None,
+            cancelled_generation: None,
             acknowledged_generation: None,
             notifier: None,
             next_notifier_id: Some(1),
@@ -379,7 +383,20 @@ impl IndexCoordinator {
                     ActivityOperation::IndexActions,
                 )?;
                 let cancel = Arc::clone(&cancellation);
-                task.set_cancel_handler(move || cancel.store(true, Ordering::Release));
+                let shared = Arc::downgrade(&self.shared);
+                task.set_cancel_handler(move || {
+                    if let Some(shared) = shared.upgrade() {
+                        {
+                            let mut state = shared.state();
+                            if !state.closed && state.result.is_none() && state.acknowledged_generation != Some(generation)
+                                && state.latest.as_ref().is_some_and(|latest| latest.generation == generation) {
+                                cancel.store(true, Ordering::Release);
+                                state.cancelled_generation = Some(generation);
+                            }
+                        };
+                        shared.changed.notify_all();
+                    } else { cancel.store(true, Ordering::Release); }
+                });
                 Some(task)
             });
             state.latest = Some(RequestIdentity {
@@ -393,6 +410,7 @@ impl IndexCoordinator {
                 activity,
             });
             state.result = None;
+            state.cancelled_generation = None;
             (
                 generation,
                 replaced_pending.and_then(|request| request.activity),
@@ -533,6 +551,9 @@ impl IndexCoordinator {
                     requested: generation,
                     current,
                 });
+            }
+            if state.cancelled_generation == Some(generation) {
+                return Err(CoordinatorError::Cancelled(generation));
             }
             if state.acknowledged_generation == Some(generation) {
                 return Err(CoordinatorError::ResultAlreadyAcknowledged(generation));
@@ -794,22 +815,16 @@ fn worker_loop(shared: Arc<Shared>, scanner: Scanner) {
                 std::panic::resume_unwind(payload);
             }
         };
-        if let Some(activity) = request.activity.as_ref() {
-            let outcome = if request.cancellation.load(Ordering::Acquire)
-                || matches!(&disposition, ScanDisposition::Cancelled)
-            {
-                ActivityOutcome::Cancelled
-            } else if matches!(&disposition, ScanDisposition::Failed(_)) {
-                ActivityOutcome::Failed
-            } else {
-                ActivityOutcome::Completed
-            };
-            let diagnostic = matches!(outcome, ActivityOutcome::Failed)
-                .then_some(crate::activity::ActivityDiagnostic::WorkerFailed);
-            activity.finish(outcome, diagnostic, ActivityRetirement::Unavailable);
-        }
+        let mut activity_outcome = if matches!(&disposition, ScanDisposition::Failed(_)) {
+            ActivityOutcome::Failed
+        } else if matches!(&disposition, ScanDisposition::Cancelled) {
+            ActivityOutcome::Cancelled
+        } else { ActivityOutcome::Completed };
         let callback = {
             let mut state = shared.state();
+            if request.cancellation.load(Ordering::Acquire) {
+                activity_outcome = ActivityOutcome::Cancelled;
+            }
             if state
                 .active_cancellation
                 .as_ref()
@@ -817,7 +832,7 @@ fn worker_loop(shared: Arc<Shared>, scanner: Scanner) {
             {
                 state.active_cancellation = None;
             }
-            if state.closed || request.cancellation.load(Ordering::Acquire) {
+            if state.closed {
                 None
             } else {
                 let current = state.latest.as_ref().is_some_and(|identity| {
@@ -827,6 +842,7 @@ fn worker_loop(shared: Arc<Shared>, scanner: Scanner) {
                     None
                 } else {
                     let outcome = match disposition {
+                        _ if request.cancellation.load(Ordering::Acquire) => None,
                         ScanDisposition::Complete(actions) => Some(Ok(Arc::new(actions))),
                         ScanDisposition::Failed(error) => Some(Err(error)),
                         ScanDisposition::Cancelled => None,
@@ -839,11 +855,17 @@ fn worker_loop(shared: Arc<Shared>, scanner: Scanner) {
                         }));
                         schedule_notification(&mut state)
                     } else {
+                        state.cancelled_generation = Some(request.generation);
                         None
                     }
                 }
             }
         };
+        if let Some(activity) = request.activity.as_ref() {
+            let diagnostic = matches!(activity_outcome, ActivityOutcome::Failed)
+                .then_some(crate::activity::ActivityDiagnostic::WorkerFailed);
+            activity.finish(activity_outcome, diagnostic, ActivityRetirement::Unavailable);
+        }
         shared.changed.notify_all();
         if let Some(callback) = callback {
             invoke_callback(callback);
@@ -1340,6 +1362,48 @@ mod tests {
             "zero cap clamps to one like the legacy API"
         );
         assert_eq!(zero.outcome().as_ref().unwrap().as_ref(), &expected_zero);
+        coordinator.shutdown().unwrap();
+    }
+
+    #[test]
+    fn activity_cancel_wakes_waiter_while_scanner_is_blocked() {
+        use crate::activity::{ActivityCancelResult, ActivityLifecycle};
+        let _serial = test_lock();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let release = ReleaseOnDrop(Some(release_tx));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let coordinator = Arc::new(IndexCoordinator::with_scanner(move |_, _| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.lock().unwrap().recv();
+            ScanDisposition::Cancelled
+        }).unwrap());
+        let center = ActivityCenter::new();
+        let generation = coordinator.submit_with_activity(IndexConfig::new(Vec::new(), None), &center).unwrap();
+        receive(&entered_rx);
+        let key = center.snapshot().rows.iter().find(|row| row.key.owner() == ActivityOwner::Indexing).unwrap().key;
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        {
+            let coordinator = coordinator.clone();
+            thread::spawn(move || done_tx.send(coordinator.wait_for_completion(generation)).unwrap());
+        }
+        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
+        coordinator.attach_notifier(move || { let _ = wake_tx.try_send(()); }).unwrap();
+        assert_eq!(center.request_cancel(key), ActivityCancelResult::Requested);
+        assert_eq!(receive(&done_rx), Err(CoordinatorError::Cancelled(generation)));
+        assert!(wake_rx.try_recv().is_err());
+        assert!(coordinator.take_result().is_none());
+        assert_eq!(coordinator.wait_for_completion(generation), Err(CoordinatorError::Cancelled(generation)));
+        assert_eq!(center.snapshot().rows.iter().find(|row| row.key == key).unwrap().lifecycle, ActivityLifecycle::Cancelling);
+        drop(release);
+        let state = coordinator.shared.state();
+        let (state, timeout) = coordinator.shared.changed.wait_timeout_while(state, Duration::from_secs(10), |state| {
+            state.active_cancellation.is_some()
+        }).unwrap();
+        assert!(!timeout.timed_out());
+        drop(state);
+        assert_eq!(coordinator.wait_for_completion(generation), Err(CoordinatorError::Cancelled(generation)));
+        assert!(coordinator.take_result().is_none());
         coordinator.shutdown().unwrap();
     }
 

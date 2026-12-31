@@ -643,7 +643,7 @@ impl Pinboard {
             + self
                 .pins
                 .values()
-                .filter(|pin| matches!(&pin.content, PinContent::Live(_)))
+                .filter(|pin| matches!(&pin.content, PinContent::Live(session) if session.owns_worker()))
                 .count()
             + usize::from(
                 self.pending
@@ -910,14 +910,13 @@ impl Pinboard {
                 capture_screen_rect: rect,
             })
         } else if let Some((binding, session)) = pending.live {
-            if (binding.crop.width, binding.crop.height)
-                != session
-                    .current_frame()
-                    .ok_or(PinboardError::CaptureNotReady)?
-                    .image
-                    .pixels()
-                    .dimensions()
+            let dimensions = session.current_frame().map(|frame| frame.image.pixels().dimensions());
+            if dimensions != Some((binding.crop.width, binding.crop.height))
+                || (!session.activate() && session.is_cancelled())
             {
+                // A cancelled Activity may retain a frozen frame. It cannot
+                // publish a new pin before the capture has been activated.
+                self.retire_live_session(session);
                 return Err(PinboardError::CaptureNotReady);
             }
             PinContent::Live(session)
@@ -937,14 +936,22 @@ impl Pinboard {
                 click_through: false,
             },
         );
-        if let Some(Pin {
-            content: PinContent::Live(session),
-            ..
-        }) = self.pins.get(&id)
-        {
-            session.activate();
-        }
         Ok(id)
+    }
+
+    /// Retain the join on the board while a frontend drives it off its UI
+    /// thread. The pin keeps its last frame and remains independently usable.
+    pub fn begin_cancelled_live_retirement(&mut self, id: PinId) -> bool {
+        let Some(Pin { content: PinContent::Live(session), .. }) = self.pins.get_mut(&id) else { return false; };
+        let Some(worker) = session.take_cancelled_worker() else { return false; };
+        self.retired_live_workers.push(worker);
+        true
+    }
+
+    /// Claim retired workers for off-thread joining. The board retains each
+    /// receipt until the join completes, including when a pin closes first.
+    pub fn claim_live_retirements(&self) -> Vec<live::RetiredLiveWorker> {
+        self.retired_live_workers.iter().filter(|worker| worker.claim_background_join()).cloned().collect()
     }
 
     /// Drops all pending image references and releases their reservation.

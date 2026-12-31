@@ -2934,6 +2934,11 @@ impl PlaybackRecorderPair {
         &self.playback
     }
 
+    /// Attach activity reporting to this pair's playback runtime.
+    pub fn attach_activity_center(&self, center: ActivityCenter) {
+        self.playback.attach_activity_center(center);
+    }
+
     pub fn recorder(&self) -> &Arc<RecorderRuntime> {
         &self.recorder
     }

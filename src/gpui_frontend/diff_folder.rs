@@ -926,7 +926,8 @@ mod tests {
         let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
         let handle = app.open_window(size(px(880.0), px(610.0)), |window, cx| {
             DiffView::new(mount, owner, receipt, WeakEntity::new_invalid(),
-                std::rc::Rc::new(std::cell::Cell::new(false)), DiffConfigV1::default(), window, cx)
+                std::rc::Rc::new(std::cell::Cell::new(false)), multi_launcher::activity::ActivityCenter::new(),
+                DiffConfigV1::default(), window, cx)
         });
         let widths = handle.update(&mut app, |view, _, cx| {
             let id = view.workspace.adopt_prepared_paths(prepared);
@@ -1079,6 +1080,7 @@ mod tests {
                 receipt,
                 WeakEntity::new_invalid(),
                 std::rc::Rc::new(std::cell::Cell::new(false)),
+                multi_launcher::activity::ActivityCenter::new(),
                 DiffConfigV1::default(),
                 window,
                 cx,

@@ -6126,6 +6126,25 @@ fn hash_clipboard_request_is_current(
         )
 }
 
+fn new_hash_expected_input(window: &mut Window, cx: &mut Context<InputState>, value: String, readonly: bool) -> InputState {
+    let mut state = InputState::new(window, cx)
+        .default_value(value)
+        .placeholder("Optional expected digest");
+    if readonly { state.set_readonly(true, cx); }
+    state
+}
+
+fn hash_expected_draft(input: &str, loaded: &str) -> String {
+    // A legacy multiline value remains the session's exact value until the
+    // user edits the single-line field. InputState removes line breaks when
+    // it initializes, so an untouched field must not silently rewrite it.
+    if loaded.contains(['\r', '\n']) && loaded.chars().filter(|&ch| !matches!(ch, '\r' | '\n')).eq(input.chars()) {
+        loaded.to_owned()
+    } else {
+        input.to_owned()
+    }
+}
+
 fn create_hash_generator_view(
     window: &mut Window,
     cx: &mut App,
@@ -6185,16 +6204,7 @@ fn create_hash_generator_view(
         }
         state
     });
-    let expected = cx.new(|cx| {
-        let mut state = TextareaState::new(window, cx)
-            .default_value(initial_draft.expected.clone())
-            .auto_grow(1, 2)
-            .placeholder("Optional expected digest");
-        if prepared_readonly {
-            state.set_readonly(true, cx);
-        }
-        state
-    });
+    let expected = cx.new(|cx| new_hash_expected_input(window, cx, initial_draft.expected.clone(), prepared_readonly));
 
     let source_popup = hash_jump_select::PopupCollector::new(
         hash_jump_select::HashPopupKind::Source,
@@ -6344,7 +6354,7 @@ fn create_hash_generator_view(
         let expected_subscription = cx.subscribe(
             &expected_for_subscription,
             |this: &mut HashGeneratorWindow,
-             expected: Entity<TextareaState>,
+             expected: Entity<InputState>,
              event: &InputEvent,
              cx: &mut Context<HashGeneratorWindow>| {
                 if !matches!(event, InputEvent::Change)
@@ -15795,7 +15805,8 @@ impl RootWindow {
             let admission = Arc::clone(&self.restart_admission);
             let settings = self.file_search_settings.clone();
             let native = self.native_window;
-            let view = cx.new(|cx| file_search::FileSearchView::new(window, cx, root, admission, settings, native));
+            let activity = self.activity_center.clone();
+            let view = cx.new(|cx| file_search::FileSearchView::new(window, cx, root, admission, activity, settings, native));
             self.file_search = Some(view.clone());
             view
         };
@@ -22514,7 +22525,7 @@ struct HashGeneratorWindow {
     source_popup: Rc<RefCell<hash_jump_select::PopupCollector>>,
     algorithm_popup: Rc<RefCell<hash_jump_select::PopupCollector>>,
     text: Entity<TextareaState>,
-    expected: Entity<TextareaState>,
+    expected: Entity<InputState>,
     source: Entity<SelectState<Vec<hash_jump_select::HashSelectItem<HashSourceChoice>>>>,
     algorithm: Entity<SelectState<Vec<hash_jump_select::HashSelectItem<HashAlgorithmChoice>>>>,
     focus_handle: FocusHandle,
@@ -22583,7 +22594,7 @@ impl HashGeneratorWindow {
         &self,
         destination: &Self,
         cx: &App,
-    ) -> Result<(TextareaTransferReceipt, TextareaTransferReceipt), String> {
+    ) -> Result<(TextareaTransferReceipt, InputTransferReceipt), String> {
         let text = self
             .text
             .read(cx)
@@ -22600,7 +22611,7 @@ impl HashGeneratorWindow {
     fn apply_editor_transfer_from(
         &mut self,
         source: &mut Self,
-        receipts: (TextareaTransferReceipt, TextareaTransferReceipt),
+        receipts: (TextareaTransferReceipt, InputTransferReceipt),
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let text_transfer = source
@@ -22744,7 +22755,7 @@ impl HashGeneratorWindow {
 
     fn draft(&self, cx: &App) -> HashDraft {
         let text = self.text.read(cx).value().to_string();
-        let expected = self.expected.read(cx).value().to_string();
+        let expected_input = self.expected.read(cx).value().to_string();
         let mode = self
             .source
             .read(cx)
@@ -22762,7 +22773,7 @@ impl HashGeneratorWindow {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         HashDraft {
             text,
-            expected,
+            expected: hash_expected_draft(&expected_input, session.expected()),
             mode: mode.unwrap_or_else(|| session.mode()),
             algorithm: algorithm.unwrap_or_else(|| session.algorithm()),
             file_path: session.file_path().map(PathBuf::from),

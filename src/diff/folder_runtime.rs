@@ -81,6 +81,7 @@ pub(super) fn scan_prepared(
     token: &CancellationToken,
     mut report: impl FnMut(FolderScanProgress),
     expected: Option<&FolderRoots>,
+    activity_center: Option<&ActivityCenter>,
 ) -> Result<FolderRoots, String> {
     let checkpoint = || {
         token
@@ -108,6 +109,9 @@ pub(super) fn scan_prepared(
     }
     let mut runtime = FolderRuntime::default();
     runtime.checked_sources = true;
+    if let Some(center) = activity_center {
+        runtime.attach_activity_center(center.clone());
+    }
     let left_root = RootIdentity::new(candidate.left_root.clone());
     let right_root = RootIdentity::new(candidate.right_root.clone());
     runtime.ensure_scans(&mut candidate, left_root, right_root);
@@ -353,17 +357,14 @@ impl FolderRuntime {
         rules: crate::diff::folder_scan::ScanRules,
         slot: ActivitySlot,
     ) -> ScanHandle {
-        if self.checked_sources {
-            crate::diff::folder_scan::spawn_scan_with(
-                Arc::new(crate::diff::folder_scan::CheckedFileSystem),
-                root,
-                generation,
-                rules,
-                128,
-            )
-        } else if let Some(activity_center) = self.activity_center.as_ref() {
+        let fs: Arc<dyn crate::diff::folder_scan::FileSystem> = if self.checked_sources {
+            Arc::new(crate::diff::folder_scan::CheckedFileSystem)
+        } else {
+            Arc::new(crate::diff::folder_scan::RealFileSystem)
+        };
+        if let Some(activity_center) = self.activity_center.as_ref() {
             crate::diff::folder_scan::spawn_scan_with_activity(
-                Arc::new(crate::diff::folder_scan::RealFileSystem),
+                fs,
                 root,
                 generation,
                 rules,
@@ -372,7 +373,7 @@ impl FolderRuntime {
                 slot,
             )
         } else {
-            crate::diff::folder_scan::spawn_scan(root, generation, rules)
+            crate::diff::folder_scan::spawn_scan_with(fs, root, generation, rules, 128)
         }
     }
 

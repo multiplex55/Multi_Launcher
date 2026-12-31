@@ -384,15 +384,18 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
                         .map(|row| row.render(side, self.alpha_visible(), cx)),
                 )
                 .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            paint_swatch(bounds, color, window);
-                            track_drag(window, view.clone(), preview_owner.clone(), generation);
-                        },
-                    )
-                    .w(side)
-                    .h(px(28.)),
+                    div()
+                        .id("color-picker-selected-color")
+                        .tooltip(|_, cx| cx.new(|_| gpui_kit::component::tooltip::Tooltip::new("Selected color")).into())
+                        .w(side)
+                        .h(px(28.))
+                        .child(canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                paint_swatch(bounds, color, window);
+                                track_drag(window, view.clone(), preview_owner.clone(), generation);
+                            },
+                        ).size_full()),
                 )
                 .children(
                     self.numeric_channels()
@@ -448,6 +451,9 @@ pub(in crate::gpui_frontend) trait ColorPopupHost:
         div()
             .id(label)
             .aria_label(label)
+            .tooltip(move |_, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(label)).into()
+            })
             .w(side)
             .h(if control == Control::Plane {
                 side

@@ -323,6 +323,7 @@ mod rendered_tests {
                     cx,
                     WeakEntity::new_invalid(),
                     Arc::new(RestartAdmission::default()),
+                    multi_launcher::activity::ActivityCenter::new(),
                     FileSearchSettings::default(),
                     None,
                 )

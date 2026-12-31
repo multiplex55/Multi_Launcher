@@ -11,6 +11,8 @@ pub(in crate::gpui_frontend) struct Services {
     pub(in crate::gpui_frontend) source: super::named::StoreSource,
     pair: std::sync::OnceLock<Arc<PlaybackRecorderPair>>,
     inbox: std::sync::OnceLock<Box<dyn Fn(&PlaybackRecorderPair) + Send + Sync>>,
+    activity: std::sync::OnceLock<multi_launcher::activity::ActivityCenter>,
+    activity_attached: std::sync::OnceLock<()>,
     launcher: Arc<multi_launcher::mkmacro::LauncherCommandBroker>,
     pub(super) prompts: Arc<multi_launcher::mkmacro::PromptBroker>,
     prompt_wake: Arc<AtomicBool>,
@@ -19,6 +21,19 @@ pub(in crate::gpui_frontend) struct Services {
 }
 
 impl Services {
+    pub(in crate::gpui_frontend) fn bind_activity(&self, center: multi_launcher::activity::ActivityCenter) {
+        let _ = self.activity.set(center);
+        if let Some(pair) = self.pair.get() {
+            self.attach_activity(pair);
+        }
+    }
+
+    fn attach_activity(&self, pair: &PlaybackRecorderPair) {
+        if let Some(center) = self.activity.get() {
+            self.activity_attached.get_or_init(|| pair.attach_activity_center(center.clone()));
+        }
+    }
+
     /// Startup binds the owner before Hot Folder or the editor can create a pair.
     pub(in crate::gpui_frontend) fn bind_inbox(
         &self, register: impl Fn(&PlaybackRecorderPair) + Send + Sync + 'static,
@@ -65,7 +80,7 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     // Only the runtime worker can install production CheckedKeyboardInput,
     // scoped to an admitted Run or Review target. Other effects require
     // explicitly installed frontend consumers.
-    lifetime.pair
+    let pair = lifetime.pair
         .get_or_init(|| {
             let pair = PlaybackRecorderPair::new(store,
                 multi_launcher::mkmacro::executor::frontend_backends(
@@ -73,9 +88,13 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
             if let Some(register) = lifetime.inbox.get() {
                 register(&pair);
             }
+            lifetime.attach_activity(&pair);
             pair
         })
-        .clone()
+        .clone();
+    // Binding can also occur while the pair is being initialized.
+    lifetime.attach_activity(&pair);
+    pair
 }
 
 pub(in crate::gpui_frontend) fn reserve_for_restart(
@@ -1791,6 +1810,31 @@ mod marker_preflight_tests {
         assert!(Arc::ptr_eq(&pair, &runtime_for_store(&lifetime, store)));
         assert_eq!(registrations.load(Ordering::SeqCst), 1);
         pair.shutdown_checked().unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn activity_binding_is_independent_of_inbox_and_lazy_pair_order() {
+        for bind_first in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+            let store = Arc::new(store);
+            let lifetime = Lifetime::default();
+            let center = multi_launcher::activity::ActivityCenter::new();
+            if bind_first {
+                super::super::super::inbox_publishers::attach(None, &center, &lifetime);
+                assert!(lifetime.get().is_none());
+            }
+            let pair = runtime_for_store(&lifetime, store.clone());
+            if !bind_first {
+                assert!(lifetime.activity_attached.get().is_none());
+                super::super::super::inbox_publishers::attach(None, &center, &lifetime);
+            }
+            assert!(lifetime.activity_attached.get().is_some());
+            assert!(lifetime.inbox.get().is_none());
+            assert!(Arc::ptr_eq(&pair, &runtime_for_store(&lifetime, store)));
+            assert!(center.snapshot().rows.is_empty());
+            pair.shutdown_checked().unwrap();
+        }
     }
 
     #[::core::prelude::v1::test]
