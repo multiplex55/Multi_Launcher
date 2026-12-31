@@ -17,6 +17,8 @@ mod execute;
 mod jobs;
 mod journal;
 mod plan;
+mod publish;
+pub use publish::publish_new_bytes;
 mod receipts;
 mod relocate;
 mod tree;

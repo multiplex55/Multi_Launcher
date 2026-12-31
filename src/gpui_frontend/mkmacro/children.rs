@@ -632,6 +632,7 @@ impl Pane {
             Payload::Key { .. } | Payload::Hotkey { .. } | Payload::Notify(_)
             | Payload::OpenFolder(_) | Payload::OpenUrl(_) => Some(0),
             Payload::Ocr { .. } => Some(12),
+            Payload::Screenshot(_) => Some(14),
             _ => payload.clipboard_observed_field(),
         }
     }
@@ -2857,6 +2858,42 @@ impl Pane {
             .into_any_element()
     }
 
+    fn screenshot_output_toggle(&self, editor: &Editor, cx: &mut Context<Self>) -> AnyElement {
+        let output = editor.fields[14].clone();
+        let value = output.read(cx).value();
+        let checked = !value.trim().is_empty();
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = editor.comment.entity_id();
+        let theme = cx.theme();
+        let indicator = CheckboxIndicator::new().checked(checked)
+            .size(px(16.)).rounded(px(3.)).border_1().border_color(theme.input)
+            .when(checked, |square| square.bg(theme.accent).text_color(theme.accent_foreground))
+            .items_center().justify_center().child(if checked { "✓" } else { "" });
+        Checkbox::new("mkmacro-screenshot-store-path")
+            .checked(checked).disabled(!self.interactive(cx))
+            .accessibility_label("Store written path")
+            .on_change(move |state, _, window, app| {
+                let selected = state == CheckboxState::Checked;
+                let _ = owner.update(app, |pane, cx| {
+                    if selected == checked || pane.receipt != receipt || !mount.matches(&pane.mount)
+                        || !pane.in_host(window) || !pane.interactive(cx) { return; }
+                    let Some(editor) = pane.editor.as_mut() else { return; };
+                    if editor.comment.entity_id() != draft || !matches!(editor.payload, action_draft::Payload::Screenshot(_))
+                        || editor.fields.get(14) != Some(&output) || output.read(cx).value() != value
+                        || output.read(cx).has_active_composition()
+                        || editor.fields[10].read(cx).value().as_str() == "Clipboard" { return; }
+                    output.update(cx, |field, cx| field.set_value(if selected { "screenshot_path" } else { "" }, window, cx));
+                    editor.error = None;
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_1().child(indicator)
+                .child(Label::new("Store written path").id("mkmacro-screenshot-store-path-label")))
+            .into_any_element()
+    }
+
     #[inline(never)]
     fn visual_action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else { return Empty.into_any_element(); };
@@ -3043,8 +3080,11 @@ impl Pane {
                 if editor.fields[10].read(cx).value().as_str() != "Clipboard" {
                     form = form.child(field(11, "File path")).child(choice(12, "Format", &["PNG", "JPEG", "BMP"], cx))
                         .child(choice(13, "Existing file", &["Error", "Overwrite", "Unique"], cx))
+                        .child(self.screenshot_output_toggle(editor, cx))
                         .child(field(14, "Path output variable (optional)"));
                 }
+                form = form.child(Label::new("GPUI playback requires Rectangle and File, an absolute local image path in an existing folder, and Error or Unique.")
+                    .id("mkmacro-screenshot-playback-scope").whitespace_normal().text_sm());
             }
             action_draft::Payload::VisualWait(_) => {
                 form = form.child(field(15, "Timeout (ms, 0 = unlimited)"))

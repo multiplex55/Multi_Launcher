@@ -5,6 +5,7 @@ use multi_launcher::mkmacro::{
     MkInvocationSubset,
 };
 mod hotkeys;
+mod screenshot_files;
 #[cfg(any(windows, test))]
 mod checked_launcher;
 #[cfg(any(windows, test))]
@@ -724,13 +725,14 @@ enum EditorRunProfile {
     Visual,
     EditorEffects,
     EditorClipboard,
+    EditorScreenshot,
 }
 
 impl EditorRunProfile {
     fn kind(self) -> ExplicitRunKind {
         match self {
             Self::Existing(kind) => kind,
-            Self::Visual | Self::EditorEffects | Self::EditorClipboard => ExplicitRunKind::NoInput,
+            Self::Visual | Self::EditorEffects | Self::EditorClipboard | Self::EditorScreenshot => ExplicitRunKind::NoInput,
         }
     }
 }
@@ -758,6 +760,12 @@ fn editor_run_profile(
                 return Ok(EditorRunProfile::Visual);
             }
             if *subset == MkInvocationSubset::Whole {
+                if document.macros.iter().find(|item| item.id == id).is_some_and(|item|
+                    item.steps.iter().any(|step| step.enabled && matches!(step.action, MkAction::CaptureScreenshot(_))))
+                {
+                    return PreparedExplicitRun::check_editor_screenshot_draft(document, id)
+                        .map(|_| EditorRunProfile::EditorScreenshot);
+                }
                 if document.macros.iter().find(|item| item.id == id).is_some_and(|item|
                     item.steps.iter().any(|step| step.enabled && matches!(step.action,
                         MkAction::ReadClipboardText { .. } | MkAction::WriteClipboardText(_))))
@@ -795,6 +803,7 @@ pub(super) fn editor_debug_supported(document: &MkMacroDocument, id: u64) -> boo
         || PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok()
         || PreparedExplicitRun::check_editor_effects_draft(document, id).is_ok()
         || PreparedExplicitRun::check_editor_clipboard_draft(document, id).is_ok()
+        || PreparedExplicitRun::check_editor_screenshot_draft(document, id).is_ok()
 }
 
 fn compile_editor_debug_subset(
@@ -807,7 +816,7 @@ fn compile_editor_debug_subset(
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
             baseline, id, true, subset, Default::default(),
         ),
-        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
+        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
             multi_launcher::mkmacro::DiagnosticKind::InvalidSelection,
             "Effectful actions require a whole-macro editor run.",
         )),
@@ -1804,18 +1813,27 @@ impl Manager {
                             EditorRunProfile::Visual => PreparedExplicitRun::validate_visual_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::EditorEffects => PreparedExplicitRun::validate_editor_effects_draft(&draft, id)?,
                             EditorRunProfile::EditorClipboard => PreparedExplicitRun::validate_editor_clipboard_draft(&draft, id)?,
+                            EditorRunProfile::EditorScreenshot => PreparedExplicitRun::validate_editor_screenshot_draft(&draft, id)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
                         anyhow::ensure!(checked_kind == kind,
                             "The macro action profile changed before Run.");
+                    } else {
+                        anyhow::ensure!(store.authoring_baseline_is_current(&baseline)?, "The saved macro document changed before Run. Review it and try again.");
+                    }
+                    let prepared_screenshot_files = if matches!(profile, EditorRunProfile::EditorScreenshot) {
+                        anyhow::ensure!(worker_subset == MkInvocationSubset::Whole,
+                            "Screenshot file actions require a whole-macro editor run.");
+                        let source = if dirty { &draft } else { baseline.document().as_ref() };
+                        Some(screenshot_files::prepare(source, id)?)
+                    } else { None };
+                    if dirty {
                         anyhow::ensure!(worker_keyboard.as_ref().is_none_or(|keyboard| keyboard.current()
                             && current_foreground_identity() == Some(keyboard.native.identity)),
                             "The macro keyboard target changed before Save.");
                         baseline = store.save_authoring(&baseline, draft)?;
                         saved = true;
-                    } else {
-                        anyhow::ensure!(store.authoring_baseline_is_current(&baseline)?, "The saved macro document changed before Run. Review it and try again.");
                     }
                     let canonical_subset = remap_step_subset_positions(
                         baseline.document(), id, &subset_positions,
@@ -1833,6 +1851,16 @@ impl Manager {
                             PreparedExplicitRun::compile_editor_clipboard_with_backend(
                                 &baseline, id, debug, arguments,
                                 multi_launcher::mkmacro::production_text_clipboard_backend(),
+                            )
+                        }
+                        EditorRunProfile::EditorScreenshot => {
+                            anyhow::ensure!(canonical_subset == MkInvocationSubset::Whole,
+                                "Screenshot file actions require a whole-macro editor run.");
+                            let files = prepared_screenshot_files.ok_or_else(|| anyhow::anyhow!(
+                                "The screenshot file destination could not be prepared."
+                            ))?;
+                            PreparedExplicitRun::compile_editor_screenshot_with_backend(
+                                &baseline, id, debug, arguments, files,
                             )
                         }
                         EditorRunProfile::EditorEffects => {
@@ -2174,6 +2202,50 @@ mod marker_preflight_tests {
                 }
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn screenshot_files_require_whole_editor_runs_and_checked_file_authority() {
+        use multi_launcher::mkmacro::{
+            MkFileCollisionPolicy, MkScreenshotDestination, MkScreenshotFormat, MkScreenshotPayload,
+            ScreenRect, SearchRegion,
+        };
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        let screenshot = |destination| MkAction::CaptureScreenshot(MkScreenshotPayload {
+            region: SearchRegion::Rectangle { rect: ScreenRect::new(0, 0, 20, 20) },
+            destination,
+            path: Some(r"C:\Screenshots\capture.png".into()),
+            format: MkScreenshotFormat::Png,
+            collision: MkFileCollisionPolicy::Error,
+            path_output: None,
+        });
+        document.macros[0].steps = vec![step(7, screenshot(MkScreenshotDestination::File))];
+        assert!(editor_debug_supported(&document, id));
+        for debug in [false, true] {
+            for dirty in [false, true] {
+                assert!(matches!(
+                    editor_run_profile(&document, id, debug, &MkInvocationSubset::Whole, dirty),
+                    Ok(EditorRunProfile::EditorScreenshot)
+                ));
+                for subset in [MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7])] {
+                    assert!(editor_run_profile(&document, id, debug, &subset, dirty).is_err());
+                }
+            }
+        }
+        let subsets = NormalSubsets::checked(&document, id, &[7].into(), false);
+        assert!(subsets.selected.is_none() && subsets.from.is_none());
+        for action in [
+            screenshot(MkScreenshotDestination::Clipboard),
+            screenshot(MkScreenshotDestination::Both),
+            MkAction::ReadClipboardText { variable: "sample".into() },
+        ] {
+            document.macros[0].steps.push(step(8, action));
+            assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+            document.macros[0].steps.pop();
+        }
+        document.macros[0].steps[0].enabled = false;
+        assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
     }
 
     #[::core::prelude::v1::test]

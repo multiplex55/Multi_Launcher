@@ -6,11 +6,17 @@ Image/OCR/Pixel conditions use direct typed fields and the managed existing-asse
 
 ## OCR action authoring
 
-Find OCR, Click OCR and Read OCR use typed drafts with stock modes and bounds. Region and window selection are checked against the current draft. Installed language discovery and refresh run asynchronously, with errors and stale generations handled. Shared validation governs Apply. Recognition effects and native acceptance remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
+Find OCR, Click OCR and Read OCR use typed drafts with stock modes and bounds. Region and window selection are checked against the current draft. Installed language discovery and refresh run asynchronously, with errors and stale generations handled. Shared validation governs Apply. The [bounded Windows replay](../VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified English recognition, typed search changes and branching. Click Text and broader native acceptance remain pending. [Focused receipts](../VALIDATION_LOG.md#radial-preferences-and-mkmacro-ocr-drafts)
 
 Test Image Search runs the shared matcher asynchronously without clicking. Matched bounds can be previewed, and nonmatch and error results provide feedback. Current draft, mount and OCR ownership guard capture and preview. [Focused verification](../VALIDATION_LOG.md#notes-preferences-and-mkmacro-image-search-testing) passed. Native acceptance remains pending.
 
-Reference capture retains the selected region's pixels for naming and preview. Unsaved previews block competing edits and Apply until saved or cancelled. Closing the editor cancels the preview. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. Image search testing and native acceptance remain pending.
+Reference capture retains the selected region's pixels for naming and preview. Unsaved previews block competing edits and Apply until saved or cancelled. Closing the editor cancels the preview. [Focused verification](../VALIDATION_LOG.md#mkmacro-reference-capture-and-screenshot-editor-shortcuts) passed. The [Windows sweep](../VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified image hit, miss and feedback invalidation. Interactive region capture and native acceptance remain pending.
+
+## Capture Screenshot
+
+For GPUI editor playback, select Rectangle and File. Choose an existing local folder and enter an absolute path ending in the selected format's extension. Error refuses an existing file. Unique chooses a new filename. Store written path sets the output variable to `screenshot_path` by default. Edit the name to use another variable or clear it to disable the output.
+
+Use Run or Debug on the entire macro. This profile accepts file screenshots with Stop on error, Delay, Set Variable and Wait for Window. Clipboard output, Overwrite, interpolated paths and other region types can still be authored and saved. GPUI refuses playback with those settings.
 
 The [direct-open authoring checkpoint](../VALIDATION_LOG.md#file-operations-queue-and-mkmacro-direct-open-authoring) adds typed OpenFolder/OpenUrl defaults, roundtrip and validation. The native folder picker checks the current mount, draft, input and attempt. Interactive and Apply are review-backed. Focused tests passed, with no real launch. Native and visual acceptance remain pending.
 

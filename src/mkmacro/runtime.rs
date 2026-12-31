@@ -23,6 +23,18 @@ use crate::activity::{
 mod summary;
 mod visual_profile;
 mod editor_effects;
+mod editor_screenshot;
+
+/// Publication authority for one explicitly reviewed editor screenshot run.
+pub trait EditorScreenshotFiles: Send + Sync {
+    fn write_transactional(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        collision: super::MkFileCollisionPolicy,
+        current: &dyn Fn() -> bool,
+    ) -> ExecResult<std::path::PathBuf>;
+}
 use anyhow::{Result, anyhow};
 use once_cell::sync::Lazy;
 #[cfg(test)]
@@ -491,6 +503,7 @@ pub struct PreparedExplicitRun {
     process_pins: editor_effects::ProcessPins,
     window_backend: Option<Arc<dyn super::WindowBackend>>,
     clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
+    screenshot_files: Option<Arc<dyn EditorScreenshotFiles>>,
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
     subset: MkInvocationSubset,
@@ -498,6 +511,38 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    /// Validate a file-only screenshot without reading the desktop or filesystem.
+    pub fn validate_editor_screenshot_payload(payload: &super::MkScreenshotPayload) -> ExecResult {
+        editor_screenshot::validate_payload(payload)
+    }
+
+    pub fn check_editor_screenshot_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_screenshot::check(document, id).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    pub fn validate_editor_screenshot_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_screenshot::compile(document, id).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Grant file publication only to this explicitly prepared editor run.
+    pub fn compile_editor_screenshot_with_backend(
+        baseline: &super::MkMacroAuthoringBaseline, id: u64, debug: bool,
+        arguments: MkInvocationValues, files: Arc<dyn EditorScreenshotFiles>,
+    ) -> ExecResult<Self> {
+        let (expected, program) = editor_screenshot::compile(baseline.document(), id)?;
+        let prepared = super::prepare_parameters(
+            &expected.signature.parameters, &expected.signature.outputs, &arguments,
+        )?;
+        prepared.clone().into_variables(&expected.signature.parameters)?;
+        Ok(Self {
+            expected, program, baseline: baseline.clone(), process_pins: Default::default(),
+            window_backend: None, clipboard_backend: None, screenshot_files: Some(files),
+            kind: ExplicitRunKind::NoInput,
+            mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
+            subset: MkInvocationSubset::Whole, arguments: prepared.values,
+        })
+    }
+
     /// Check a whole-editor text clipboard run without accessing the clipboard.
     pub fn check_editor_clipboard_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
         editor_effects::check_clipboard(document, id).map(|_| ExplicitRunKind::NoInput)
@@ -523,7 +568,7 @@ impl PreparedExplicitRun {
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
             expected, program, baseline: baseline.clone(), process_pins: Default::default(),
-            window_backend: None, clipboard_backend: Some(clipboard), kind: ExplicitRunKind::NoInput,
+            window_backend: None, clipboard_backend: Some(clipboard), screenshot_files: None, kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
         })
@@ -592,7 +637,7 @@ impl PreparedExplicitRun {
         )?;
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
-            expected, program, baseline: baseline.clone(), process_pins, window_backend, clipboard_backend: None, kind: ExplicitRunKind::NoInput,
+            expected, program, baseline: baseline.clone(), process_pins, window_backend, clipboard_backend: None, screenshot_files: None, kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
         })
@@ -639,6 +684,7 @@ impl PreparedExplicitRun {
             process_pins: Default::default(),
             window_backend: None,
             clipboard_backend: None,
+            screenshot_files: None,
             kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: subset.clone(),
@@ -904,7 +950,7 @@ impl PreparedExplicitRun {
         };
         invocation.subset = subset.clone();
         let program = super::invocation::compile_invocation_program(document, &invocation)?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, clipboard_backend: None, kind, mode, subset, arguments: prepared.values })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, clipboard_backend: None, screenshot_files: None, kind, mode, subset, arguments: prepared.values })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -1000,17 +1046,19 @@ struct OwnedRunStartGate {
     process_pins: Mutex<Option<editor_effects::ProcessPins>>,
     window_backend: Mutex<Option<Arc<dyn super::WindowBackend>>>,
     clipboard_backend: Mutex<Option<Arc<dyn super::ClipboardBackend>>>,
+    screenshot_files: Mutex<Option<Arc<dyn EditorScreenshotFiles>>>,
 }
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
-        Self::with_editor_resources(Default::default(), None, None)
+        Self::with_editor_resources(Default::default(), None, None, None)
     }
 
     fn with_editor_resources(
         process_pins: editor_effects::ProcessPins,
         window_backend: Option<Arc<dyn super::WindowBackend>>,
         clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
+        screenshot_files: Option<Arc<dyn EditorScreenshotFiles>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(OWNED_RUN_PENDING),
@@ -1019,6 +1067,7 @@ impl OwnedRunStartGate {
             process_pins: Mutex::new(Some(process_pins)),
             window_backend: Mutex::new(window_backend),
             clipboard_backend: Mutex::new(clipboard_backend),
+            screenshot_files: Mutex::new(screenshot_files),
         })
     }
 
@@ -1032,6 +1081,10 @@ impl OwnedRunStartGate {
 
     fn take_clipboard_backend(&self) -> Option<Arc<dyn super::ClipboardBackend>> {
         self.clipboard_backend.lock().unwrap().take()
+    }
+
+    fn take_screenshot_files(&self) -> Option<Arc<dyn EditorScreenshotFiles>> {
+        self.screenshot_files.lock().unwrap().take()
     }
 
     fn transition(&self, next: u8) -> bool {
@@ -1207,6 +1260,10 @@ impl MacroRuntime {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "Text clipboard authority requires an explicit macro editor run."));
         }
+        if prepared.screenshot_files.is_some() && source != InvocationSource::MacroDialog {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "Screenshot file authority requires an explicit macro editor run."));
+        }
         if prepared.kind() == ExplicitRunKind::Prompt && !self.checked_prompts {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "The runtime prompt presenter is unavailable."));
@@ -1220,7 +1277,7 @@ impl MacroRuntime {
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::with_editor_resources(
-            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend,
+            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend, prepared.screenshot_files,
         );
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
@@ -2686,6 +2743,7 @@ fn run_one(
     let process_pins = owned_start_gate.as_ref().and_then(|gate| gate.take_process_pins());
     let window_backend = owned_start_gate.as_ref().and_then(|gate| gate.take_window_backend());
     let clipboard_backend = owned_start_gate.as_ref().and_then(|gate| gate.take_clipboard_backend());
+    let screenshot_files = owned_start_gate.as_ref().and_then(|gate| gate.take_screenshot_files());
     let activity = shared
         .admission
         .lock()
@@ -2856,6 +2914,11 @@ fn run_one(
             }
             if let Some(clipboard) = clipboard_backend.as_ref() {
                 run_backends.clipboard = clipboard.clone();
+            }
+            if let Some(files) = screenshot_files.as_ref() {
+                run_backends.screenshot_files = Arc::new(editor_screenshot::ControlledFiles {
+                    files: files.clone(), control: shared.control.clone(),
+                });
             }
             let executor = Executor::new(run_backends, shared.control.clone());
             let options = match mode {

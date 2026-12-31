@@ -420,6 +420,19 @@ mod visual_action_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn screenshot_written_path_roundtrips_and_can_be_cleared() {
+        let draft = Payload::from_action(Kind::CaptureScreenshot.default_action()).unwrap();
+        let mut fields = draft.values();
+        fields[14] = "screenshot_path".into();
+        let saved = draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let reopened = Payload::from_action(saved).unwrap();
+        assert_eq!(reopened.values()[14], "screenshot_path");
+        fields[14].clear();
+        let cleared = reopened.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert!(matches!(cleared, MkAction::CaptureScreenshot(p) if p.path_output.is_none() && p.path.is_some()));
+    }
+
+    #[::core::prelude::v1::test]
     fn visual_action_rejects_invalid_edits_and_preserves_other_fields() {
         let draft = Payload::from_action(Kind::CaptureScreenshot.default_action()).unwrap();
         let mut fields = draft.values();
