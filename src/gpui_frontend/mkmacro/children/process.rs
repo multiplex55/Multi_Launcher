@@ -242,7 +242,7 @@ mod tests {
                 .unwrap()
                 .compose([
                     r"C:\Legacy\tool.exe",
-                    "two words --quiet",
+                    "'two words' --quiet",
                     r"C:\Legacy",
                 ]),
             Ok(original.clone()),
@@ -335,17 +335,17 @@ mod tests {
         let reopened = action_draft::Payload::from_action(original.clone()).unwrap();
         assert_eq!(
             reopened.values(),
-            ["program", "first one two", r"C:\Existing"],
-            "the stock single-line view joins existing arguments with spaces",
+            ["program", "first 'one two'", r"C:\Existing"],
+            "the editable field quotes arguments that contain spaces",
         );
         assert_eq!(
-            reopened.compose(["program", "first one two", r"C:\Existing"]),
+            reopened.compose(["program", "first 'one two'", r"C:\Existing"]),
             Ok(original.clone()),
             "an unchanged stock argument field must preserve canonical argument boundaries",
         );
         assert_eq!(
             reopened
-                .compose(["program", "first one two", " \t "])
+                .compose(["program", "first 'one two'", " \t "])
                 .unwrap(),
             MkAction::Process(MkProcessPayload {
                 program: "program".into(),
@@ -366,15 +366,21 @@ mod tests {
         });
         let mut draft = action_draft::Payload::from_action(original.clone()).unwrap();
         let values = draft.values();
-        assert_eq!(values[action_draft::PROCESS_ARGUMENTS_FIELD], "");
+        assert_eq!(values[action_draft::PROCESS_ARGUMENTS_FIELD], "''");
         assert_eq!(
-            draft.compose(["program", "", ""]),
+            draft.compose(["program", "''", ""]),
             Ok(original),
             "untouched arguments retain their canonical vector",
         );
 
         assert!(draft.mark_process_arguments_edited());
         assert!(!draft.mark_process_arguments_edited());
+        assert_eq!(draft.compose(["program", "''", ""]).unwrap(), MkAction::Process(MkProcessPayload {
+            program: "program".into(),
+            arguments: vec![String::new()],
+            working_directory: None,
+            wait: false,
+        }));
         assert_eq!(
             draft.compose(["program", "", ""]),
             Ok(MkAction::Process(MkProcessPayload {
@@ -383,7 +389,43 @@ mod tests {
                 working_directory: None,
                 wait: false,
             })),
-            "once edited, even text equal to the original display is parsed",
+            "clearing the field removes the empty argument",
+        );
+    }
+
+    #[test]
+    fn mkmacro_run_program_edit_preserves_quoted_argument_boundaries() {
+        let arguments = vec![
+            "two words".to_owned(),
+            String::new(),
+            r"C:\Program Files\tool.exe".to_owned(),
+            r#"a"b'c"#.to_owned(),
+            r"C:\plain\path".to_owned(),
+            "legacy\0argument's value".to_owned(),
+        ];
+        let display = action_draft::editable_arguments(&arguments);
+        assert_eq!(shlex::split(&display), Some(arguments.clone()));
+        let original = MkAction::Process(MkProcessPayload {
+            program: "program".into(),
+            arguments: arguments.clone(),
+            working_directory: None,
+            wait: false,
+        });
+        let mut draft = action_draft::Payload::from_action(original).unwrap();
+        assert_eq!(draft.values()[action_draft::PROCESS_ARGUMENTS_FIELD], display);
+        assert!(draft.mark_process_arguments_edited());
+        let mut edited = display;
+        edited.push_str(" 9");
+        let mut expected = arguments;
+        expected.push("9".into());
+        assert_eq!(
+            draft.compose(["program", &edited, ""]),
+            Ok(MkAction::Process(MkProcessPayload {
+                program: "program".into(),
+                arguments: expected,
+                working_directory: None,
+                wait: false,
+            })),
         );
     }
 

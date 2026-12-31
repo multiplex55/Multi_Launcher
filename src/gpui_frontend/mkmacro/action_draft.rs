@@ -299,6 +299,20 @@ fn validate_wait_until(condition: &MkCondition, wait: &MkWaitOptions) -> Result<
     Ok(())
 }
 
+/// Format the editable argument field for the same parser used on Apply.
+/// This is display text only, so embedded NULs can remain in the draft.
+pub(super) fn editable_arguments(arguments: &[String]) -> String {
+    arguments
+        .iter()
+        .map(|arg| {
+            shlex::try_quote(arg)
+                .map(|quoted| quoted.into_owned())
+                .unwrap_or_else(|_| format!("'{}'", arg.replace('\'', "'\\''")))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn preserve_optional(original: &Option<String>, value: &str) -> Option<String> {
     if original.as_deref().unwrap_or_default() == value {
         original.clone()
@@ -320,7 +334,7 @@ fn parse_optional_number<T: std::str::FromStr>(value: &str) -> Result<Option<T>,
 pub(super) fn visual_values(region: &SearchRegion, screenshot: Option<&MkScreenshotPayload>, wait: Option<&WaitForVisualChange>) -> Vec<String> {
     let rect = match region {
         SearchRegion::Rectangle { rect } => *rect,
-        _ => ScreenRect::new(0, 0, 100, 100),
+        _ => ScreenRect::new(0, 0, 640, 480),
     };
     let (region_name, monitor, matcher) = match region {
         SearchRegion::Desktop => ("Desktop", 0, MkWindowMatcher::default()),
@@ -362,8 +376,9 @@ pub(super) fn compose_visual_region(original: &SearchRegion, fields: &[&str]) ->
         "Monitor" => Ok(SearchRegion::Monitor { index: fields[5].trim().parse().map_err(|_| "Enter a monitor index.")? }),
         "Rectangle" => Ok(SearchRegion::Rectangle { rect: compose_region_rect([fields[0], fields[1], fields[2], fields[3]])? }),
         "Window" | "Client Area" => {
-            let matcher = match original {
-                SearchRegion::Window { matcher } | SearchRegion::ClientArea { matcher } => matcher.clone(),
+            let matcher = match (original, fields[4].trim()) {
+                (SearchRegion::Window { matcher }, "Window")
+                | (SearchRegion::ClientArea { matcher }, "Client Area") => matcher.clone(),
                 _ => MkWindowMatcher::default(),
             };
             let matcher = compose_window_matcher(&matcher, &fields[6..10])?;
@@ -1696,7 +1711,7 @@ impl Payload {
             Self::OpenUrl(payload) => vec![payload.url.clone()],
             Self::Process { payload, .. } => vec![
                 payload.program.clone(),
-                payload.arguments.join(" "),
+                editable_arguments(&payload.arguments),
                 payload.working_directory.clone().unwrap_or_default(),
             ],
             Self::LauncherCommand(payload) => vec![payload.query.clone()],

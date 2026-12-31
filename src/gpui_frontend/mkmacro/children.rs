@@ -30,6 +30,7 @@ mod repeat_form;
 mod numeric_fields;
 mod position_picker;
 mod region;
+mod visual_regions;
 pub(super) mod activation;
 mod window_picker;
 pub(in crate::gpui_frontend) use native::{ChildHosts, NativeChild};
@@ -176,6 +177,7 @@ struct Editor {
     condition: Option<condition::Tree>,
     fields: Vec<Entity<InputState>>,
     visual_title_edit: Option<usize>,
+    visual_regions: Option<visual_regions::Drafts>,
     text: Option<Entity<TextareaState>>,
     clipboard_literal_initial: Option<String>,
     comment: Entity<TextareaState>,
@@ -513,6 +515,8 @@ impl Pane {
         let mut pane = Self::new(manager, root, receipt, window, cx);
         let payload_values = payload.values();
         let payload_field_count = payload_values.len();
+        let visual_regions = window_picker::has_visual_matcher(&payload, payload_field_count)
+            .then(|| visual_regions::Drafts::new(&payload_values)).flatten();
         let text = match &payload {
             action_draft::Payload::Text(original) => Some((8, &original.text)),
             action_draft::Payload::Notify(original) => Some((4, &original.description)),
@@ -582,6 +586,7 @@ impl Pane {
             condition,
             fields,
             visual_title_edit: None,
+            visual_regions,
             text,
             clipboard_literal_initial,
             comment,
@@ -2939,12 +2944,28 @@ impl Pane {
             div().id(("mkmacro-visual-choice", index as u64)).flex().flex_col().gap_1()
                 .child(Label::new(label).id("label"))
                 .child(div().flex().flex_wrap().gap_1().children(choices.iter().enumerate().map(|(option, &value)| {
+                    let expected = current.clone();
+                    let source = editor.fields[index].entity_id();
+                    let mount = self.mount.clone();
                     Button::new(("option", option as u64)).label(value).small()
                         .disabled(!enabled || current == value)
                         .on_click(cx.listener(move |pane, _, window, cx| {
-                            if !pane.interactive(cx) { return; }
-                            let Some(editor) = pane.editor.as_ref().filter(|e| e.comment.entity_id() == draft) else { return; };
-                            editor.fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
+                            if !mount.is_current() || !mount.matches(&pane.mount) || !pane.in_host(window)
+                                || !window.is_window_active() || window.has_active_dialog(cx)
+                                || window.has_active_prompt() || !pane.interactive(cx) { return; }
+                            let Some(editor) = pane.editor.as_mut().filter(|e| e.comment.entity_id() == draft) else { return; };
+                            if editor.fields[index].entity_id() != source
+                                || editor.fields[index].read(cx).value().as_str() != expected { return; }
+                            if index == 4 {
+                                let Some(regions) = editor.visual_regions.as_mut() else { return; };
+                                let Some(edited) = visual_regions::switch_fields(
+                                    regions, &editor.fields, value, editor.visual_title_edit, window, cx,
+                                ) else { return; };
+                                editor.visual_title_edit = edited;
+                                pane.visual_monitor_generation = Rc::new(());
+                            } else {
+                                editor.fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
+                            }
                             pane.region_capture_error = None;
                             if index == 4 && matches!(value, "Monitor" | "Desktop") {
                                 pane.refresh_visual_monitors(cx);

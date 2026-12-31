@@ -149,7 +149,7 @@ impl Source {
                         *arguments_edited = false;
                         Ok(Delivery::Process([
                             process.program.clone(),
-                            process.arguments.join(" "),
+                            action_draft::editable_arguments(&process.arguments),
                             process.working_directory.clone().unwrap_or_default(),
                         ]))
                     }
@@ -656,6 +656,7 @@ mod tests {
             text: None,
             clipboard_literal_initial: None,
             visual_title_edit: None,
+            visual_regions: None,
             comment,
             settings,
             error: None,
@@ -783,7 +784,7 @@ mod tests {
             fields,
             [
                 "/opt/tools/run",
-                "--profile two words --quiet",
+                "--profile 'two words' --quiet",
                 "/chosen working directory",
             ]
         );
@@ -961,7 +962,7 @@ mod tests {
                 delivered,
                 Delivery::Process([
                     "/opt/tools/run".into(),
-                    "--profile two words --quiet".into(),
+                    "--profile 'two words' --quiet".into(),
                     "/chosen working directory".into(),
                 ])
             );
@@ -975,7 +976,7 @@ mod tests {
                 actual_fields,
                 [
                     "/opt/tools/run",
-                    "--profile two words --quiet",
+                    "--profile 'two words' --quiet",
                     "/chosen working directory",
                 ]
             );

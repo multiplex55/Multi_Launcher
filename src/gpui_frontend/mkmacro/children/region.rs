@@ -585,14 +585,10 @@ impl Pane {
             fields,
             visual_monitor,
             visual_preview,
-            monitor_generation: if !select
-                && self.editor.as_ref().is_some_and(|editor| {
+            monitor_generation: if self.editor.as_ref().is_some_and(|editor| {
                     matches!(
                         editor.payload,
                         action_draft::Payload::Screenshot(_) | action_draft::Payload::VisualWait(_) | action_draft::Payload::Image { .. } | action_draft::Payload::Ocr { .. } | action_draft::Payload::PixelFind(_)
-                    ) && matches!(
-                        editor.fields[4].read(cx).value().as_str(),
-                        "Desktop" | "Monitor"
                     )
                 }) {
                 Some(self.visual_monitor_generation.clone())

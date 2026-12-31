@@ -39,6 +39,8 @@ enum NodeKind {
     Visual {
         draft: visual::Draft,
         fields: Vec<Entity<InputState>>,
+        regions: Option<super::visual_regions::Drafts>,
+        title_edit: Rc<std::cell::Cell<Option<usize>>>,
         found: bool,
         revision: Rc<std::cell::Cell<u64>>,
         _observers: Vec<Subscription>,
@@ -410,10 +412,12 @@ fn visual_matcher_peer(target: Option<ClickTarget>, region: &str, index: usize) 
 
 fn observe_visual(
     id: u64, fields: &[Entity<InputState>], revision: &Rc<std::cell::Cell<u64>>,
+    title_edit: &Rc<std::cell::Cell<Option<usize>>>,
     window: &mut Window, cx: &mut Context<Pane>,
 ) -> Vec<Subscription> {
     fields.iter().enumerate().map(|(index, field)| {
         let revision = revision.clone();
+        let title_edit = title_edit.clone();
         cx.subscribe_in(field, window, move |pane, source, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 revision.set(revision.get().wrapping_add(1));
@@ -428,6 +432,11 @@ fn observe_visual(
                     let region = if draft.is_pixel() { String::new() } else {
                         fields.get(4).map_or_else(String::new, |field| field.read(cx).value().to_string())
                     };
+                    if !draft.is_pixel() && matches!(region.as_str(), "Window" | "Client Area")
+                        && matches!(index, 7 | 8)
+                    {
+                        title_edit.set(Some(index));
+                    }
                     if !source.read(cx).value().is_empty()
                         && let Some(other) = visual_matcher_peer(draft.target(), &region, index)
                         && let Some(peer) = fields.get(other)
@@ -494,10 +503,13 @@ impl Node {
 
     fn visual_kind(id: u64, condition: MkCondition, found: bool, window: &mut Window, cx: &mut Context<Pane>) -> NodeKind {
         let Some(draft) = visual::Draft::from_condition(condition) else { unreachable!("visual condition required") };
-        let fields: Vec<_> = draft.values().into_iter().map(|value| input(value, window, cx)).collect();
+        let values = draft.values();
+        let regions = (!draft.is_pixel()).then(|| super::visual_regions::Drafts::new(&values)).flatten();
+        let fields: Vec<_> = values.into_iter().map(|value| input(value, window, cx)).collect();
         let revision = Rc::new(std::cell::Cell::new(0_u64));
-        let observers = observe_visual(id, &fields, &revision, window, cx);
-        NodeKind::Visual { draft, fields, found, revision, _observers: observers }
+        let title_edit = Rc::new(std::cell::Cell::new(None));
+        let observers = observe_visual(id, &fields, &revision, &title_edit, window, cx);
+        NodeKind::Visual { draft, fields, regions, title_edit, found, revision, _observers: observers }
     }
 
     fn window_kind(
@@ -609,12 +621,12 @@ impl Node {
                 *field = adopted;
             }
             *_observers = observe_matcher(self.id, fields, window, cx);
-        } else if let NodeKind::Visual { fields, revision, _observers, .. } = &mut self.kind {
+        } else if let NodeKind::Visual { fields, revision, title_edit, _observers, .. } = &mut self.kind {
             for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
                 *field = adopted;
             }
             revision.set(revision.get().wrapping_add(1));
-            *_observers = observe_visual(self.id, fields, revision, window, cx);
+            *_observers = observe_visual(self.id, fields, revision, title_edit, window, cx);
         }
         for child in self.children_mut() {
             child.adopt_inputs(inputs, window, cx);
@@ -642,10 +654,14 @@ impl Node {
                 image: previous.image.clone(),
                 found: previous.found,
             }),
-            NodeKind::Visual { draft, fields, found, .. } => {
+            NodeKind::Visual { draft, fields, title_edit, found, .. } => {
                 let values = fields.iter().map(|field| read_input(field, cx)).collect::<Result<Vec<_>, _>>()?;
                 let values = values.iter().map(String::as_str).collect::<Vec<_>>();
-                validate_leaf(draft.compose(&values, *found).map_err(str::to_owned)?)
+                let mut condition = draft.compose(&values, *found).map_err(str::to_owned)?;
+                if let Some(edited) = title_edit.get() {
+                    super::visual_regions::finish_condition_title(&mut condition, &values, edited);
+                }
+                validate_leaf(condition)
             }
             NodeKind::Window {
                 predicate, fields, empty, ..
@@ -810,6 +826,17 @@ fn visual_picker_revision_current(
 }
 
 impl VisualTarget {
+    pub(super) fn record_title_edit(&self, editor: &mut Editor, regex: bool) {
+        if let Some(NodeKind::Visual { title_edit, revision, .. }) = editor.condition.as_mut()
+            .and_then(|tree| tree.root.find_mut(self.route.node))
+            .map(|node| &mut node.kind)
+            && Rc::ptr_eq(revision, &self.revision)
+        {
+            title_edit.set(Some(if regex { 8 } else { 7 }));
+            revision.set(revision.get().wrapping_add(1));
+        }
+    }
+
     pub(super) fn same_target(&self, other: &Self) -> bool {
         self.route.node == other.route.node && self.route.draft == other.route.draft
             && Rc::ptr_eq(&self.revision, &other.revision)
@@ -1314,11 +1341,20 @@ impl Pane {
                 if !previous.apply(&issued, image, found) { return; }
             }
             Edit::VisualField { index, field, expected, value } => {
-                let NodeKind::Visual { fields, .. } = &node.kind else { return; };
+                let NodeKind::Visual { fields, regions, title_edit, revision, .. } = &mut node.kind else { return; };
                 let Some(input) = fields.get(index) else { return; };
                 if input.entity_id() != field || input.read(cx).value().as_str() != expected
                     || input.read(cx).has_active_composition() { return; }
-                input.update(cx, |input, cx| input.set_value(value, window, cx));
+                if index == 4 && regions.is_some() {
+                    let Some(regions) = regions.as_mut() else { return; };
+                    let Some(edited) = super::visual_regions::switch_fields(
+                        regions, fields, &value, title_edit.get(), window, cx,
+                    ) else { return; };
+                    title_edit.set(edited);
+                    revision.set(revision.get().wrapping_add(1));
+                } else {
+                    input.update(cx, |input, cx| input.set_value(value, window, cx));
+                }
             }
             Edit::VisualReference { field, target, expected, value } => {
                 let NodeKind::Visual { fields, draft, .. } = &node.kind else { return; };
@@ -2269,6 +2305,8 @@ fn ocr_inventory_is_requested_for_nested_ocr_only() {
     };
     let visual = Node { id: 3, kind: NodeKind::Visual {
         draft: visual::Draft::from_condition(ocr).unwrap(), fields: vec![], found: true,
+        regions: None,
+        title_edit: Rc::new(std::cell::Cell::new(None)),
         revision: Rc::new(std::cell::Cell::new(0)), _observers: vec![],
     } };
     let tree = Tree {

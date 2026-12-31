@@ -342,6 +342,7 @@ struct Destination {
     mount: utility_mount::MountReceipt,
     receipt: Receipt,
     editor_draft: EditorDraftReceipt,
+    visual_generation: Option<Rc<()>>,
     slot: Slot,
     fields: Vec<Entity<InputState>>,
 }
@@ -355,6 +356,8 @@ impl Destination {
         picker_mount_current(&pane.mount, &self.mount)
             && pane.host.window_id() == self.host.window_id()
             && pane.receipt == self.receipt
+            && self.visual_generation.as_ref()
+                .is_none_or(|generation| Rc::ptr_eq(generation, &pane.visual_monitor_generation))
             && pane.picker_parent_interactive(app)
             && pane.manager.upgrade().is_some_and(|manager| {
                 manager
@@ -577,6 +580,8 @@ impl Pane {
             return;
         };
         let editor_draft = EditorDraftReceipt::capture(editor, fields, cx);
+        let visual_generation = matches!(&slot, Slot::Visual(..))
+            .then(|| self.visual_monitor_generation.clone());
         let destination = Destination {
             pane: cx.weak_entity(),
             pane_id: cx.entity_id(),
@@ -584,6 +589,7 @@ impl Pane {
             mount: self.mount.clone(),
             receipt: self.receipt,
             editor_draft,
+            visual_generation,
             slot,
             fields: fields.to_vec(),
         };
@@ -965,6 +971,9 @@ impl Picker {
                             if let Some(editor) = pane.editor.as_mut() {
                                 match &view.read(cx).destination.slot {
                                     Slot::Condition(target) => target.replace_criteria(editor),
+                                    Slot::ConditionVisual(target) => {
+                                        target.record_title_edit(editor, matcher.title_regex.is_some());
+                                    }
                                     Slot::Visual(..) => {
                                         // Picker replacement uses set_value, which does not emit Change.
                                         editor.visual_title_edit = Some(if matcher.title_regex.is_some() { 8 } else { 7 });
