@@ -283,6 +283,51 @@ impl Child {
     }
 }
 
+fn close_prompt_can_save(child: Child, valid: bool) -> bool {
+    valid && !matches!(child, Child::Editor { .. })
+}
+
+fn close_prompt_current(prompt: bool, shown: &Arc<()>, current: &Arc<()>) -> bool {
+    prompt && Arc::ptr_eq(shown, current)
+}
+
+#[derive(Clone)]
+struct CloseEditorReturn {
+    manager: WeakEntity<Manager>,
+    pane: WeakEntity<children::Pane>,
+    manager_mount: utility_mount::MountReceipt,
+    pane_mount: utility_mount::MountReceipt,
+    child: Child,
+    epoch: Arc<()>,
+    prompt_epoch: Arc<()>,
+}
+
+impl CloseEditorReturn {
+    fn manager_current(&self, manager: &Manager) -> bool {
+        manager.open
+            && !manager.close_prompt
+            && !manager.rehosting
+            && !manager.fenced()
+            && self.manager_mount.matches(&manager.mount)
+            && self.child == manager.child
+            && Arc::ptr_eq(&self.epoch, &manager.child_dispatch_epoch)
+            && Arc::ptr_eq(&self.prompt_epoch, &manager.close_prompt_epoch)
+    }
+
+    fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        let (Some(manager), Some(pane)) = (self.manager.upgrade(), self.pane.upgrade()) else {
+            return false;
+        };
+        root.mkmacro.as_ref().is_some_and(|current| current.entity_id() == manager.entity_id())
+            && self.manager_current(manager.read(cx))
+            && manager.read(cx).action_editor.as_ref().is_some_and(|current| current.entity_id() == pane.entity_id())
+            && root.mkmacro_child(EDITOR_KEY, cx).is_some_and(|current| current.entity_id() == pane.entity_id())
+            && self.pane_mount.matches(&pane.read(cx).receipt())
+            && !pane.read(cx).rehosting()
+            && pane.read(cx).scope_current(cx)
+    }
+}
+
 pub(super) struct Manager {
     pub(super) root: WeakEntity<RootWindow>,
     playback_lifetime: playback::Lifetime,
@@ -321,6 +366,7 @@ pub(super) struct Manager {
     package_panel: Option<packages::Panel>,
     child: Child,
     close_prompt: bool,
+    close_prompt_epoch: Arc<()>,
     authoring_confirmation: Option<Arc<authoring::AuthoringConfirmation>>,
     delete_trigger_focus: FocusHandle,
     delete_confirm_focus: FocusHandle,
@@ -445,6 +491,7 @@ impl Manager {
             package_panel: None,
             child: Child::None,
             close_prompt: false,
+            close_prompt_epoch: Arc::new(()),
             authoring_confirmation: None,
             delete_trigger_focus: cx.focus_handle(),
             delete_confirm_focus: cx.focus_handle(),
@@ -1215,7 +1262,35 @@ impl Manager {
             || self.preserves_numeric_text(cx)
             || matches!(self.child, Child::Editor { .. })
         {
+            if !self.close_prompt {
+                self.close_prompt_epoch = Arc::new(());
+            }
             self.close_prompt = true;
+            // Native close requests have no Window argument. Put focus in the
+            // manager so its close prompt receives Escape even after a child
+            // window was the last focused editor.
+            let manager = cx.weak_entity();
+            let host = self.host;
+            let native = self.native;
+            let mount = self.mount.clone();
+            let epoch = self.close_prompt_epoch.clone();
+            cx.defer(move |app| {
+                let Some(manager) = manager.upgrade() else { return; };
+                let _ = update_kit_window_content(host, &manager, app, |view, window, cx| {
+                    if view.live(&mount, window)
+                        && close_prompt_current(view.close_prompt, &epoch, &view.close_prompt_epoch)
+                        && window.is_window_active()
+                        && !window.has_active_dialog(cx)
+                        && !window.has_active_prompt()
+                        && native.is_none_or(|native| {
+                            checked_native_window(window) == Ok(Some(native))
+                                && current_foreground_identity() == Some(native.identity)
+                        })
+                    {
+                        view.focus.focus(window, cx);
+                    }
+                });
+            });
             cx.notify();
             return false;
         }
@@ -1235,6 +1310,66 @@ impl Manager {
         if self.allow_close(cx) {
             self.finish_close(window, cx);
         }
+    }
+
+    fn close_prompt_interaction_current(&self, window: &mut Window, cx: &mut App) -> bool {
+        let contexts = window.context_stack();
+        self.close_prompt
+            && self.live(&self.mount, window)
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && !context_stack_has_primary(&contexts, "PopupMenu")
+            && !context_stack_has_primary(&contexts, "Dialog")
+            && !context_stack_has_primary(&contexts, "AlertDialog")
+            && self.native.is_none_or(|native| {
+                checked_native_window(window) == Ok(Some(native))
+                    && current_foreground_identity() == Some(native.identity)
+            })
+    }
+
+    fn cancel_close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.close_prompt_interaction_current(window, cx) {
+            return;
+        }
+        self.close_prompt = false;
+        cx.notify();
+        if !matches!(self.child, Child::Editor { .. }) {
+            return;
+        }
+        let Some(pane) = self.action_editor.as_ref() else { return; };
+        let request = CloseEditorReturn {
+            manager: cx.weak_entity(),
+            pane: pane.downgrade(),
+            manager_mount: self.mount.clone(),
+            pane_mount: pane.read(cx).receipt(),
+            child: self.child,
+            epoch: self.child_dispatch_epoch.clone(),
+            prompt_epoch: self.close_prompt_epoch.clone(),
+        };
+        // The prompt's Cancel button disappears on the next render. Keep a
+        // mounted source focus until the editor handoff has been checked.
+        self.focus.focus(window, cx);
+        let focus = window.focused(cx);
+        let native = checked_native_window(window).ok().flatten();
+        let root = self.root.clone();
+        window.defer(cx, move |window, app| {
+            // A later click, modal or foreground change owns focus now.
+            if !window.is_window_active()
+                || focus.is_none()
+                || window.focused(app) != focus
+                || window.has_active_dialog(app)
+                || window.has_active_prompt()
+                || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                || checked_native_window(window).ok().flatten() != native
+                || native.is_some_and(|native| current_foreground_identity() != Some(native.identity))
+            {
+                return;
+            }
+            let _ = root.update(app, |root, cx| {
+                root.restore_mkmacro_editor_after_close_cancel(request, native, window, cx);
+            });
+        });
     }
 
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1444,6 +1579,9 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if closing && matches!(self.child, Child::Editor { .. }) {
+            return;
+        }
         let marker_owns_pending = marker.as_ref().is_some_and(|request| {
             self.pending
                 .as_ref()
@@ -1586,6 +1724,9 @@ impl Manager {
                         } else {
                             error.to_string()
                         });
+                        if closing && !view.close_prompt {
+                            view.close_prompt_epoch = Arc::new(());
+                        }
                         view.close_prompt = closing;
                         marker = None;
                     }
@@ -1620,7 +1761,11 @@ impl Manager {
             }
             if committed && closing {
                 let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
-                    if view.live(&mount, window) && !view.busy() && !view.dirty(cx) {
+                    if view.live(&mount, window)
+                        && !view.busy()
+                        && !view.dirty(cx)
+                        && !matches!(view.child, Child::Editor { .. })
+                    {
                         view.finish_close(window, cx);
                     }
                 });
@@ -2020,7 +2165,7 @@ impl Manager {
         } else if self.authoring_confirmation.is_some() {
             self.cancel_authoring_confirmation(window, cx);
         } else if self.close_prompt {
-            self.close_prompt = false;
+            self.cancel_close_prompt(window, cx);
         } else if self.child_blocks_manager(cx) {
             return false;
         } else {
@@ -2251,6 +2396,7 @@ impl Manager {
         let child = self.child;
         let child_blocked = self.child_blocks_manager(cx);
         let prompt = self.close_prompt;
+        let prompt_epoch = prompt.then(|| self.close_prompt_epoch.clone());
         Button::new(id)
             .label(label)
             .tab_stop(true)
@@ -2268,6 +2414,9 @@ impl Manager {
                     && view.child == child
                     && view.child_blocks_manager(cx) == child_blocked
                     && view.close_prompt == prompt
+                    && prompt_epoch.as_ref().is_none_or(|epoch| {
+                        close_prompt_current(view.close_prompt, epoch, &view.close_prompt_epoch)
+                    })
                     && view.authoring_confirmation.is_none()
                     && view.folder_operation.is_none()
                 {
@@ -3001,12 +3150,15 @@ impl Manager {
                     .occlude()
                     .child(Label::new("Unsaved MkMacro changes").id("mkmacro-unsaved-title"))
                     .child(
-                        Label::new(if self.authoring_rows_valid(cx) {
+                        Label::new(if matches!(self.child, Child::Editor { .. }) {
+                            "Cancel to return to the action editor and apply changes. Discard closes both and drops all unsaved edits."
+                        } else if self.authoring_rows_valid(cx) {
                             "Save changes to this macro document before closing?"
                         } else {
                             "Discard changes, or cancel and correct the invalid step settings."
                         })
-                        .id("mkmacro-unsaved-instructions"),
+                        .id("mkmacro-unsaved-instructions")
+                        .whitespace_normal(),
                     )
                     .child(
                         div()
@@ -3015,26 +3167,31 @@ impl Manager {
                             .child(self.button(
                                 "mkmacro-close-save",
                                 "Save",
-                                !self.authoring_rows_valid(cx),
+                                !close_prompt_can_save(self.child, self.authoring_rows_valid(cx)),
                                 cx,
-                                |view, window, cx| view.save(true, None, window, cx),
+                                |view, window, cx| {
+                                    if view.close_prompt_interaction_current(window, cx) {
+                                        view.save(true, None, window, cx);
+                                    }
+                                },
                             ))
                             .child(self.button(
                                 "mkmacro-close-discard",
                                 "Discard",
                                 false,
                                 cx,
-                                |view, window, cx| view.finish_close(window, cx),
+                                |view, window, cx| {
+                                    if view.close_prompt_interaction_current(window, cx) {
+                                        view.finish_close(window, cx);
+                                    }
+                                },
                             ))
                             .child(self.button(
                                 "mkmacro-close-cancel",
                                 "Cancel",
                                 false,
                                 cx,
-                                |view, _, cx| {
-                                    view.close_prompt = false;
-                                    cx.notify();
-                                },
+                                |view, window, cx| view.cancel_close_prompt(window, cx),
                             )),
                     )
                     .into_any_element(),
@@ -3297,6 +3454,20 @@ impl Render for Manager {
                 view.release_recorder_shortcut(&event.keystroke.key, cx);
             }))
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && view.live(&mount, window)
+                    && !window.has_active_dialog(cx)
+                    && !window.has_active_prompt()
+                    && (event.is_held || view.close_prompt)
+                {
+                    if !event.is_held {
+                        view.cancel_close_prompt(window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.find_contains_focus(window, cx)
                     && !view.child_blocks_manager(cx)
                     && !view.close_prompt
@@ -3385,6 +3556,119 @@ impl Render for Manager {
 }
 
 impl RootWindow {
+    fn restore_mkmacro_editor_after_close_cancel(
+        &mut self,
+        request: CloseEditorReturn,
+        source_native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !request.current(self, cx) {
+            return;
+        }
+        let (Some(manager), Some(pane)) = (request.manager.upgrade(), request.pane.upgrade()) else {
+            return;
+        };
+        let source = window.window_handle();
+        let manager = manager.read(cx);
+        if !manager.mounted(source.window_id(), manager.popout) || manager.native != source_native {
+            return;
+        }
+        let source_popout = manager.popout;
+        let pane_mount = request.pane_mount.clone();
+        if pane.read(cx).mounted(source.window_id(), false) {
+            if !source_popout
+                && !self.focus_mkmacro_child_dock(EDITOR_KEY, &pane_mount, window, cx)
+            {
+                return;
+            }
+            pane.update(cx, |pane, cx| pane.finish_focus(window, cx));
+            return;
+        }
+
+        let Some(source_native) = source_native else { return; };
+        let source_current = if source_popout {
+            self.mkmacro_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == source.window_id() && popup.native == Some(source_native)
+            }) && checked_hash_popup_visible(source_native)
+        } else {
+            self.root_window.is_some_and(|host| host.window_id() == source.window_id())
+                && self.native_window == Some(source_native)
+        };
+        if !source_current {
+            return;
+        }
+        let Some(popup) = self.mkmacro_children.editor.popup.as_ref() else { return; };
+        let (host, Some(native)) = (popup.window, popup.native) else { return; };
+        if !pane.read(cx).mounted(host.window_id(), true) {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let live_mount = request.manager_mount.clone();
+        let live_pane = request.pane_mount.clone();
+        let checked = request.clone();
+        let target = request.pane.clone();
+        let finish_mount = request.pane_mount.clone();
+        let delivery = utility_host::ForegroundDelivery::start_unbound(
+            cx,
+            permit,
+            (source, source_native),
+            (host, native),
+            move |root, _, cx| {
+                checked.current(root, cx)
+                    && root.mkmacro_children.editor.popup.as_ref().is_some_and(|popup| {
+                        popup.window.window_id() == host.window_id() && popup.native == Some(native)
+                    })
+                    && checked.pane.upgrade().is_some_and(|pane| pane.read(cx).mounted(host.window_id(), true))
+                    && if source_popout {
+                        root.mkmacro_popup.as_ref().is_some_and(|popup| {
+                            popup.window.window_id() == source.window_id() && popup.native == Some(source_native)
+                        })
+                    } else {
+                        root.native_window == Some(source_native)
+                            && root.root_window.is_some_and(|host| host.window_id() == source.window_id())
+                    }
+            },
+            move || {
+                live_mount.is_current()
+                    && live_pane.is_current()
+                    && if source_popout {
+                        checked_hash_popup_visible(source_native)
+                    } else {
+                        json_utility::native_host_current(&visibility, revision, Some(source_native), false)
+                    }
+            },
+            || true,
+            move |window, app| {
+                let Some(pane) = target.upgrade() else { return false; };
+                pane.update(app, |pane, cx| {
+                    if !request.pane_mount.matches(&pane.receipt())
+                        || !pane.mounted(window.window_handle().window_id(), true)
+                        || !pane.scope_current(cx)
+                    {
+                        return false;
+                    }
+                    pane.finish_focus(window, cx);
+                    true
+                })
+            },
+            move |root, _, _| {
+                if let Some(popup) = root.mkmacro_children.editor.popup.as_mut()
+                    && popup.window.window_id() == host.window_id()
+                    && popup.native == Some(native)
+                    && finish_mount.is_current()
+                {
+                    popup.pending_reveal = None;
+                }
+            },
+        );
+        if let Some(popup) = self.mkmacro_children.editor.popup.as_mut() {
+            popup.pending_reveal = Some(delivery);
+        }
+    }
+
     fn mkmacro_prefers_popout(&self) -> bool {
         UtilityToolKey::parse(KEY).ok().is_some_and(|key| {
             self.utility_presentations.preference(key)
@@ -3592,6 +3876,25 @@ mod tests {
     };
     use multi_launcher::mkmacro::MkMacroFolder;
     use std::sync::Arc;
+
+    #[::core::prelude::v1::test]
+    fn close_prompt_requires_editor_resolution_before_saving() {
+        let editor = Child::Editor { editor: 7, step: Some(12) };
+        assert!(!super::close_prompt_can_save(editor, true));
+        assert!(!super::close_prompt_can_save(editor, false));
+        assert!(super::close_prompt_can_save(Child::None, true));
+        assert!(super::close_prompt_can_save(Child::Catalog, true));
+        assert!(!super::close_prompt_can_save(Child::None, false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn close_prompt_receipt_rejects_dismissed_and_reopened_prompts() {
+        let shown = Arc::new(());
+        let reopened = Arc::new(());
+        assert!(super::close_prompt_current(true, &shown, &shown));
+        assert!(!super::close_prompt_current(false, &shown, &shown));
+        assert!(!super::close_prompt_current(true, &shown, &reopened));
+    }
 
     #[test]
     fn recording_review_auto_open_only_activates_from_its_manager() {
