@@ -1,5 +1,6 @@
 use super::*;
 use action_draft::Payload;
+mod suggestions_ui;
 use multi_launcher::mkmacro::{
     DiagnosticSeverity, MkCallArgumentBinding, MkCallMacroPayload, MkCallOutputBinding, MkMacroOutput,
     MkMacroSignature, MkReturnValueBinding, MkValueSource, MkValueType, analyze_document,
@@ -32,8 +33,8 @@ fn suggestions(catalog: &VariableCatalog, expected: Option<MkValueType>) -> Vec<
         }).collect()
 }
 
-// PopupMenu owns arrow, Enter and Escape navigation. A selection writes only
-// to the exact live input that opened it, including after binding reordering.
+// A selection writes only to the exact live input that opened the popover,
+// including after binding reordering.
 pub(super) fn suggestions_button(
     pane: &Pane, id: (&'static str, u64), catalog: &VariableCatalog, expected: Option<MkValueType>,
     index: usize, valid: impl Fn(&Editor) -> bool + 'static, enabled: bool, cx: &Context<Pane>,
@@ -47,48 +48,25 @@ pub(super) fn suggestions_button(
     let receipt = pane.receipt;
     let owner = cx.weak_entity();
     let choices = suggestions(catalog, expected);
-    let valid = std::rc::Rc::new(valid);
-    Button::new(id).small().label("Suggestions ▾").disabled(!enabled).tab_stop(enabled)
-        .dropdown_menu(move |mut menu, _, _| {
-            if choices.is_empty() {
-                return menu.item(PopupMenuItem::new("No compatible variables are available before this step.").disabled(true));
-            }
-            for (choice_index, (name, label, detail)) in choices.iter().enumerate() {
-                let detail = detail.clone();
-                let label = label.clone();
-                let name = name.clone();
-                let owner = owner.clone();
-                let mount = mount.clone();
-                let controls = controls.clone();
-                let input = input.clone();
-                let valid = valid.clone();
-                menu = menu.item(PopupMenuItem::element(move |_, _| {
-                    let detail = detail.clone();
-                    div().id(("binding-suggestion-detail", choice_index as u64))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(detail.clone())).into()
-                        })
-                        .child(Label::new(label.clone()).id(("binding-suggestion-label", choice_index as u64)))
-                }).on_click(move |_, window, app| {
-                    let _ = owner.update(app, |pane, cx| {
-                        if pane.receipt != receipt || !mount.is_current() || !mount.matches(&pane.mount)
-                            || !pane.in_host(window) || !pane.interactive(cx) || !window.is_window_active()
-                            || window.has_active_dialog(cx) || window.has_active_prompt()
-                            || pane.native_host.is_some_and(|host| current_foreground_identity() != Some(host.identity))
-                        { return; }
-                        let Some(editor) = &pane.editor else { return };
-                        if editor.comment.entity_id() != draft || !valid(editor)
-                            || !editor.binding_context.as_ref().is_some_and(|context| Arc::ptr_eq(&controls, &context.controls))
-                            || editor.fields.get(index) != Some(&input)
-                            || input.read(cx).has_active_composition()
-                        { return; }
-                        input.update(cx, |field, cx| field.set_value(name.clone(), window, cx));
-                        cx.notify();
-                    });
-                }));
-            }
-            menu
-        }).into_any_element()
+    let field = input.entity_id();
+    let select = std::rc::Rc::new(move |name: &str, window: &mut Window, app: &mut App| {
+        let _ = owner.update(app, |pane, cx| {
+            if pane.receipt != receipt || !mount.is_current() || !mount.matches(&pane.mount)
+                || !pane.in_host(window) || !pane.interactive(cx) || !window.is_window_active()
+                || window.has_active_dialog(cx) || window.has_active_prompt()
+                || pane.native_host.is_some_and(|host| current_foreground_identity() != Some(host.identity))
+            { return; }
+            let Some(editor) = &pane.editor else { return };
+            if editor.comment.entity_id() != draft || !valid(editor)
+                || !editor.binding_context.as_ref().is_some_and(|context| Arc::ptr_eq(&controls, &context.controls))
+                || editor.fields.get(index) != Some(&input)
+                || input.read(cx).has_active_composition()
+            { return; }
+            input.update(cx, |field, cx| field.set_value(name.to_owned(), window, cx));
+            cx.notify();
+        });
+    });
+    suggestions_ui::menu(id, field, choices, select, enabled)
 }
 
 struct Target {

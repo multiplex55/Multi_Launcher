@@ -4284,6 +4284,7 @@ impl Render for Pane {
             }))
             .when(self.review.is_some(), |body| body.capture_action(
                 cx.listener(|pane, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if context_stack_has_primary(&window.context_stack(), "MkMacroSuggestions") { return; }
                     if pane.key_capture.take().is_some() {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -4300,6 +4301,7 @@ impl Render for Pane {
                 }),
             ))
             .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                if context_stack_has_primary(&window.context_stack(), "MkMacroSuggestions") { return; }
                 if let Some(draft) = pane.key_capture {
                     let current = pane.interactive(cx)
                         && pane.in_host(window)

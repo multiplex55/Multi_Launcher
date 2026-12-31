@@ -20,6 +20,52 @@ struct Node {
     kind: NodeKind,
 }
 
+/// A flat presentation keeps GPUI layout depth independent of condition depth.
+/// Controls still refer to their owning nodes by stable ID.
+enum PresentationRow<'a> {
+    Condition(&'a Node, usize),
+    Add(&'a Node, usize),
+    Remove(&'a Node, u64, usize),
+}
+
+fn presentation_rows(root: &Node) -> Vec<PresentationRow<'_>> {
+    let mut pending = vec![PresentationRow::Condition(root, 0)];
+    let mut rows = Vec::new();
+    while let Some(row) = pending.pop() {
+        if let PresentationRow::Condition(node, depth) = &row {
+            let child_depth = depth.saturating_add(1);
+            match &node.kind {
+                NodeKind::Not(child) => pending.push(PresentationRow::Condition(child, child_depth)),
+                NodeKind::All(children) | NodeKind::Any(children) => {
+                    pending.push(PresentationRow::Add(node, child_depth));
+                    for child in children.iter().rev() {
+                        pending.push(PresentationRow::Remove(node, child.id, child_depth));
+                        pending.push(PresentationRow::Condition(child, child_depth));
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+fn presentation_row(
+    id: (&'static str, u64), depth: usize, content: AnyElement, border: gpui::Hsla,
+) -> AnyElement {
+    // Keep deep trees usable in a narrow window without limiting their depth.
+    const MAX_INDENT: usize = 8;
+    div().id(id).flex().flex_col().min_w(px(0.)).gap_1()
+        .when(depth > 0, |row| row.ml(px(depth.min(MAX_INDENT) as f32 * 8.))
+            .pl(px(8.)).border_l_1().border_color(border))
+        .when(depth > MAX_INDENT, |row| row.child(
+            Label::new(format!("Level {}", depth.saturating_add(1)))
+                .id("condition-depth").text_size(px(12.)),
+        ))
+        .child(content).into_any_element()
+}
+
 enum NodeKind {
     All(Vec<Node>),
     Any(Vec<Node>),
@@ -458,47 +504,71 @@ impl Node {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> Self {
-        let id = *next;
-        *next += 1;
-        let kind = match condition {
-            MkCondition::All { conditions } => NodeKind::All(
-                conditions
-                    .into_iter()
-                    .map(|condition| Self::new(condition, next, window, cx))
-                    .collect(),
-            ),
-            MkCondition::Any { conditions } => NodeKind::Any(
-                conditions
-                    .into_iter()
-                    .map(|condition| Self::new(condition, next, window, cx))
-                    .collect(),
-            ),
-            MkCondition::Not { condition } => {
-                NodeKind::Not(Box::new(Self::new(*condition, next, window, cx)))
-            }
-            MkCondition::Variable { name, op, value } => NodeKind::Variable {
-                name: input(name, window, cx),
-                comparison: op,
-                value: Value::new(value, window, cx),
-            },
-            MkCondition::WindowExists { matcher } => {
-                Self::window_kind(id, WindowPredicate::Exists, matcher, window, cx)
-            }
-            MkCondition::WindowActive { matcher } => {
-                Self::window_kind(id, WindowPredicate::Active, matcher, window, cx)
-            }
-            MkCondition::PreviousImageResult { image, found } => {
-                NodeKind::PreviousImage(PreviousImage::new(image, found))
-            }
-            condition @ (MkCondition::ImageSearch { .. } | MkCondition::OcrTextSearch { .. } | MkCondition::PixelResult { .. }) => {
-                let found = match &condition {
-                    MkCondition::ImageSearch { found, .. } | MkCondition::OcrTextSearch { found, .. } => *found,
-                    _ => true,
-                };
-                Self::visual_kind(id, condition, found, window, cx)
-            }
-        };
-        Self { id, kind }
+        enum Task {
+            Visit(MkCondition),
+            Group { id: u64, count: usize, all: bool },
+            Not { id: u64 },
+        }
+        let mut pending = vec![Task::Visit(condition)];
+        let mut built: Vec<Node> = Vec::new();
+        while let Some(task) = pending.pop() {
+            let condition = match task {
+                Task::Group { id, count, all } => {
+                    // Each visited child contributes exactly one node, in source order.
+                    let children = built.split_off(built.len() - count);
+                    built.push(Self { id, kind: if all { NodeKind::All(children) } else { NodeKind::Any(children) } });
+                    continue;
+                }
+                Task::Not { id } => {
+                    let child = built.pop().expect("visited Not child");
+                    built.push(Self { id, kind: NodeKind::Not(Box::new(child)) });
+                    continue;
+                }
+                Task::Visit(condition) => condition,
+            };
+            let id = *next;
+            *next += 1;
+            let kind = match condition {
+                MkCondition::All { conditions } => {
+                    pending.push(Task::Group { id, count: conditions.len(), all: true });
+                    pending.extend(conditions.into_iter().rev().map(Task::Visit));
+                    continue;
+                }
+                MkCondition::Any { conditions } => {
+                    pending.push(Task::Group { id, count: conditions.len(), all: false });
+                    pending.extend(conditions.into_iter().rev().map(Task::Visit));
+                    continue;
+                }
+                MkCondition::Not { condition } => {
+                    pending.push(Task::Not { id });
+                    pending.push(Task::Visit(*condition));
+                    continue;
+                }
+                MkCondition::Variable { name, op, value } => NodeKind::Variable {
+                    name: input(name, window, cx),
+                    comparison: op,
+                    value: Value::new(value, window, cx),
+                },
+                MkCondition::WindowExists { matcher } => {
+                    Self::window_kind(id, WindowPredicate::Exists, matcher, window, cx)
+                }
+                MkCondition::WindowActive { matcher } => {
+                    Self::window_kind(id, WindowPredicate::Active, matcher, window, cx)
+                }
+                MkCondition::PreviousImageResult { image, found } => {
+                    NodeKind::PreviousImage(PreviousImage::new(image, found))
+                }
+                condition @ (MkCondition::ImageSearch { .. } | MkCondition::OcrTextSearch { .. } | MkCondition::PixelResult { .. }) => {
+                    let found = match &condition {
+                        MkCondition::ImageSearch { found, .. } | MkCondition::OcrTextSearch { found, .. } => *found,
+                        _ => true,
+                    };
+                    Self::visual_kind(id, condition, found, window, cx)
+                }
+            };
+            built.push(Self { id, kind });
+        }
+        built.pop().expect("visited root condition")
     }
 
     fn visual_kind(id: u64, condition: MkCondition, found: bool, window: &mut Window, cx: &mut Context<Pane>) -> NodeKind {
@@ -558,19 +628,21 @@ impl Node {
     }
 
     fn find(&self, id: u64) -> Option<&Self> {
-        if self.id == id {
-            return Some(self);
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if node.id == id { return Some(node); }
+            pending.extend(node.children().iter().rev());
         }
-        self.children().iter().find_map(|child| child.find(id))
+        None
     }
 
     fn find_mut(&mut self, id: u64) -> Option<&mut Self> {
-        if self.id == id {
-            return Some(self);
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if node.id == id { return Some(node); }
+            pending.extend(node.children_mut().iter_mut().rev());
         }
-        self.children_mut()
-            .iter_mut()
-            .find_map(|child| child.find_mut(id))
+        None
     }
 
     fn remove_child(&mut self, id: u64) -> bool {
@@ -588,16 +660,17 @@ impl Node {
     }
 
     fn collect_inputs(&self, out: &mut Vec<Entity<InputState>>) {
-        if let NodeKind::Variable { name, value, .. } = &self.kind {
-            out.push(name.clone());
-            out.extend(value.inputs().iter().cloned());
-        } else if let NodeKind::Window { fields, .. } = &self.kind {
-            out.extend(fields.iter().cloned());
-        } else if let NodeKind::Visual { fields, .. } = &self.kind {
-            out.extend(fields.iter().cloned());
-        }
-        for child in self.children() {
-            child.collect_inputs(out);
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if let NodeKind::Variable { name, value, .. } = &node.kind {
+                out.push(name.clone());
+                out.extend(value.inputs().iter().cloned());
+            } else if let NodeKind::Window { fields, .. } = &node.kind {
+                out.extend(fields.iter().cloned());
+            } else if let NodeKind::Visual { fields, .. } = &node.kind {
+                out.extend(fields.iter().cloned());
+            }
+            pending.extend(node.children().iter().rev());
         }
     }
 
@@ -607,49 +680,68 @@ impl Node {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) {
-        if let NodeKind::Variable { name, value, .. } = &mut self.kind {
-            for field in std::iter::once(name).chain(value.inputs_mut()) {
-                if let Some(adopted) = inputs.next() {
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if let NodeKind::Variable { name, value, .. } = &mut node.kind {
+                for field in std::iter::once(name).chain(value.inputs_mut()) {
+                    if let Some(adopted) = inputs.next() {
+                        *field = adopted;
+                    }
+                }
+            } else if let NodeKind::Window { fields, _observers, .. } = &mut node.kind {
+                for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
                     *field = adopted;
                 }
+                *_observers = observe_matcher(node.id, fields, window, cx);
+            } else if let NodeKind::Visual { fields, revision, title_edit, _observers, .. } = &mut node.kind {
+                for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
+                    *field = adopted;
+                }
+                revision.set(revision.get().wrapping_add(1));
+                *_observers = observe_visual(node.id, fields, revision, title_edit, window, cx);
             }
-        } else if let NodeKind::Window {
-            fields, _observers, ..
-        } = &mut self.kind
-        {
-            for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
-                *field = adopted;
-            }
-            *_observers = observe_matcher(self.id, fields, window, cx);
-        } else if let NodeKind::Visual { fields, revision, title_edit, _observers, .. } = &mut self.kind {
-            for (field, adopted) in fields.iter_mut().zip(inputs.by_ref()) {
-                *field = adopted;
-            }
-            revision.set(revision.get().wrapping_add(1));
-            *_observers = observe_visual(self.id, fields, revision, title_edit, window, cx);
-        }
-        for child in self.children_mut() {
-            child.adopt_inputs(inputs, window, cx);
+            pending.extend(node.children_mut().iter_mut().rev());
         }
     }
 
     fn compose(&self, cx: &App) -> Result<MkCondition, String> {
-        let children = || {
-            self.children()
-                .iter()
-                .map(|condition| condition.compose(cx))
-                .collect::<Result<Vec<_>, _>>()
-        };
+        enum Task<'a> {
+            Visit(&'a Node),
+            Group { count: usize, all: bool },
+            Not,
+        }
+        let mut pending = vec![Task::Visit(self)];
+        let mut built = Vec::new();
+        while let Some(task) = pending.pop() {
+            match task {
+                Task::Visit(node) => match &node.kind {
+                    NodeKind::All(children) | NodeKind::Any(children) => {
+                        pending.push(Task::Group { count: children.len(), all: matches!(&node.kind, NodeKind::All(_)) });
+                        pending.extend(children.iter().rev().map(Task::Visit));
+                    }
+                    NodeKind::Not(child) => {
+                        pending.push(Task::Not);
+                        pending.push(Task::Visit(child));
+                    }
+                    _ => built.push(node.compose_leaf(cx)?),
+                },
+                Task::Group { count, all } => {
+                    let children = built.split_off(built.len() - count);
+                    built.push(if all { MkCondition::All { conditions: children } }
+                        else { MkCondition::Any { conditions: children } });
+                }
+                Task::Not => {
+                    let child = built.pop().ok_or("Condition child changed.")?;
+                    built.push(MkCondition::Not { condition: Box::new(child) });
+                }
+            }
+        }
+        built.pop().ok_or_else(|| "Condition tree changed.".into())
+    }
+
+    fn compose_leaf(&self, cx: &App) -> Result<MkCondition, String> {
         match &self.kind {
-            NodeKind::All(_) => Ok(MkCondition::All {
-                conditions: children()?,
-            }),
-            NodeKind::Any(_) => Ok(MkCondition::Any {
-                conditions: children()?,
-            }),
-            NodeKind::Not(child) => Ok(MkCondition::Not {
-                condition: Box::new(child.compose(cx)?),
-            }),
+            NodeKind::All(_) | NodeKind::Any(_) | NodeKind::Not(_) => Err("Expected a condition leaf.".into()),
             NodeKind::PreviousImage(previous) => validate_leaf(MkCondition::PreviousImageResult {
                 image: previous.image.clone(),
                 found: previous.found,
@@ -732,11 +824,14 @@ impl Tree {
     }
 
     pub(super) fn contains_ocr(&self) -> bool {
-        fn contains(node: &Node) -> bool {
-            matches!(&node.kind, NodeKind::Visual { draft, .. } if !draft.is_image() && !draft.is_pixel())
-                || node.children().iter().any(contains)
+        let mut pending = vec![&self.root];
+        while let Some(node) = pending.pop() {
+            if matches!(&node.kind, NodeKind::Visual { draft, .. } if !draft.is_image() && !draft.is_pixel()) {
+                return true;
+            }
+            pending.extend(node.children());
         }
-        contains(&self.root)
+        false
     }
 
     pub(super) fn adopt_inputs(
@@ -1024,6 +1119,7 @@ enum Edit {
 }
 
 impl Pane {
+    #[inline(never)]
     fn condition_visual_fields(
         &self, draft: &visual::Draft, fields: &[Entity<InputState>], found: bool,
         revision: &Rc<std::cell::Cell<u64>>, route: &Route, enabled: bool, cx: &mut Context<Self>,
@@ -1410,6 +1506,7 @@ impl Pane {
         cx.notify();
     }
 
+    #[inline(never)]
     pub(super) fn condition_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = self.editor.as_ref() else {
             return Empty.into_any_element();
@@ -1417,14 +1514,41 @@ impl Pane {
         let Some(tree) = editor.condition.as_ref() else {
             return Empty.into_any_element();
         };
-        let conditions = self.condition_node(
-            &tree.root,
-            editor.comment.entity_id(),
-            &tree.opening,
-            self.interactive(cx),
-            true,
-            cx,
-        );
+        let draft = editor.comment.entity_id();
+        let enabled = self.interactive(cx);
+        let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        let route = |node: &Node| Route {
+            node: node.id, mount: self.mount.clone(), receipt: self.receipt, draft,
+        };
+        let mut conditions = div().id("mkmacro-condition-rows").flex().flex_col().min_w(px(0.)).gap_1();
+        for row in presentation_rows(&tree.root) {
+            let (id, depth, content) = match row {
+                PresentationRow::Condition(node, depth) => (
+                    ("condition-row", node.id), depth,
+                    self.condition_node(node, draft, &tree.opening, enabled, cx),
+                ),
+                PresentationRow::Add(node, depth) => {
+                    let route = route(node);
+                    let button = Button::new("mkmacro-if-add-condition")
+                        .label("+ Add Condition").small().h(px(28.)).self_start().disabled(!enabled)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.edit_condition(&route, Edit::Append, window, cx);
+                        })).into_any_element();
+                    (("condition-add-row", node.id), depth, button)
+                }
+                PresentationRow::Remove(node, child, depth) => {
+                    let route = route(node);
+                    let button = Button::new("mkmacro-if-remove-condition")
+                        .label("Remove").small().h(px(28.)).self_start().disabled(!enabled)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.edit_condition(&route, Edit::Remove(child), window, cx);
+                        })).into_any_element();
+                    (("condition-remove-row", child), depth, button)
+                }
+            };
+            conditions = conditions.child(presentation_row(id, depth, content, border));
+        }
+        let conditions = conditions.into_any_element();
         let Some(message) = self.region_capture_error.as_ref() else {
             return conditions;
         };
@@ -1435,13 +1559,13 @@ impl Pane {
             .into_any_element()
     }
 
+    #[inline(never)]
     fn condition_node(
         &self,
         node: &Node,
         draft: EntityId,
         opening: &Rc<std::cell::Cell<u64>>,
         enabled: bool,
-        root: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let route = Route {
@@ -1733,73 +1857,7 @@ impl Pane {
                         Value::Null => None,
                     });
             }
-            NodeKind::Not(child) => {
-                panel = panel.child(
-                    div()
-                        .ml(px(8.))
-                        .pl(px(9.))
-                        .min_w(px(0.))
-                        .border_l_1()
-                        .border_color(border)
-                        .child(self.condition_node(child, draft, opening, enabled, false, cx)),
-                );
-            }
-            NodeKind::All(children) | NodeKind::Any(children) => {
-                if !children.is_empty() {
-                    panel = panel.child(
-                        div()
-                            .id("mkmacro-if-children")
-                            .ml(px(if root { 10. } else { 8. }))
-                            .pl(px(if root { 10. } else { 9. }))
-                            .min_w(px(0.))
-                            .border_l_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(children.iter().map(|child| {
-                                let view =
-                                    self.condition_node(child, draft, opening, enabled, false, cx);
-                                let parent = route.clone();
-                                let child_id = child.id;
-                                div()
-                                    .id(("mkmacro-if-removable-child", child_id))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(view)
-                                    .child(
-                                        Button::new("mkmacro-if-remove-condition")
-                                            .label("Remove")
-                                            .small()
-                                            .h(px(28.))
-                                            .self_start()
-                                            .disabled(!enabled)
-                                            .on_click(cx.listener(move |pane, _, window, cx| {
-                                                pane.edit_condition(
-                                                    &parent,
-                                                    Edit::Remove(child_id),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .into_any_element()
-                            })),
-                    );
-                }
-                panel = panel.child(
-                    Button::new("mkmacro-if-add-condition")
-                        .label("+ Add Condition")
-                        .small()
-                        .h(px(28.))
-                        .self_start()
-                        .disabled(!enabled)
-                        .on_click(cx.listener(move |pane, _, window, cx| {
-                            pane.edit_condition(&route, Edit::Append, window, cx);
-                        })),
-                );
-            }
+            NodeKind::Not(_) | NodeKind::All(_) | NodeKind::Any(_) => {}
         }
         panel.into_any_element()
     }
@@ -2379,6 +2437,44 @@ fn pixel_condition_image_target_requires_a_library_without_discarding_existing_v
     assert!(draft.target() == Some(ClickTarget::Image));
     assert_eq!(draft.values()[3], "missing.png");
     assert!(!condition_target_available(ClickTarget::Image, false));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn condition_rows_preserve_group_order_and_remove_owners() {
+    fn leaf(id: u64) -> Node {
+        Node { id, kind: NodeKind::PreviousImage(PreviousImage::new(None, true)) }
+    }
+    let root = Node { id: 1, kind: NodeKind::All(vec![
+        Node { id: 2, kind: NodeKind::Not(Box::new(Node { id: 3, kind: NodeKind::Any(vec![leaf(4), leaf(5)]) })) },
+        Node { id: 6, kind: NodeKind::Any(vec![]) },
+    ]) };
+    let rows = presentation_rows(&root).into_iter().map(|row| match row {
+        PresentationRow::Condition(node, depth) => ("condition", node.id, 0, depth),
+        PresentationRow::Add(node, depth) => ("add", node.id, 0, depth),
+        PresentationRow::Remove(node, child, depth) => ("remove", node.id, child, depth),
+    }).collect::<Vec<_>>();
+    assert_eq!(rows, vec![
+        ("condition", 1, 0, 0), ("condition", 2, 0, 1), ("condition", 3, 0, 2),
+        ("condition", 4, 0, 3), ("remove", 3, 4, 3),
+        ("condition", 5, 0, 3), ("remove", 3, 5, 3), ("add", 3, 0, 3),
+        ("remove", 1, 2, 1), ("condition", 6, 0, 1), ("add", 6, 0, 2),
+        ("remove", 1, 6, 1), ("add", 1, 0, 1),
+    ]);
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn condition_rows_and_lookup_support_deep_not_chains() {
+    let mut root = Node { id: 65, kind: NodeKind::PreviousImage(PreviousImage::new(None, true)) };
+    for id in (1..65).rev() {
+        root = Node { id, kind: NodeKind::Not(Box::new(root)) };
+    }
+    let rows = presentation_rows(&root);
+    assert_eq!(rows.len(), 65);
+    assert!(matches!(rows.last(), Some(PresentationRow::Condition(node, 64)) if node.id == 65));
+    assert_eq!(root.find(65).map(|node| node.id), Some(65));
+    assert_eq!(root.find_mut(65).map(|node| node.id), Some(65));
 }
 
 #[cfg(test)]
