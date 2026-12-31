@@ -400,13 +400,17 @@ impl Manager {
                 window,
                 cx,
             ),
-            MarkerMenuCommand::Delete => self.apply_marker_mutation(
-                receipt.row.key,
-                &block,
-                BlockMarkerCommand::Delete,
-                window,
-                cx,
-            ),
+            MarkerMenuCommand::Delete => {
+                // The stock Delete Block command removes the entire retained
+                // selection, including other selected blocks and ordinary rows.
+                if Arc::ptr_eq(&receipt.revision, self.draft.revision())
+                    && Arc::ptr_eq(&receipt.selection, &self.step_selection_epoch)
+                    && self.step_selection.ids.contains(&receipt.row.key.1)
+                    && self.marker_block_current(&receipt.row, window, cx).as_ref() == Some(&block)
+                {
+                    self.apply_marker_mutation(receipt.row.key, &block, BlockMarkerCommand::Delete, window, cx);
+                }
+            }
             MarkerMenuCommand::Unwrap if block.else_marker.is_some() => {
                 self.request_if_unwrap(
                     IfUnwrap {

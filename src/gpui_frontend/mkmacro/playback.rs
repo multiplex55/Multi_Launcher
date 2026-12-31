@@ -675,6 +675,43 @@ struct NormalRunSource {
     selection: Arc<()>,
 }
 
+// A whole-macro request may save a dirty draft before the worker completes.
+// Retain the original draft identity separately from the resulting baseline.
+struct RunDraftReceipt {
+    selected: u64,
+    revision: Arc<()>,
+    store: Arc<MkMacroStore>,
+}
+
+impl RunDraftReceipt {
+    fn same_draft(&self, revision: &Arc<()>, store: Option<&Arc<MkMacroStore>>) -> bool {
+        Arc::ptr_eq(&self.revision, revision)
+            && store.is_some_and(|store| Arc::ptr_eq(store, &self.store))
+    }
+
+    fn matches(&self, selected: Option<u64>, revision: &Arc<()>, store: Option<&Arc<MkMacroStore>>) -> bool {
+        selected == Some(self.selected) && self.same_draft(revision, store)
+    }
+
+    fn current(&self, view: &Manager) -> bool {
+        self.matches(view.selected, view.draft.revision(), view.store.as_ref())
+    }
+}
+
+struct WholeRunSource {
+    host: AnyWindowHandle,
+    field_host: WindowId,
+    draft: RunDraftReceipt,
+}
+
+fn run_source_changed_message(saved: bool) -> &'static str {
+    if saved {
+        "The macro was saved, but the editor changed before Run. Run it again from the current editor."
+    } else {
+        "The macro editor changed before Run. Run it again from the current editor."
+    }
+}
+
 #[derive(Default)]
 pub(super) struct NormalSubsets {
     pub(super) selected: Option<MkInvocationSubset>,
@@ -685,13 +722,14 @@ pub(super) struct NormalSubsets {
 enum EditorRunProfile {
     Existing(ExplicitRunKind),
     Visual,
+    EditorEffects,
 }
 
 impl EditorRunProfile {
     fn kind(self) -> ExplicitRunKind {
         match self {
             Self::Existing(kind) => kind,
-            Self::Visual => ExplicitRunKind::NoInput,
+            Self::Visual | Self::EditorEffects => ExplicitRunKind::NoInput,
         }
     }
 }
@@ -714,9 +752,22 @@ fn editor_run_profile(
     };
     match existing {
         Ok(kind) => Ok(EditorRunProfile::Existing(kind)),
-        Err(original) => PreparedExplicitRun::check_visual_draft(document, id, subset)
-            .map(|_| EditorRunProfile::Visual)
-            .map_err(|_| original),
+        Err(original) => {
+            if PreparedExplicitRun::check_visual_draft(document, id, subset).is_ok() {
+                return Ok(EditorRunProfile::Visual);
+            }
+            if *subset == MkInvocationSubset::Whole {
+                return PreparedExplicitRun::check_editor_effects_draft(document, id)
+                    .map(|_| EditorRunProfile::EditorEffects)
+                    .map_err(|error| {
+                        let has_effect = document.macros.iter().find(|item| item.id == id).is_some_and(|item|
+                            item.steps.iter().any(|step| matches!(step.action, MkAction::Notify(_) | MkAction::PlaySound(_)
+                                | MkAction::OpenFolder(_) | MkAction::OpenUrl(_) | MkAction::Process(_))));
+                        if has_effect { error } else { original }
+                    });
+            }
+            Err(original)
+        }
     }
 }
 
@@ -732,6 +783,7 @@ pub(super) fn editor_debug_subset_supported(
 pub(super) fn editor_debug_supported(document: &MkMacroDocument, id: u64) -> bool {
     PreparedExplicitRun::required_debug_kind(document, id).is_ok()
         || PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok()
+        || PreparedExplicitRun::check_editor_effects_draft(document, id).is_ok()
 }
 
 fn compile_editor_debug_subset(
@@ -744,6 +796,10 @@ fn compile_editor_debug_subset(
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
             baseline, id, true, subset, Default::default(),
         ),
+        EditorRunProfile::EditorEffects => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
+            multi_launcher::mkmacro::DiagnosticKind::InvalidSelection,
+            "Effectful actions require a whole-macro editor run.",
+        )),
     }
 }
 
@@ -1608,6 +1664,12 @@ impl Manager {
     pub(super) fn start_run_mode_with_arguments(&mut self, debug: bool, subset: MkInvocationSubset,
         arguments: Option<multi_launcher::mkmacro::MkInvocationValues>, window: &mut Window, cx: &mut Context<Self>) {
         let normal_subset = !debug && subset != MkInvocationSubset::Whole;
+        let whole = subset == MkInvocationSubset::Whole;
+        if whole && (!self.live(&self.mount, window)
+            || self.host != window.window_handle() || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
+            || cx.has_active_drag())
+        { return; }
         if normal_subset && (arguments.is_some() || !self.live(&self.mount, window)
             || self.host != window.window_handle() || self.field_host != window.window_handle().window_id()
             || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
@@ -1663,8 +1725,13 @@ impl Manager {
         };
         let kind = profile.kind();
         if normal_subset && kind != ExplicitRunKind::NoInput { return; }
-        let parameters = &self.selected().expect("selected macro checked above").signature.parameters;
-        let outputs = &self.selected().expect("selected macro checked above").signature.outputs;
+        let Some(selected) = self.selected().filter(|item| item.id == id) else {
+            self.status = Some("The selected macro changed before Run.".into());
+            cx.notify();
+            return;
+        };
+        let parameters = &selected.signature.parameters;
+        let outputs = &selected.signature.outputs;
         let prepared_values = match multi_launcher::mkmacro::prepare_parameters(
             parameters, outputs, &arguments.clone().unwrap_or_default(),
         ) {
@@ -1676,6 +1743,11 @@ impl Manager {
             return;
         }
         let arguments = prepared_values.values;
+        let whole_source = whole.then(|| WholeRunSource {
+            host: self.host,
+            field_host: self.field_host,
+            draft: RunDraftReceipt { selected: id, revision: self.draft.revision().clone(), store: store.clone() },
+        });
         let keyboard = if kind == ExplicitRunKind::Keyboard {
             if !self.live(&self.mount, window) || !window.is_window_active()
                 || window.has_active_dialog(cx) || window.has_active_prompt() { return; }
@@ -1718,6 +1790,7 @@ impl Manager {
                     if dirty {
                         let checked_kind = match profile {
                             EditorRunProfile::Visual => PreparedExplicitRun::validate_visual_draft(&draft, id, &worker_subset)?,
+                            EditorRunProfile::EditorEffects => PreparedExplicitRun::validate_editor_effects_draft(&draft, id)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
@@ -1741,6 +1814,13 @@ impl Manager {
                         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
                             &baseline, id, debug, &canonical_subset, arguments,
                         ),
+                        EditorRunProfile::EditorEffects => {
+                            anyhow::ensure!(canonical_subset == MkInvocationSubset::Whole,
+                                "Effectful actions require a whole-macro editor run.");
+                            PreparedExplicitRun::compile_editor_effects_with_arguments(
+                                &baseline, id, debug, arguments,
+                            )
+                        }
                     }?;
                     anyhow::ensure!(prepared.kind() == kind, "The saved macro action profile changed before Run.");
                     runtime_for_store(&lifetime, store.clone());
@@ -1748,31 +1828,75 @@ impl Manager {
                 })();
                 (baseline, saved, result)
             }).await;
+            let prepared_document = baseline.document().clone();
             let ready = view.update(cx, |view, cx| {
                 if !view.pending.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &operation)) { return None; }
                 view.pending = None;
-                if saved {
-                    view.draft.replace(baseline.document().as_ref().clone());
+                let draft_current = whole_source.as_ref().is_none_or(|source| source.draft.current(view));
+                let same_store = whole_source.as_ref().is_none_or(|source| {
+                    view.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &source.draft.store))
+                });
+                if saved && same_store {
+                    // Publish the canonical saved draft only if the issuing draft
+                    // is still present. Preserve any newer edits on a stale request.
+                    if whole_source.as_ref().is_none_or(|source| source.draft.same_draft(view.draft.revision(), view.store.as_ref())) {
+                        view.draft.replace(baseline.document().as_ref().clone());
+                    }
                     view.observed = Some(baseline.document().clone());
                 }
-                view.baseline = Some(baseline);
+                if same_store { view.baseline = Some(baseline); }
                 let review_block_reason = view.recording_review_block_reason();
                 let current = view.open && view.mount.matches(&mount) && mount.is_current()
                     && view.authoring_unblocked(cx) && view.selected == Some(id)
                     && view.selected().is_some_and(|item| item.enabled)
-                    && review_block_reason.is_none();
+                    && review_block_reason.is_none() && draft_current;
+                let review_blocked = review_block_reason.is_some();
                 if let Some(reason) = review_block_reason {
                     view.status = Some(reason);
                 }
                 let result = match prepared {
-                    Ok(prepared) if current => Some(prepared),
-                    Ok(_) => None,
+                    Ok(prepared) if current => Some((prepared, view.draft.revision().clone())),
+                    Ok(_) => {
+                        if whole_source.is_some() && !review_blocked {
+                            view.status = Some(run_source_changed_message(saved).into());
+                        }
+                        None
+                    }
                     Err(error) => { view.status = Some(error.to_string()); None }
                 };
                 cx.notify();
                 result
             }).ok().flatten();
-            if let Some(ready) = ready {
+            if let Some((ready, restored_revision)) = ready {
+                if let Some(source) = &whole_source {
+                    // A dirty run may have replaced the draft with its saved
+                    // baseline. Validate that exact resulting revision at the
+                    // issuing host before the runtime can accept the invocation.
+                    let current = source.host.update(cx, |_, window, app| {
+                        if !window.is_window_active() || window.has_active_dialog(app)
+                            || window.has_active_prompt() || app.has_active_drag()
+                        { return false; }
+                        let Some(manager) = view.upgrade() else { return false; };
+                        let manager = manager.read(app);
+                        manager.live(&mount, window)
+                            && manager.host == source.host && window.window_handle() == source.host
+                            && manager.field_host == source.field_host
+                            && manager.selected == Some(source.draft.selected)
+                            && manager.selected().is_some_and(|item| item.enabled)
+                            && Arc::ptr_eq(manager.draft.revision(), &restored_revision)
+                            && manager.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &source.draft.store))
+                            && manager.baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline.document(), &prepared_document))
+                            && manager.authoring_unblocked(app) && manager.rows_valid(app) && !manager.dirty(app)
+                            && manager.recording_review_block_reason().is_none()
+                    }).unwrap_or(false);
+                    if !current {
+                        let _ = view.update(cx, |view, cx| {
+                            view.status = Some(run_source_changed_message(saved).into());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
                 if let Some(source) = &normal_source {
                     // The worker checked the saved document. Recheck the issuing
                     // window and selection after restoring that baseline, before
@@ -1934,6 +2058,32 @@ impl RootWindow {
 mod marker_preflight_tests {
     use super::*;
     use multi_launcher::mkmacro::{MkCondition, MkStep};
+
+    #[::core::prelude::v1::test]
+    fn whole_run_receipt_preserves_only_the_issuing_draft_and_store() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let (first, _) = MkMacroStore::open(first_dir.path()).unwrap();
+        let (second, _) = MkMacroStore::open(second_dir.path()).unwrap();
+        let first = Arc::new(first);
+        let second = Arc::new(second);
+        let revision = Arc::new(());
+        let receipt = RunDraftReceipt { selected: 9, revision: revision.clone(), store: first.clone() };
+
+        assert!(receipt.matches(Some(9), &revision, Some(&first)));
+        assert!(!receipt.matches(Some(10), &revision, Some(&first)));
+        assert!(!receipt.matches(None, &revision, Some(&first)));
+        assert!(!receipt.matches(Some(9), &Arc::new(()), Some(&first)));
+        assert!(!receipt.matches(Some(9), &revision, Some(&second)));
+        assert!(!receipt.matches(Some(9), &revision, None));
+        // A selection change does not prevent publishing an already-saved
+        // canonical draft. A changed draft or store must never be overwritten.
+        assert!(receipt.same_draft(&revision, Some(&first)));
+        assert!(!receipt.same_draft(&Arc::new(()), Some(&first)));
+        assert!(!receipt.same_draft(&revision, Some(&second)));
+        assert!(run_source_changed_message(true).contains("saved"));
+        assert!(!run_source_changed_message(false).contains("saved"));
+    }
 
     #[::core::prelude::v1::test]
     fn radial_keyboard_run_requires_its_own_origin() {

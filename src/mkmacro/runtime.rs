@@ -22,6 +22,7 @@ use crate::activity::{
 };
 mod summary;
 mod visual_profile;
+mod editor_effects;
 use anyhow::{Result, anyhow};
 use once_cell::sync::Lazy;
 #[cfg(test)]
@@ -487,6 +488,7 @@ pub struct PreparedExplicitRun {
     expected: super::MkMacro,
     program: super::MkCompiledProgram,
     baseline: super::MkMacroAuthoringBaseline,
+    process_pins: editor_effects::ProcessPins,
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
     subset: MkInvocationSubset,
@@ -494,6 +496,41 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    /// Check the editor-only effect profile without touching the filesystem.
+    pub fn check_editor_effects_draft(
+        document: &super::MkMacroDocument,
+        id: u64,
+    ) -> ExecResult<ExplicitRunKind> {
+        editor_effects::check(document, id).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Validate paths and compile before saving an edited macro.
+    pub fn validate_editor_effects_draft(
+        document: &super::MkMacroDocument,
+        id: u64,
+    ) -> ExecResult<ExplicitRunKind> {
+        editor_effects::compile(document, id).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Prepare a whole-macro Run or Debug from the explicit editor.
+    pub fn compile_editor_effects_with_arguments(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        debug: bool,
+        arguments: MkInvocationValues,
+    ) -> ExecResult<Self> {
+        let (expected, program, process_pins) = editor_effects::compile(baseline.document(), id)?;
+        let prepared = super::prepare_parameters(
+            &expected.signature.parameters, &expected.signature.outputs, &arguments,
+        )?;
+        prepared.clone().into_variables(&expected.signature.parameters)?;
+        Ok(Self {
+            expected, program, baseline: baseline.clone(), process_pins, kind: ExplicitRunKind::NoInput,
+            mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
+            subset: MkInvocationSubset::Whole, arguments: prepared.values,
+        })
+    }
+
     /// Check the opt-in, read-only visual profile used by the GPUI editor.
     /// Existing explicit, hotkey, and unattended admission remains unchanged.
     pub fn check_visual_draft(
@@ -532,6 +569,7 @@ impl PreparedExplicitRun {
             expected,
             program,
             baseline: baseline.clone(),
+            process_pins: Default::default(),
             kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: subset.clone(),
@@ -797,7 +835,7 @@ impl PreparedExplicitRun {
         };
         invocation.subset = subset.clone();
         let program = super::invocation::compile_invocation_program(document, &invocation)?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind, mode, subset, arguments: prepared.values })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), kind, mode, subset, arguments: prepared.values })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -890,15 +928,25 @@ struct OwnedRunStartGate {
     state: AtomicU8,
     lock: Mutex<()>,
     wake: Condvar,
+    process_pins: Mutex<Option<editor_effects::ProcessPins>>,
 }
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
+        Self::with_process_pins(Default::default())
+    }
+
+    fn with_process_pins(process_pins: editor_effects::ProcessPins) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(OWNED_RUN_PENDING),
             lock: Mutex::new(()),
             wake: Condvar::new(),
+            process_pins: Mutex::new(Some(process_pins)),
         })
+    }
+
+    fn take_process_pins(&self) -> Option<editor_effects::ProcessPins> {
+        self.process_pins.lock().unwrap().take()
     }
 
     fn transition(&self, next: u8) -> bool {
@@ -1082,7 +1130,7 @@ impl MacroRuntime {
         let keyboard_current = current.clone();
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
-        let start_gate = OwnedRunStartGate::new();
+        let start_gate = OwnedRunStartGate::with_process_pins(prepared.process_pins);
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
                 macro_id: prepared.expected.id,
@@ -2542,6 +2590,9 @@ fn run_one(
     let start_cancelled = owned_start_gate
         .as_ref()
         .is_some_and(|gate| !gate.wait_for_start());
+    // The worker owns these handles for the entire invocation, including Debug
+    // pauses and delays. A retained UI run handle must not keep them open later.
+    let process_pins = owned_start_gate.as_ref().and_then(|gate| gate.take_process_pins());
     let activity = shared
         .admission
         .lock()
@@ -2749,6 +2800,7 @@ fn run_one(
             }
         })
     };
+    drop(process_pins);
     let failure_kind = result.as_ref().err().map(|diagnostic| diagnostic.kind);
     let (state, activity, terminal_outcome) = run_guard.complete(|stopped| {
         let (state, terminal_outcome) = terminal_classification(&result, stopped);

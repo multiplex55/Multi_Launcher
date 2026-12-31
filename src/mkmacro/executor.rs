@@ -900,6 +900,47 @@ pub fn production_backends_with_store(store: Arc<MkMacroStore>) -> Backends {
     backends
 }
 
+// Constructing the Windows toast backend registers a Start Menu shortcut.
+// Creating the GPUI playback owner for an unrelated action must not do that.
+#[cfg(any(windows, test))]
+struct FrontendNotification<F>(F);
+
+#[cfg(any(windows, test))]
+impl<F, B> NotificationBackend for FrontendNotification<F>
+where
+    F: Fn() -> B + Send + Sync,
+    B: NotificationBackend,
+{
+    fn notify(&self, notification: &ResolvedNotification) -> ExecResult {
+        (self.0)().notify(notification)
+    }
+}
+
+#[test]
+fn gpui_notification_registration_waits_for_dispatch() {
+    struct Sink;
+    impl NotificationBackend for Sink {
+        fn notify(&self, notification: &ResolvedNotification) -> ExecResult {
+            assert_eq!(notification.title, "fixture");
+            Ok(())
+        }
+    }
+    let registrations = std::sync::atomic::AtomicUsize::new(0);
+    let backend = FrontendNotification(|| {
+        registrations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Sink
+    });
+    assert_eq!(registrations.load(std::sync::atomic::Ordering::Relaxed), 0);
+    backend.notify(&ResolvedNotification {
+        title: "fixture".into(),
+        description: String::new(),
+        kind: Default::default(),
+        duration: Default::default(),
+        show_symbol: false,
+    }).unwrap();
+    assert_eq!(registrations.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 /// Effects available to the GPUI playback owner. Keyboard input remains
 /// installed per checked run by the runtime.
 pub fn frontend_backends(
@@ -909,7 +950,7 @@ pub fn frontend_backends(
     #[cfg(windows)]
     {
         Backends {
-            notification: Arc::new(super::notifications::WindowsNotificationBackend::new()),
+            notification: Arc::new(FrontendNotification(super::notifications::WindowsNotificationBackend::new)),
             sound: Arc::new(ProductionSoundBackend),
             launcher: Arc::new(ProductionLauncher { command_broker: launcher }),
             prompt,

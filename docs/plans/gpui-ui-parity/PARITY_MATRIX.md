@@ -13,26 +13,26 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | Canonical variant | Stock catalog | GPUI picker or route | A | E | C | M | P | X | F | S |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `CallMacro` | Call Macro | Call Macro | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
-| `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
-| `KeyPress` | Key Press | Key Press | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
-| `Hotkey` | Hotkey | Hotkey | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Text` | Text | Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Notify` | Notify | Notify | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PlaySound` | Play Sound | Play Sound | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseMove` | Mouse Move | Mouse Move | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseDrag` | Mouse Drag | Mouse Drag | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseClick` | Mouse Click | Mouse Click | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ClickWithinRegion` | Click Within Region | Click Within Region | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseDown` | Mouse Down | Mouse Down | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseUp` | Mouse Up | Mouse Up | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseScroll` | Mouse Scroll | Mouse Scroll | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Delay` | Delay | Delay | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Process` | Run Program | Run Program | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED |
-| `OpenFolder` | Open Folder | Open Folder | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OpenUrl` | Open URL | Open URL | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
+| `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
+| `KeyPress` | Key Press | Key Press | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
+| `Hotkey` | Hotkey | Hotkey | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Text` | Text | Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
+| `Notify` | Notify | Notify | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PlaySound` | Play Sound | Play Sound | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseMove` | Mouse Move | Mouse Move | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseDrag` | Mouse Drag | Mouse Drag | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseClick` | Mouse Click | Mouse Click | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ClickWithinRegion` | Click Within Region | Click Within Region | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseDown` | Mouse Down | Mouse Down | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseUp` | Mouse Up | Mouse Up | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseScroll` | Mouse Scroll | Mouse Scroll | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Delay` | Delay | Delay | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Process` | Run Program | Run Program | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
+| `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
+| `OpenFolder` | Open Folder | Open Folder | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OpenUrl` | Open URL | Open URL | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WindowActivate` | Activate Window | Activate Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WindowClose` | Close Window | Close Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WindowWait` | Wait for Window | Wait for Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
@@ -40,11 +40,11 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `WindowState` | Minimize Window / Maximize Window / Restore Window | Minimize Window / Maximize Window / Restore Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `VirtualDesktop` | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WaitUntil` | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ReadClipboardText` | Read Clipboard Text | Read Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WriteClipboardText` | Write Clipboard Text | Write Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ReadClipboardText` | Read Clipboard Text | Read Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WriteClipboardText` | Write Clipboard Text | Write Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `If` | If | If | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Else` | Else | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `EndIf` | End If | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
@@ -80,6 +80,12 @@ The [mk45–48 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep)
 Set Variable, Unset Variable, Wait Until, While, Continue, Repeat, Break and If were exercised together in Debug, with variable readback and Resume. A timed-out wait failed and restored Run. Call Macro and Return passed the caller/callee route, and Debug From Here and Run Selected were exercised with the limits in the log. These combined runs do not establish each action’s full execution coverage. Prompt for Input passed default display, cancellation and submission with clipboard copy off.
 
 Find Image Test Image Search and Run reported missing and corrupt PNG errors and restored Run after failure. A successful physical match remains blocked by the nonisolated desktop. On FF0B74B6 the earlier handback failures recovered. X for Key Press, paired Down/Up and Launcher Command covers exact owned Edit readback and opening Hash Generator respectively. Isolated unmatched transitions are inapplicable to the checked paired route. A repeated Run without fresh keyboard origin refused without mutation. Launcher Command rejected mkmacro list without stale completion. Text Type produced Proof48. Paste remains unverified. Wait for Window, Window exists, Window active and ALL/ANY/NOT were combined in one successful debug branch. Independent condition polarity is pending. Repeated wrapping, selection-anchored image insertion, Auto Populate, both related actions, parent Discard with a detached child and nested monitor refresh/dock were exercised.
+
+The [mk52 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) applied, saved, inspected JSON and reopened/cancelled all 17 rows. P covers the fields exercised. Run Program retained executable, working directory, quoted arguments and Wait. Open Folder used Browse, Open URL rejected file scheme and accepted HTTPS, Play Sound selected ReminderHold.wav, and Notify retained its text, Success, Long and symbol setting. Prompt retained title, message, default, variable and Copy; Read Clipboard used answer_copy and Write Clipboard selected the preceding variable after refusing an empty one. Launcher Command retained hash after the empty chooser closed.
+
+Move retained screen Smooth 123,234 at 440 ms. Drag retained screen to active window, Right at 510 ms. Click retained active window, Middle twice. Click Within Region retained X1 three times at 20,24, size 52×46, after refusing padding 26 and accepting 3. Down and Up retained X2. Scroll exposed four directions and retained right four notches, delta 480. Delay refused reversed range 100–10 and retained Random 100–220. Label, comment, blue bookmark, repeat 2, post-delay 15 and retry 3 at 100 ms were also checked. Position picking, preview and clipboard effects remain unverified. The mk53 Run Program X/F results cover explicit whole-macro Run and Debug with a local executable, observed arguments and working directory, missing executable refusal and Stop at breakpoint. Wait and other external effects remain open.
+
+The [mk54 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) saved and reopened Key Press F8, Hotkey Ctrl+C+K, Key Down/Up F9, Text Sample54, Set Variable sample54, Unset Variable sample54 and Return. JSON and editor readback passed for the exercised fields, including all five value kinds and the Text warning. Each of these eight rows was duplicated, the duplicate deleted, copied internally, pasted, the paste deleted, moved and restored. Row order was checked after every operation and Save was disabled at the end. Nested management and broader controls remain UNVERIFIED. Call Macro refused Apply for missing target #0 and was cancelled. No runtime input, capture, system clipboard or hotkey registration occurred.
 
 ### Conditions
 
