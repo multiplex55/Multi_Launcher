@@ -12,7 +12,7 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 
 | Canonical variant | Stock catalog | GPUI picker or route | A | E | C | M | P | X | F | S |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `CallMacro` | Call Macro | Call Macro | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `CallMacro` | Call Macro | Call Macro | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
@@ -33,18 +33,18 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `OpenFolder` | Open Folder | Open Folder | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `OpenUrl` | Open URL | Open URL | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowActivate` | Activate Window | Activate Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowClose` | Close Window | Close Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowWait` | Wait for Window | Wait for Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowMoveResize` | Move / Resize Window | Move / Resize Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowState` | Minimize Window / Maximize Window / Restore Window | Minimize Window / Maximize Window / Restore Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `VirtualDesktop` | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowActivate` | Activate Window | Activate Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowClose` | Close Window | Close Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowWait` | Wait for Window | Wait for Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowMoveResize` | Move / Resize Window | Move / Resize Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowState` | Minimize Window / Maximize Window / Restore Window | Minimize Window / Maximize Window / Restore Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `VirtualDesktop` | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WaitUntil` | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `ReadClipboardText` | Read Clipboard Text | Read Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `WriteClipboardText` | Write Clipboard Text | Write Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `If` | If | If | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Else` | Else | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `EndIf` | End If | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
@@ -56,13 +56,13 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `Continue` | Continue | Continue | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `ImageFind` | Find Image | Find Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `ImageClick` | Click Image | Click Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrReadText` | Read Text Into Variable | Read Text Into Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `FindPixel` | Find Pixel Color | Find Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `CaptureScreenshot` | Capture Screenshot | Capture Screenshot | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WaitForVisualChange` | Wait for Visual Change | Wait for Visual Change | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrReadText` | Read Text Into Variable | Read Text Into Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `FindPixel` | Find Pixel Color | Find Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `CaptureScreenshot` | Capture Screenshot | Capture Screenshot | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WaitForVisualChange` | Wait for Visual Change | Wait for Visual Change | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `UiInvoke` | Invoke UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `UiSetValue` | Set UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `UiReadValue` | Read UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
@@ -75,6 +75,8 @@ The fresh empty disabled macro showed 61 picker rows. Else, End If, End Repeat, 
 
 ### Native action evidence scope
 
+The mk59 replay verified Prompt Input substitution into the next prompt title, body and default with Copy off. Cancel and Window Wait Stop showed Macro stopped with a Failed row. Window Wait timed out at 910 ms for a missing target.
+
 The [mk45–48 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) saved 45 picker-default rows. Reopening confirmed the first row only. This does not verify retained fields for all 45 actions. Repeat, While, Break, If, Else and Continue were saved and reopened in a structured block. Wait for Image and its inverse retained the selected managed image, 5000 ms and opposite predicates. Call Macro refused missing, pending and disabled targets. Full per-field and management coverage remains open.
 
 Set Variable, Unset Variable, Wait Until, While, Continue, Repeat, Break and If were exercised together in Debug, with variable readback and Resume. A timed-out wait failed and restored Run. Call Macro and Return passed the caller/callee route, and Debug From Here and Run Selected were exercised with the limits in the log. These combined runs do not establish each action’s full execution coverage. Prompt for Input passed default display, cancellation and submission with clipboard copy off.
@@ -85,7 +87,17 @@ The [mk52 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) appl
 
 Move retained screen Smooth 123,234 at 440 ms. Drag retained screen to active window, Right at 510 ms. Click retained active window, Middle twice. Click Within Region retained X1 three times at 20,24, size 52×46, after refusing padding 26 and accepting 3. Down and Up retained X2. Scroll exposed four directions and retained right four notches, delta 480. Delay refused reversed range 100–10 and retained Random 100–220. Label, comment, blue bookmark, repeat 2, post-delay 15 and retry 3 at 100 ms were also checked. Position picking, preview and clipboard effects remain unverified. The mk53 Run Program X/F results cover explicit whole-macro Run and Debug with a local executable, observed arguments and working directory, missing executable refusal and Stop at breakpoint. Wait and other external effects remain open.
 
-The [mk54 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) saved and reopened Key Press F8, Hotkey Ctrl+C+K, Key Down/Up F9, Text Sample54, Set Variable sample54, Unset Variable sample54 and Return. JSON and editor readback passed for the exercised fields, including all five value kinds and the Text warning. Each of these eight rows was duplicated, the duplicate deleted, copied internally, pasted, the paste deleted, moved and restored. Row order was checked after every operation and Save was disabled at the end. Nested management and broader controls remain UNVERIFIED. Call Macro refused Apply for missing target #0 and was cancelled. No runtime input, capture, system clipboard or hotkey registration occurred.
+The [mk54 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) saved and reopened Key Press F8, Hotkey Ctrl+C+K, Key Down/Up F9, Text Sample54, Set Variable sample54, Unset Variable sample54 and Return. JSON and editor readback passed for the exercised fields, including all five value kinds and the Text warning. Each of these eight rows was duplicated, the duplicate deleted, copied internally, pasted, the paste deleted, moved and restored. Row order was checked after every operation and Save was disabled at the end. Nested management was checked in mk55–56 within the scope below. Broader controls remain UNVERIFIED. Call Macro refused Apply for missing target #0 and was cancelled. No runtime input, capture, system clipboard or hotkey registration occurred.
+
+The [mk55–56 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) checked scoped nested management for 32 distinct variants. The eight mk54 rows were copied into If inside Repeat and their payloads matched the originals. Duplicating and deleting the selected If block restored the exact saved hash. Reordering was checked and restored. A rapid command moved the preceding row during refresh, so the operator reselected and verified it. Manual Shift range selection remains unverified.
+
+The 17 mk52 variants were individually copied into If inside Repeat, duplicated, reordered and removed with order and original Delay checked. Seven visual rows inside Repeat were saved, reopened, compared with JSON and cancelled after editor readback. Each was copied into If, reordered, duplicated and deleted. A scroll-related wrong target was identified by type and the affected operations repeated after stabilizing the viewport. Find Pixel Color, Check Pixel Color, Wait for Visual Change, Capture Screenshot, Find Text, Click Text and Read Text Into Variable retained the tested fields and validation refusals. P covers those exercised fields. Broader management, controls and runtime remain unverified. Capture, Test Pixel/OCR and external effects were not run.
+
+The [mk57 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) saved and reopened eight window and desktop rows. Activate and Close retained matchers; invalid regex was refused. Wait retained 910/70 after rejecting zero polling. Move/Resize retained 215,250 and 520×340 after refusing zero width. Minimize, Maximize and Restore retained distinct states, and Go To Virtual Desktop retained 3 after rejecting 0. No window effect or desktop switch ran.
+
+Seven Wait Until rows covered all ten condition variants in JSON and editor readback. ALL retained Variable and WindowExists with 1250/40. WindowActive retained its title, PreviousImageResult rejected a missing specific image and retained latest Not found, PixelResult retained its active-window coordinate and color, OCR retained its phrase and case settings, and ImageSearch retained the selected managed reference and matching options. ALL→ANY→NOT→Variable survived JSON and leaf readback, but the parent operators were invisible and had no type selector even at top scroll. This control failure was corrected and replayed in mk57b. The group descriptions and type menus appeared, ANY was replaced with ALL, the root child was removed, and Cancel followed by reopen restored the original operators and leaf. The image condition reopened with its reference and settings unchanged. Other controls remain unverified. No condition execution or capture ran.
+
+The [mk58 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) recovered from a malformed While fixture without abort, then saved and reopened the confirmed Call Macro target #2. Debug reached the callee Return with its local scope, resumed at caller Delay with only flag=finished, and skipped the post-Return breakpoint. Continue and Break skipped sentinel assignments, Wait Until NOT succeeded, and Unset removed entered. Resume and Run completed; another Debug stopped inside the callee. These are combined local-logic results without external effects.
 
 ### Conditions
 
@@ -93,16 +105,16 @@ Conditions are selected within If, While or Wait Until rather than added as inde
 
 | Canonical variant | GPUI condition choice | A | E | C | M | P | X | F | S |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Variable` | Variable comparison | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowExists` | Window exists | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WindowActive` | Window active | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ImageSearch` | Search image now | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrTextSearch` | Search text now | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PreviousImageResult` | Previous image result | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PixelResult` | Pixel matches | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `All` | ALL | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Any` | ANY | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Not` | NOT | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Variable` | Variable comparison | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowExists` | Window exists | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowActive` | Window active | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ImageSearch` | Search image now | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrTextSearch` | Search text now | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PreviousImageResult` | Previous image result | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PixelResult` | Pixel matches | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `All` | ALL | PASS | UNVERIFIED | PASS | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Any` | ANY | PASS | UNVERIFIED | PASS | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Not` | NOT | PASS | UNVERIFIED | PASS | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 
 The [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) selected all ten condition kinds from If → Add Condition, starting with Variable. ALL and ANY each showed two Add Condition buttons with no Condition type at that point. NOT showed a default Variable child. A covers selection of the kinds. Full controls, nested management, persistence and evaluation remain unverified. Earlier scoped native evidence for If and Previous image result, including disabled macro readback, is in the [prior B04 replay](VALIDATION_LOG.md#b04-editor-conditions-file-groups-and-query-lists). Track further individual results and structured macro scenarios in the existing validation log. Cover picker defaults, Apply/Cancel and reopen, duplicate/copy/paste/delete/reorder/type changes and Undo/Redo, nested insertion and moves, saved stock compatibility, Run/Run Once/Debug/Stop where applicable, and repeated child close/Dock/Pop Out. Use disposable targets for external effects.
 

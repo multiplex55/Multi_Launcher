@@ -157,6 +157,15 @@ const VALUE_KINDS: [(&str, ValueKind); 5] = [
 ];
 
 impl Kind {
+    fn group_description(self) -> Option<&'static str> {
+        match self {
+            Self::All => Some("All conditions must match"),
+            Self::Any => Some("At least one condition must match"),
+            Self::Not => Some("The nested condition must not match"),
+            _ => None,
+        }
+    }
+
     fn default_condition(self) -> MkCondition {
         match self {
             Self::Variable => MkCondition::Variable {
@@ -1161,9 +1170,6 @@ impl Pane {
         let refresh_monitors = matches!(&edit, Edit::VisualField { index: 4, value, .. }
             if matches!(value.as_str(), "Desktop" | "Monitor"));
         let removing = matches!(edit, Edit::Remove(_));
-        if removing && tree.root.id == route.node {
-            return;
-        }
         let Some(node) = tree.root.find_mut(route.node) else {
             return;
         };
@@ -1314,7 +1320,7 @@ impl Pane {
             .flex_col()
             .min_w(px(0.))
             .gap_1();
-        if let Some(kind @ (Kind::Variable | Kind::Window(_) | Kind::Image | Kind::PreviousImage | Kind::Ocr | Kind::Pixel)) = node.kind() {
+        if let Some(kind) = node.kind() {
             panel = panel
                 .py(px(6.))
                 .pl_1()
@@ -1335,6 +1341,9 @@ impl Pane {
                     enabled,
                     cx,
                 ));
+            if let Some(description) = kind.group_description() {
+                panel = panel.child(Label::new(description).id("condition-group-description").text_size(px(13.)));
+            }
         }
         match &node.kind {
             NodeKind::Visual { draft: visual, fields, found, revision, .. } => {
@@ -1608,9 +1617,6 @@ impl Pane {
                             .children(children.iter().map(|child| {
                                 let view =
                                     self.condition_node(child, draft, opening, enabled, false, cx);
-                                if root {
-                                    return view;
-                                }
                                 let parent = route.clone();
                                 let child_id = child.id;
                                 div()
@@ -2080,6 +2086,31 @@ fn mkmacro_window_condition_normalizes_empty_fields_and_rejects_invalid_criteria
             assert!(validate_leaf(predicate.condition(matcher)).is_err());
         }
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mkmacro_condition_groups_expose_types_and_allow_removing_root_children() {
+    for kind in [Kind::All, Kind::Any, Kind::Not] {
+        assert!(kind.group_description().is_some());
+        assert!(KINDS.iter().any(|(_, option)| *option == kind));
+    }
+    assert!(Kind::Variable.group_description().is_none());
+    let mut root = Node {
+        id: 1,
+        kind: NodeKind::Any(vec![Node {
+            id: 2,
+            kind: NodeKind::Not(Box::new(Node {
+                id: 3,
+                kind: NodeKind::All(vec![]),
+            })),
+        }]),
+    };
+    assert!(root.kind() == Some(Kind::Any));
+    assert!(!root.remove_child(3));
+    assert!(!root.find_mut(2).unwrap().remove_child(3));
+    assert!(root.remove_child(2));
+    assert!(root.children().is_empty());
 }
 
 #[cfg(test)]
