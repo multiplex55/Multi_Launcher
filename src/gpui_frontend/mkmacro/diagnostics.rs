@@ -7,6 +7,16 @@ use multi_launcher::mkmacro::{
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
+const DIAGNOSTICS_HEADER_HEIGHT: f32 = 24.;
+const DIAGNOSTICS_ROW_HEIGHT: f32 = 22.;
+const DIAGNOSTICS_NOTICE_HEIGHT: f32 = 18.;
+
+fn diagnostics_min_height(expanded: bool, notice: bool) -> f32 {
+    DIAGNOSTICS_HEADER_HEIGHT
+        + (if expanded { DIAGNOSTICS_ROW_HEIGHT } else { 0. })
+        + (if notice { DIAGNOSTICS_NOTICE_HEIGHT } else { 0. })
+}
+
 /// Owns the authoring document and invalidates its analysis whenever a caller
 /// acquires mutable access. Read-only UI work does not scan or hash the draft.
 #[derive(Default)]
@@ -911,17 +921,20 @@ impl Manager {
     pub(super) fn diagnostics_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let result = self.diagnostics.result.as_ref()?;
         let notice = (result.current(&self.draft) && result.environment_pending).then(|| {
-            Label::new("External image and monitor checks need refresh.")
+            div().h(px(DIAGNOSTICS_NOTICE_HEIGHT)).flex_shrink_0().child(
+                Label::new("External image and monitor checks need refresh.")
                 .id("mkmacro-environment-pending")
                 .text_size(px(13.))
                 .text_color(appearance::to_hsla(
                     appearance::current(cx).palette.primary_text,
                 ))
+            )
         });
         if result.rows.is_empty() {
             return notice.map(IntoElement::into_any_element);
         }
         let expanded = self.diagnostics.expanded;
+        let has_notice = notice.is_some();
         let title = format!("Diagnostics ({})", result.rows.len());
         let mount = self.mount.clone();
         let header_mount = mount.clone();
@@ -933,14 +946,15 @@ impl Manager {
             .id("mkmacro-diagnostics")
             .flex()
             .flex_col()
-            .min_h(px(24.))
+            .min_h(px(diagnostics_min_height(expanded, has_notice)))
             .w_full()
             .child(
                 Button::new("mkmacro-diagnostics-toggle")
                     .small()
                     .ghost()
                     .self_start()
-                    .h(px(24.))
+                    .h(px(DIAGNOSTICS_HEADER_HEIGHT))
+                    .flex_shrink_0()
                     .px(px(4.))
                     .label(format!("{} {title}", if expanded { "▼" } else { "▶" }))
                     .accessibility_label(title)
@@ -981,7 +995,7 @@ impl Manager {
                             Some(
                                 div()
                                     .id(("mkmacro-diagnostic-row", index as u64))
-                                    .h(px(22.))
+                                    .h(px(DIAGNOSTICS_ROW_HEIGHT))
                                     .w_full()
                                     .min_w(px(0.))
                                     .tooltip(move |_, cx| {
@@ -996,7 +1010,7 @@ impl Manager {
                                         Button::new("mkmacro-diagnostic-source")
                                             .ghost()
                                             .small()
-                                            .h(px(22.))
+                                            .h(px(DIAGNOSTICS_ROW_HEIGHT))
                                             .w_full()
                                             .min_w(px(0.))
                                             .justify_start()
@@ -1030,8 +1044,8 @@ impl Manager {
                         .collect::<Vec<_>>()
                 })
                 .track_scroll(&self.diagnostics.scroll)
-                .min_h(px(0.))
-                .h(px((count.saturating_mul(22)).min(150) as f32))
+                .min_h(px(DIAGNOSTICS_ROW_HEIGHT))
+                .h(px((count as f32 * DIAGNOSTICS_ROW_HEIGHT).min(150.)))
                 .w_full();
             panel = panel.child(
                 div()
@@ -1039,7 +1053,7 @@ impl Manager {
                     .relative()
                     .flex()
                     .flex_col()
-                    .min_h(px(0.))
+                    .min_h(px(DIAGNOSTICS_ROW_HEIGHT))
                     .w_full()
                     .child(list)
                     .vertical_scrollbar(&self.diagnostics.scroll),
@@ -1052,6 +1066,14 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn diagnostics_reserves_a_row_and_notice_when_expanded() {
+        assert_eq!(diagnostics_min_height(false, false), 24.);
+        assert_eq!(diagnostics_min_height(true, false), 46.);
+        assert_eq!(diagnostics_min_height(false, true), 42.);
+        assert_eq!(diagnostics_min_height(true, true), 64.);
+    }
 
     fn recording_document() -> (MkMacroDocument, u64) {
         let mut document = MkMacroDocument::default();

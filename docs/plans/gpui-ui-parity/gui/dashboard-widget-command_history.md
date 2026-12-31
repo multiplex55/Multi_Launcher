@@ -11,3 +11,5 @@ Select `jump_mode_dashboard_commands_history_targets_keep_provenance_and_filter_
 Native and GPUI remain pending.
 
 GPUI checks exact history snapshots and unique canonical saved target receipts. Arbitrary history Run remains unavailable. [Verification](../VALIDATION_LOG.md#dashboard-calendar-history-and-quick-tools)
+
+The synthetic Paste editor opener was enabled in Command History. No playback or clipboard action was invoked. [B01 replay](../VALIDATION_LOG.md#b01-sensitivity-results-and-ordinary-controls)

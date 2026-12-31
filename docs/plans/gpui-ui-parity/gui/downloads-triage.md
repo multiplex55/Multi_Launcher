@@ -36,3 +36,5 @@ Checked Recycle now shares selection with review marks and limits confirmation t
 Checked Open, Reveal and Compare use exact review receipts and guarded background settlement. Copy and Move transfer review remain pending. [Verification](../VALIDATION_LOG.md#qr-clipboard-and-downloads-triage)
 
 Copy and Move prepare checked review in the docked File Operations Center. [Verification](../VALIDATION_LOG.md#downloads-handoff-and-calculation-comparison)
+
+Refresh retained the Alpha filter. Closing and reopening cleared Search names and showed both synthetic files. [B01 replay](../VALIDATION_LOG.md#b01-sensitivity-results-and-ordinary-controls)

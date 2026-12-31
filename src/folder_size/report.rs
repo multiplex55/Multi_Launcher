@@ -407,6 +407,12 @@ impl FolderSizeReport {
         self.visible_rows = None;
         self.sync_visible_rows();
     }
+    /// Return to the scan root without discarding the retained projection or preferences.
+    pub fn reset_navigation(&mut self) {
+        if self.current_directory.take().is_some() { self.visible_rows = None; }
+        self.current_directory_path = None;
+        self.selected_entry = None;
+    }
     pub fn clear(&mut self) {
         self.current_directory = None; self.current_directory_path = None; self.selected_entry = None;
         self.projection = None; self.visible_rows = None;

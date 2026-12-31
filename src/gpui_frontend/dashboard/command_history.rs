@@ -74,18 +74,59 @@ struct Rows {
     stock_openers: Vec<Action>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryDialog {
+    Standard(Route),
+    PasteSequences,
+}
+
+impl HistoryDialog {
+    fn classify(action: &Action) -> Option<Self> {
+        if action.args.is_none() && action.action == "paste:open"
+            && matches!(parse_action(action), Ok(Command::PasteSequence(multi_launcher::commands::PasteSequenceCommand::Open)))
+        { return Some(Self::PasteSequences); }
+        Route::classify(action).map(Self::Standard)
+    }
+
+    fn enabled(self, root: &RootWindow) -> bool {
+        match self {
+            Self::Standard(route) => route.enabled(root),
+            Self::PasteSequences => {
+                let membership = plugin_editor::effective_membership(root.enabled_plugins.as_ref(), root.plugin_membership_pending);
+                !root.plugin_membership_uncertain && !root.pending_search_save.pending_for("paste_sequence")
+                    && membership.as_deref().is_none_or(|plugins| plugins.contains("paste_sequence"))
+                    && multi_launcher::settings::provider_search_capability_enabled(root.enabled_capabilities.as_ref(), "paste_sequence")
+                    && root.search_catalog.providers.plugins().filter(|p| p.name() == "paste_sequence").count() == 1
+                    && root.playback_shortcut_owner_current()
+            }
+        }
+    }
+
+    fn search_label(self, action: &Action) -> Option<&str> {
+        match self {
+            Self::Standard(route) => route.search_label(action),
+            Self::PasteSequences => Some(&action.label),
+        }
+    }
+}
+
 // These stock command catalogs contain typed openers that are deliberately
 // absent from the generic actionable Search catalog. Keep this fallback narrow.
 fn stock_history_opener(provider: &str, action: &Action) -> bool {
     matches!(
         (provider, action.action.as_str()),
         ("data", "data:dialog" | "data:health") | ("MultiManager", "mm:open")
-    ) && Route::classify(action).is_some()
+    ) && HistoryDialog::classify(action).is_some()
 }
 
 fn stock_history_openers(root: &RootWindow) -> Vec<Action> {
     let mut openers = Vec::new();
     for provider in root.search_catalog.providers.plugins() {
+        if provider.name() == "paste_sequence" {
+            let action = multi_launcher::plugins::paste_sequence::open_action();
+            if HistoryDialog::PasteSequences.enabled(root) { openers.push(action); }
+            continue;
+        }
         if !matches!(provider.name(), "data" | "MultiManager") {
             continue;
         }
@@ -206,7 +247,7 @@ impl Rows {
         row: Row,
         saved: &[Action],
         commands: &[Action],
-    ) -> Option<(Route, Action)> {
+    ) -> Option<(HistoryDialog, Action)> {
         let entry = self.entry(row);
         let resolved = match self.resolved(row, saved, commands) {
             Some(action) => action,
@@ -216,8 +257,8 @@ impl Rows {
         if entry.action.action != resolved.action || entry.action.args != resolved.args {
             return None;
         }
-        let route = Route::classify(resolved)?;
-        (Route::classify(&entry.action) == Some(route)).then(|| (route, resolved.clone()))
+        let route = HistoryDialog::classify(resolved)?;
+        (HistoryDialog::classify(&entry.action) == Some(route)).then(|| (route, resolved.clone()))
     }
 
     // Both stores can affect an ordinary row's position in the card.
@@ -323,7 +364,7 @@ struct DialogTarget {
     target: Target,
     rows: Arc<Rows>,
     row: Row,
-    route: Route,
+    route: HistoryDialog,
     action: Action,
 }
 
@@ -355,10 +396,97 @@ impl DialogTarget {
 #[derive(Clone)]
 enum Replay {
     Saved(Arc<history_search::Receipt>),
-    Dialog(Route, Action),
+    Dialog(HistoryDialog, Action),
 }
 
 impl RootWindow {
+    fn open_history_paste(&mut self, dialog: DialogTarget, window: &mut Window, cx: &mut Context<Self>) {
+        use super::super::paste_sequences::{DashboardPasteState, capture_paste_open_invocation};
+        if self.dashboard_paste_state(cx) == DashboardPasteState::Blocked { return; }
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let request = Request::begin(self, cx);
+        let focused = Arc::new(AtomicBool::new(true));
+        let live = focused.clone();
+        let subscription = cx.on_blur(&focus, window, move |_, _, _| live.store(false, Ordering::Release));
+        let rows = dialog.rows.clone();
+        let row = dialog.row;
+        let origin = dialog.target.origin.clone();
+        let first_check = cx.background_executor().spawn(async move {
+            rows.checked_dialog_snapshot(row, HISTORY_PINS_FILE, std::path::Path::new(history::HISTORY_FILE),
+                || origin.layout_current())
+        });
+        cx.spawn_in(window, async move |root, cx| {
+            let _permit = permit;
+            let _subscription = subscription;
+            let verified = first_check.await;
+            let current = |root: &RootWindow, window: &mut Window, cx: &mut App| {
+                focused.load(Ordering::Acquire) && focus.is_focused(window)
+                    && !window.has_active_dialog(cx) && !window.has_active_prompt()
+                    && dialog.current(root, window, cx) && request.current_query(root, window, cx).is_some()
+                    && root.dashboard_paste_state(cx) != DashboardPasteState::Blocked
+            };
+            let initial = root.update_in(cx, |root, window, cx| {
+                if !current(root, window, cx) { return None; }
+                if !verified {
+                    root.launcher_search_error = Some("Could not verify history. Choose the current row again.".into());
+                    cx.notify();
+                    return None;
+                }
+                let state = root.dashboard_paste_state(cx);
+                let visibility = &root.root_visibility;
+                let revision = visibility.request_revision.load(Ordering::Acquire);
+                let cached = visibility.snippet_origin.lock().ok().and_then(|value| value.as_ref()
+                    .filter(|(issued, _)| *issued == revision).map(|(_, window)| window.clone()));
+                Some((state, cached))
+            }).ok().flatten();
+            let Some((state, cached)) = initial else { return; };
+            // Capture in the accepting UI apartment after releasing the GPUI leases.
+            // Opening an existing editor keeps its original invocation context.
+            let invocation = if state == DashboardPasteState::Create {
+                match capture_paste_open_invocation(ActivationSource::Dashboard, cached) {
+                    Ok(invocation) => Some(invocation),
+                    Err(error) => {
+                        let _ = root.update_in(cx, |root, window, cx| {
+                            if current(root, window, cx) { root.launcher_search_error = Some(error); cx.notify(); }
+                        });
+                        return;
+                    }
+                }
+            } else { None };
+            let path = root.update_in(cx, |root, window, cx|
+                current(root, window, cx).then(|| root.app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE))
+            ).ok().flatten();
+            let Some(path) = path else { return; };
+            let rows = dialog.rows.clone();
+            let row = dialog.row;
+            let origin = dialog.target.origin.clone();
+            let needs_load = invocation.is_some();
+            let (loaded, verified) = cx.background_executor().spawn(async move {
+                let loaded = needs_load.then(|| multi_launcher::paste_sequence::SequenceStore::new(path)
+                    .load().map_err(|error| error.to_string()));
+                let verified = rows.checked_dialog_snapshot(row, HISTORY_PINS_FILE, std::path::Path::new(history::HISTORY_FILE),
+                    || origin.layout_current());
+                (loaded, verified)
+            }).await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if !current(root, window, cx) { return; }
+                if !verified {
+                    root.launcher_search_error = Some("Could not verify history. Choose the current row again.".into());
+                    cx.notify();
+                    return;
+                }
+                let prepared = invocation.zip(loaded);
+                if root.dashboard_paste_state(cx) == DashboardPasteState::Create && prepared.is_none() { return; }
+                let Some(query) = request.current_query(root, window, cx) else { return; };
+                let recorded = &dialog.rows.entry(dialog.row).query;
+                if recorded != query && (!root.publish_dashboard_dialog_label(query, recorded, dialog.target.origin.revision, window, cx)
+                    || !dialog.issued_current(root)) { return; }
+                root.present_dashboard_paste_sequences(prepared, window, cx);
+            });
+        }).detach();
+    }
+
     fn open_history_dialog(
         &mut self,
         dialog: DialogTarget,
@@ -366,6 +494,10 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if window.has_active_dialog(cx) || window.has_active_prompt() || !dialog.current(self, window, cx) {
+            return;
+        }
+        if dialog.route == HistoryDialog::PasteSequences {
+            self.open_history_paste(dialog, window, cx);
             return;
         }
         let Some(focus) = window.focused(cx) else { return; };
@@ -407,7 +539,7 @@ impl RootWindow {
                         || !dialog.issued_current(root)
                     { return; }
                 }
-                dialog.route.dispatch(root, window, cx);
+                if let HistoryDialog::Standard(route) = dialog.route { route.dispatch(root, window, cx); }
             });
         }).detach();
     }
@@ -759,7 +891,7 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandHistoryConfig, Row, Rows, UiState, Widget, history_search, project, row_identity,
+        CommandHistoryConfig, HistoryDialog, Row, Rows, UiState, Widget, history_search, project, row_identity,
     };
     use multi_launcher::actions::Action;
     use multi_launcher::dashboard::{DashboardLayout, WidgetRegistry};
@@ -859,6 +991,27 @@ mod tests {
         };
         assert!(unsafe_rows.dialog(Row::Ordinary(0), &[], &[]).is_none());
         assert!(unsafe_rows.dialog(Row::Ordinary(1), &[], &[]).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_paste_opens_only_the_canonical_payload_free_editor() {
+        let open = multi_launcher::plugins::paste_sequence::open_action();
+        assert_eq!(HistoryDialog::classify(&open), Some(HistoryDialog::PasteSequences));
+        assert_eq!(HistoryDialog::PasteSequences.search_label(&open), Some(open.label.as_str()));
+        for wire in ["paste", "paste:run:1", "paste:start", "paste:next", "paste:cancel", "paste:open:1"] {
+            let action = Action { action: wire.into(), ..open.clone() };
+            assert!(HistoryDialog::classify(&action).is_none(), "{wire}");
+        }
+        let payload = Action { args: Some("payload".into()), ..open.clone() };
+        assert!(HistoryDialog::classify(&payload).is_none());
+        let mut pin = entry("recorded paste query", None, 5);
+        pin.action = open.clone();
+        let rows = Rows {
+            stock_openers: vec![open.clone()], pins: Arc::new(VecDeque::from([pin.clone()])),
+            history: Arc::new(VecDeque::from([pin])),
+        };
+        assert_eq!(rows.dialog(Row::Pin(0), &[], &[]), Some((HistoryDialog::PasteSequences, open.clone())));
+        assert_eq!(rows.dialog(Row::Ordinary(0), &[], &[]), Some((HistoryDialog::PasteSequences, open)));
     }
 
     #[test]

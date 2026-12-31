@@ -14,7 +14,7 @@ struct Scope {
     review: Option<ReviewGeneration>,
     review_page: usize,
     selected: HashSet<SourceNodeId>,
-    alternative: Option<(SourceNodeId, String)>,
+    alternatives: HashMap<SourceNodeId, String>,
     busy: bool,
     history_request: Option<HistoryTicket>,
     history_busy: bool,
@@ -178,10 +178,8 @@ impl FileOperationsCenterView {
         if !self.current(self.draft.ticket(self.mount), cx)
             || !self.mounted(window.window_handle().window_id(), self.popout())
             || self.draft.picker.is_some()
-            || self
-                .alternative
-                .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).has_active_composition())
+            || self.alternatives.values().any(|draft| draft.input.as_ref()
+                .is_some_and(|input| input.read(cx).has_active_composition()))
         {
             return None;
         }
@@ -208,10 +206,8 @@ impl FileOperationsCenterView {
             review: self.draft.review.as_ref().map(|r| r.generation()),
             review_page: self.draft.review_page,
             selected: self.selected.clone(),
-            alternative: self
-                .alternative
-                .as_ref()
-                .map(|(id, input)| (*id, input.read(cx).value().to_string())),
+            alternatives: self.alternatives.iter().filter(|(_, draft)| !draft.value.is_empty())
+                .map(|(id, draft)| (*id, draft.value.clone())).collect(),
             busy: self.draft.pending.is_some() || self.reorder_pending,
             history_request: self.history.request,
             history_busy: self.history.busy(),
@@ -429,7 +425,7 @@ mod tests {
             review: None,
             review_page: 0,
             selected: HashSet::new(),
-            alternative: None,
+            alternatives: HashMap::new(),
             busy: false,
             history_request: None,
             history_busy: false,

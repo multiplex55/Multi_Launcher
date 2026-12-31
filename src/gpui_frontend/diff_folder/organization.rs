@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Target {
+pub(super) struct Target {
     id: u64,
     generation: u64,
     selected: BTreeSet<PathBuf>,
@@ -20,10 +20,10 @@ struct Target {
 }
 
 impl Target {
-    fn capture(id: u64, state: &FolderCompareState, presentation: &FolderPresentation) -> Self {
+    pub(super) fn capture(id: u64, state: &FolderCompareState, generation: u64) -> Self {
         Self {
             id,
-            generation: presentation.generation,
+            generation,
             selected: state.selected_paths.clone(),
             primary: state.primary_selection.clone(),
             pending: state.pending_alignment.clone(),
@@ -47,21 +47,27 @@ enum Action {
     Remove(FolderAlignmentOverride),
     Clear,
     Exclude(Exclusion),
+    Preview(OperationKind),
+    EditFilters,
 }
 
 fn selected_endpoint(state: &FolderCompareState, rows: &[Row], left: bool) -> Option<PathBuf> {
     let path = state.primary_selection.as_ref()?;
-    let row = rows.iter().find(|row| &row.path == path)?;
+    path_endpoint(state, rows, path, left)
+}
+
+fn path_endpoint(state: &FolderCompareState, rows: &[Row], path: &Path, left: bool) -> Option<PathBuf> {
+    let row = rows.iter().find(|row| row.path == path)?;
     if !row.sides[if left { 0 } else { 1 }] {
         return None;
     }
     let mapping = state
         .alignment_overrides
         .iter()
-        .find(|mapping| &mapping.left_relative == path);
+        .find(|mapping| mapping.left_relative == path);
     Some(match mapping {
         Some(mapping) if !left => mapping.right_relative.clone(),
-        _ => path.clone(),
+        _ => path.to_owned(),
     })
 }
 
@@ -189,18 +195,32 @@ fn refresh(state: &FolderCompareState, presentation: &mut FolderPresentation) {
 }
 
 impl DiffView {
+    pub(super) fn preview_toolbar_selection(
+        &mut self,
+        mount: MountIdentity,
+        target: Rc<Target>,
+        kind: OperationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.organization_action(mount, target, Action::Preview(kind), None, window, cx);
+    }
+
     fn organization_action(
         &mut self,
         mount: MountIdentity,
         target: Rc<Target>,
         action: Action,
+        cell: Option<&PathCell>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.callback_current(mount, window, cx)
+        if folder_surface_blocked(self, window)
+            || !self.callback_current(mount, window, cx)
             || self.action_blocked(cx)
             || self.folder_rescan_pending()
             || self.workspace.current_view.id != target.id
+            || cell.is_some_and(|cell| !cell.current(self))
         {
             return;
         }
@@ -210,19 +230,35 @@ impl DiffView {
         let Some(presentation) = self.folders.get(&target.id) else {
             return;
         };
-        if &Target::capture(target.id, state, presentation) != target.as_ref() {
+        if &Target::capture(target.id, state, presentation.generation) != target.as_ref() {
             return;
         }
 
+        if let Action::Preview(kind) = action {
+            self.preview_folder_operation(target.id, kind, window, cx);
+            return;
+        }
+        if let Action::EditFilters = action {
+            self.edit_folder_rules(target.id, window, cx);
+            return;
+        }
         if let Action::Exclude(kind) = action {
             if let Some(draft) = exclusion_draft(state, &presentation.rows, kind) {
-                self.edit_folder_rules_with_draft(target.id, draft, window, cx);
+                if cell.is_some() {
+                    self.update_folder(target.id, |state, _| state.draft_rules = draft);
+                    cx.notify();
+                } else {
+                    self.edit_folder_rules_with_draft(target.id, draft, window, cx);
+                }
             }
             return;
         }
         let endpoint = match action {
             Action::Start(left) | Action::Confirm(left) => {
-                selected_endpoint(state, &presentation.rows, left)
+                match cell {
+                    Some(cell) => path_endpoint(state, &presentation.rows, &cell.path, left),
+                    None => selected_endpoint(state, &presentation.rows, left),
+                }
             }
             _ => None,
         };
@@ -269,7 +305,7 @@ impl DiffView {
                     state.alignment_overrides.clear();
                     state.pending_alignment = None;
                 }
-                Action::Exclude(_) => unreachable!(),
+                Action::Exclude(_) | Action::EditFilters | Action::Preview(_) => unreachable!(),
             }
             if changed {
                 state.selected_paths.clear();
@@ -294,6 +330,73 @@ impl DiffView {
     }
 }
 
+// Alignment belongs to the clicked endpoint. File operations and exclusions
+// retain the selection that was visible when the menu opened.
+pub(super) fn path_menu(
+    mut menu: PopupMenu,
+    owner: &WeakEntity<DiffView>,
+    cell: &PathCell,
+    left: bool,
+    cx: &App,
+) -> PopupMenu {
+    let Some(entity) = owner.upgrade() else { return menu };
+    let view = entity.read(cx);
+    let DomainView::FolderCompare(state) = &view.workspace.current_view.view else { return menu };
+    let Some(presentation) = view.folders.get(&cell.id) else { return menu };
+    if !cell.current(view) || view.action_blocked(cx) { return menu; }
+    let target = Rc::new(Target::capture(cell.id, state, presentation.generation));
+    let item = |label: String, enabled: bool, action: Action| {
+        let owner = owner.clone();
+        let target = target.clone();
+        let cell = cell.clone();
+        PopupMenuItem::new(label).disabled(!enabled).on_click(move |_, window, _| {
+            if !enabled { return; }
+            let owner = owner.clone();
+            let target = target.clone();
+            let cell = cell.clone();
+            let action = action.clone();
+            // The menu still owns focus during on_click. Its dismissal must
+            // precede the normal owner and operation-preview checks.
+            window.on_next_frame(move |window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    view.organization_action(cell.mount, target, action, Some(&cell), window, cx);
+                });
+            });
+        })
+    };
+    let present = path_endpoint(state, &presentation.rows, &cell.path, left).is_some();
+    if present {
+        menu = menu.item(item("Align With…".into(), true, Action::Start(left)));
+    }
+    if let Some(mapping) = state.alignment_overrides.iter().find(|m| m.left_relative == cell.path) {
+        menu = menu.item(item("Remove alignment override".into(), true, Action::Remove(mapping.clone())));
+    }
+    if present && let Some((source_left, source)) = &target.pending && *source_left != left {
+        menu = menu.item(item(format!("Confirm alignment with {}", source.display()), true, Action::Confirm(left)));
+    }
+    menu = menu.item(PopupMenuItem::separator());
+    let aligned = blocks_operation(state);
+    for (label, kind, source_left) in [
+        ("Copy →", OperationKind::CopyRight, true),
+        ("← Copy", OperationKind::CopyLeft, false),
+        ("Delete Left…", OperationKind::DeleteLeft, true),
+        ("Delete Right…", OperationKind::DeleteRight, false),
+    ] {
+        menu = menu.item(item(label.into(), !aligned && operation_available(state, source_left), Action::Preview(kind)));
+    }
+    menu = menu.item(PopupMenuItem::separator());
+    let selected = selected_rows(state, &presentation.rows).unwrap_or_default();
+    for (label, kind, enabled) in [
+        ("Exclude exact relative path", Exclusion::Exact, true),
+        ("Exclude matching extension", Exclusion::Extension,
+            selected.iter().any(|row| row.path.extension().is_some_and(|ext| !ext.is_empty()))),
+        ("Exclude selected folder subtree", Exclusion::Subtree, selected.iter().any(|row| row.directory)),
+    ] {
+        menu = menu.item(item(label.into(), enabled, Action::Exclude(kind)));
+    }
+    menu.item(item("Edit filters…".into(), true, Action::EditFilters))
+}
+
 fn button(
     id: String,
     label: String,
@@ -310,7 +413,7 @@ fn button(
         .tab_stop(true)
         .disabled(!enabled)
         .on_click(cx.listener(move |view, _, window, cx| {
-            view.organization_action(mount, target.clone(), action.clone(), window, cx);
+            view.organization_action(mount, target.clone(), action.clone(), None, window, cx);
         }))
         .into_any_element()
 }
@@ -322,14 +425,14 @@ pub(super) fn render(
     state: &FolderCompareState,
     id: u64,
     cx: &Context<DiffView>,
-) -> AnyElement {
-    let target = Rc::new(Target::capture(id, state, presentation));
+) -> (AnyElement, Option<AnyElement>) {
+    let target = Rc::new(Target::capture(id, state, presentation.generation));
     let mount = view.mount;
     let enabled = !view.action_blocked(cx) && !view.folder_rescan_pending();
     let left = selected_endpoint(state, &presentation.rows, true).is_some();
     let right = selected_endpoint(state, &presentation.rows, false).is_some();
     let selected = selected_rows(state, &presentation.rows);
-    let mut controls = div().flex().flex_col().gap_1();
+    let mut controls = div().flex().items_center().gap_1().flex_shrink_0();
     if !state.selected_paths.is_empty() {
         let excludes = [
             ("Exclude exact relative path", Exclusion::Exact),
@@ -356,15 +459,15 @@ pub(super) fn render(
                 cx,
             )
         });
-        controls = controls.child(div().flex().flex_wrap().gap_1().children(excludes));
+        controls = controls.child(div().flex().flex_shrink_0().gap_1().children(excludes));
     }
-    let mut alignment = div().flex().flex_wrap().gap_1();
+    let mut alignment = div().flex().flex_shrink_0().items_center().gap_1();
     if let Some((source_left, source)) = &state.pending_alignment {
         alignment = alignment.child(Label::new(format!(
             "Aligning {}: {}",
             if *source_left { "left" } else { "right" },
             source.display()
-        )));
+        )).whitespace_nowrap().flex_shrink_0());
         let destination_left = !*source_left;
         alignment = alignment
             .child(button(
@@ -428,8 +531,12 @@ pub(super) fn render(
             cx,
         ));
     }
-    controls = controls.child(alignment);
-    if presentation.alignment_review_open {
+    controls = controls.child(alignment)
+        .children(blocks_operation(state).then(|| {
+            Label::new("Remove intersecting alignment overrides before copying or deleting these paths.")
+                .whitespace_nowrap().flex_shrink_0()
+        }));
+    let review = presentation.alignment_review_open.then(|| {
         let entries =
             state
                 .alignment_overrides
@@ -458,12 +565,13 @@ pub(super) fn render(
                             cx,
                         ))
                 });
-        controls = controls.child(
-            div()
+        div()
                 .id("diff-folder-alignment-review")
                 .flex()
                 .flex_col()
-                .max_h(px(180.))
+                .min_h(px(0.))
+                .flex_1()
+                .max_h(px(120.))
                 .overflow_y_scroll()
                 .gap_1()
                 .children(entries)
@@ -475,10 +583,10 @@ pub(super) fn render(
                     Action::Clear,
                     mount,
                     cx,
-                )),
-        );
-    }
-    controls.into_any_element()
+                ))
+                .into_any_element()
+    });
+    (controls.into_any_element(), review)
 }
 
 #[cfg(test)]
@@ -541,6 +649,62 @@ mod tests {
             );
         }
         state
+    }
+
+    #[::core::prelude::v1::test]
+    fn toolbar_preview_receipt_rejects_selection_changes_and_rescans() {
+        let mut state = fixture();
+        state.selected_paths.insert("left.txt".into());
+        let issued = Target::capture(1, &state, 2);
+        assert_eq!(issued, Target::capture(1, &state, 2));
+        assert_ne!(issued, Target::capture(1, &state, 3));
+        state.selected_paths.clear();
+        state.selected_paths.insert("right.md".into());
+        assert_ne!(issued, Target::capture(1, &state, 2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn folder_path_clicks_require_the_same_view_generation_and_projected_row() {
+        let state = fixture();
+        let mut rows = project(&state);
+        let index = rows.iter().position(|row| row.path == Path::new("plain")).unwrap();
+        let cell = PathCell {
+            mount: MountIdentity { generation: 1, session_epoch: 2 },
+            id: 3, generation: 4, index, path: "plain".into(), directory: false,
+        };
+        assert_eq!(cell.activation(1), None);
+        assert_eq!(cell.activation(2), Some(PathActivation::Open));
+        assert_eq!(cell.activation(3), None);
+        let directory = PathCell { directory: true, ..cell.clone() };
+        assert_eq!(directory.activation(2), Some(PathActivation::Toggle));
+        assert!(cell.matches(3, 4, &rows));
+        assert!(!cell.matches(5, 4, &rows));
+        assert!(!cell.matches(3, 5, &rows));
+        rows[index].directory = true;
+        assert!(!cell.matches(3, 4, &rows));
+        rows[index].directory = false;
+        rows[index].path = "other".into();
+        assert!(!cell.matches(3, 4, &rows));
+        assert!(!cell.matches(3, 4, &[]));
+    }
+
+    #[::core::prelude::v1::test]
+    fn folder_path_menu_aligns_clicked_endpoint_but_operations_keep_selection() {
+        let mut state = fixture();
+        let rows = project(&state);
+        let clicked = Path::new("right.md");
+        assert!(!operation_available(&state, true));
+        assert!(!operation_available(&state, false));
+        assert!(exclusion_draft(&state, &rows, Exclusion::Exact).is_none());
+        state.primary_selection = Some("left.txt".into());
+        state.selected_paths.insert("left.txt".into());
+        assert_eq!(path_endpoint(&state, &rows, clicked, false), Some(clicked.into()));
+        assert_eq!(path_endpoint(&state, &rows, clicked, true), None);
+        assert_eq!(selected_endpoint(&state, &rows, true), Some("left.txt".into()));
+        assert!(operation_available(&state, true));
+        assert!(!operation_available(&state, false));
+        let draft = exclusion_draft(&state, &rows, Exclusion::Exact).unwrap();
+        assert_eq!(draft.exclude_rules, "left.txt");
     }
 
     #[::core::prelude::v1::test]

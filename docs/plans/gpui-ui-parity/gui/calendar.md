@@ -28,3 +28,5 @@ The retained parent agenda owns independent editor and details child hosts. Chil
 ## Checked Calendar membership
 
 Direct Calendar membership changes wait for live and retiring presentations and pending work. Stale direct Search, pinned and radial receipts are fenced by the membership epoch. Omni, Dashboard and Date Studio retain independent access to the shared Calendar owner. Focused verification passed. Native and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#calendar-membership-and-recycle-bin)
+
+The paired replay matched Dec 14 → Right → Enter and Dec 31 → Page Down → Enter after explicitly focusing the starting cell. The earlier first-arrow discrepancy without an explicit starting cell remains unresolved. [B01 replay](../VALIDATION_LOG.md#b01-pad-controls-and-file-review)

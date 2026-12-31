@@ -23,6 +23,34 @@ const PROVIDER: &str = "paste_sequence";
 pub(super) const TOOL: &str = "paste-sequences";
 pub(super) const WAIT: &str = "Wait for Paste Sequences to finish saving or moving.";
 
+pub(super) fn capture_paste_open_invocation(
+    source: ActivationSource, cached: Option<multi_launcher::active_window::ExternalForegroundWindow>,
+) -> Result<SequenceInvocationContext, String> {
+    multi_launcher::paste_sequence::capture_protected_sequence_invocation(source, true, cached)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpui_frontend) enum DashboardPasteState {
+    Blocked,
+    Reuse,
+    Create,
+}
+
+#[derive(Clone, Copy)]
+struct DashboardPasteViewState {
+    open: bool,
+    suspended: bool,
+    blocked: bool,
+}
+
+impl DashboardPasteState {
+    fn for_view(allowed: bool, popup: bool, view: Option<DashboardPasteViewState>) -> Self {
+        if !allowed || view.is_some_and(|view| view.blocked) { return Self::Blocked; }
+        if view.is_some_and(|view| view.open || view.suspended) { return Self::Reuse; }
+        if popup { Self::Blocked } else { Self::Create }
+    }
+}
+
 pub(super) fn opener(query: &str) -> Option<Action> {
     use multi_launcher::common::strip_prefix_ci;
     let query = query.trim();
@@ -1416,6 +1444,61 @@ impl RootWindow {
         }).detach();
     }
 
+    pub(in crate::gpui_frontend) fn dashboard_paste_state(&self, cx: &App) -> DashboardPasteState {
+        let view = self.paste_sequences.as_ref().map(|view| {
+            let view = view.read(cx);
+            DashboardPasteViewState {
+                open: view.open,
+                suspended: view.suspended,
+                blocked: view.busy() || view.rehosting || view.transfer.is_some()
+                    || view.gesture_open.is_some() || view.draft_blocked(),
+            }
+        });
+        DashboardPasteState::for_view(self.playback_shortcut_owner_current(), self.paste_sequences_popup.is_some(), view)
+    }
+
+    pub(in crate::gpui_frontend) fn present_dashboard_paste_sequences(
+        &mut self, prepared: Option<(SequenceInvocationContext, Result<SequenceSnapshot, String>)>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        match self.dashboard_paste_state(cx) {
+            DashboardPasteState::Blocked => false,
+            DashboardPasteState::Reuse => {
+                if let Some(view) = self.paste_sequences.clone().filter(|view| view.read(cx).suspended) {
+                    view.update(cx, |view, cx| { view.suspended = false; view.open = true; cx.notify(); });
+                }
+                if self.paste_sequences_popup.is_some() { self.reveal_paste_sequences_popup(cx); }
+                else { self.raise_paste_sequences_workspace(window, cx); }
+                true
+            }
+            DashboardPasteState::Create => {
+                let Some((invocation, loaded)) = prepared else { return false; };
+                let weak = cx.weak_entity();
+                let admission = self.restart_admission.clone();
+                let jump_controller = self.search_jump_mode.fresh();
+                let native = self.native_window;
+                let view = cx.new(|cx| PasteSequencesView::new(
+                    weak, admission, native, Some(invocation), loaded, jump_controller, window, cx,
+                ));
+                self.paste_sequences = Some(view.clone());
+                self.raise_paste_sequences_workspace(window, cx);
+                if UtilityToolKey::parse(TOOL).ok().is_some_and(|key|
+                    self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout))
+                {
+                    let mount = view.read(cx).receipt();
+                    let host = window.window_handle().window_id();
+                    cx.defer(move |cx| {
+                        view.update(cx, |view, cx| {
+                            if view.mounted(host, false) && view.mount.matches(&mount) { view.request_rehost(true, cx); }
+                        });
+                    });
+                }
+                cx.notify();
+                true
+            }
+        }
+    }
+
     pub(super) fn open_paste_sequences(
         &mut self,
         source: ActivationSource,
@@ -1519,9 +1602,7 @@ impl RootWindow {
             // WinRT can dispatch window messages while reading. Keep the accepting
             // UI apartment, with all GPUI app and window leases released.
             let invocation =
-                match multi_launcher::paste_sequence::capture_protected_sequence_invocation(
-                    source, true, origin,
-                ) {
+                match capture_paste_open_invocation(source, origin) {
                     Ok(invocation) => invocation,
                     Err(error) => {
                         let _ = root.update_in(cx, |root, window, cx| {
@@ -2395,6 +2476,19 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_paste_captures_only_when_a_new_editor_can_open() {
+        use super::{DashboardPasteState as State, DashboardPasteViewState as View};
+        let view = |open, suspended, blocked| Some(View { open, suspended, blocked });
+        assert_eq!(State::for_view(true, false, None), State::Create);
+        assert_eq!(State::for_view(true, false, view(false, false, false)), State::Create);
+        assert_eq!(State::for_view(true, false, view(true, false, false)), State::Reuse);
+        assert_eq!(State::for_view(true, true, view(false, true, false)), State::Reuse);
+        assert_eq!(State::for_view(true, true, None), State::Blocked);
+        assert_eq!(State::for_view(true, false, view(true, false, true)), State::Blocked);
+        assert_eq!(State::for_view(false, false, None), State::Blocked);
+    }
+
     #[test]
     fn paste_step_reveal_resolves_the_selected_id_after_reordering() {
         use super::step_reveal_child;

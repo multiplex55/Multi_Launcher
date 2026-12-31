@@ -14,3 +14,5 @@ Select `chart_open_requires_retained_current_pad_owner`, `chart_jump_targets_fol
 Retained GPUI hosting, typed vector/sequence/sensitivity sources, five modes, canonical native scene rendering and checked image-copy injection are implemented. Exact ChartStamp guards bar-label edits. Stock options, precise RGBA and thickness, keyboard distribution summary and bins, axis/log/named references and accessibility IDs are covered by focused checks. Native interaction, actual clipboard and visual acceptance remain pending. See the [checkpoint receipt](../VALIDATION_LOG.md#g15-charts-companion-and-shutdown-diagnostics).
 
 Reset Axes sets Auto in the draft and commits through checked Apply. [Verification](../VALIDATION_LOG.md#chart-axis-reset-and-activity-projection)
+
+The paired style replay changed red to 185 and selected Dashed in GPUI. Apply and reopen retained B95FBEFF. Attached close passed. Compact column buttons were visually verified. A fresh unsaved chart enabled Copy image, which disabled during an options draft. No clipboard effect was invoked. [B01 replay](../VALIDATION_LOG.md#b01-sensitivity-results-and-ordinary-controls)

@@ -14,6 +14,8 @@ use multi_launcher::gui::{
 use multi_launcher::image_crop::ImageCropRect;
 use multi_launcher::image_crop::crop_rgba;
 
+mod numbers;
+
 const KEY_PREFIX: &str = "screenshot-editor";
 const MAX_RETAINED_IMAGE_PIXELS: u64 = 16_777_216;
 const INK: [[u8; 3]; 5] = [
@@ -274,6 +276,7 @@ pub(super) struct ScreenshotEditor {
     active_crop: Option<ActiveCrop>,
     crop_selection: Option<Rect>,
     text_draft: Option<TextDraft>,
+    numbers: Option<numbers::Fields>,
     canvas_bounds: Option<Bounds<Pixels>>,
     viewport_scroll: ScrollHandle,
     tool: ActiveTool,
@@ -345,7 +348,7 @@ impl ScreenshotEditor {
             SliderState::new()
                 .min(6.0)
                 .max(48.0)
-                .step(1.0)
+                .step(0.01)
                 .default_value(18.0)
         });
         let zoom_subscription = cx.subscribe(
@@ -378,7 +381,7 @@ impl ScreenshotEditor {
             &text_size_slider,
             |editor: &mut Self, _, event: &SliderEvent, cx| {
                 if let Some(value) = slider_event_value(event) {
-                    editor.text_size = value.round();
+                    editor.text_size = value;
                     cx.notify();
                 }
             },
@@ -401,6 +404,7 @@ impl ScreenshotEditor {
             active_crop: None,
             crop_selection: None,
             text_draft: None,
+            numbers: None,
             canvas_bounds: None,
             viewport_scroll: ScrollHandle::new(),
             tool: initial_tool(markup),
@@ -508,6 +512,7 @@ impl ScreenshotEditor {
 
     fn retire(&mut self) {
         self.open = false;
+        self.numbers = None;
         self.active_markup = None;
         self.text_draft = None;
         self.active_crop = None;
@@ -787,7 +792,7 @@ impl ScreenshotEditor {
             return;
         }
         let zoom = zoom.clamp(0.1, 4.0);
-        if (zoom - self.zoom).abs() > f32::EPSILON {
+        if zoom != self.zoom {
             self.zoom = zoom;
             self.active_markup = None;
             self.active_crop = None;
@@ -2218,11 +2223,8 @@ pub(super) fn render_frames(
                 color_index,
                 thickness,
                 zoom,
-                text_size,
                 redaction_mode,
                 redaction_color_index,
-                blur_radius,
-                pixel_block_size,
                 crop_output_dimensions,
                 blur_slider,
                 pixel_block_slider,
@@ -2248,11 +2250,8 @@ pub(super) fn render_frames(
                     editor.color_index,
                     editor.thickness,
                     editor.zoom,
-                    editor.text_size,
                     editor.redaction_mode,
                     editor.redaction_color_index,
-                    editor.blur_radius,
-                    editor.pixel_block_size,
                     editor.crop_selection.and_then(|selection| {
                         image_crop_rect(selection, editor.image_width, editor.image_height)
                             .map(|rect| (rect.width, rect.height))
@@ -2302,11 +2301,8 @@ pub(super) fn render_frames(
                     color_index,
                     thickness,
                     zoom,
-                    text_size,
                     redaction_mode,
                     redaction_color_index,
-                    blur_radius,
-                    pixel_block_size,
                     crop_output_dimensions,
                     blur_slider,
                     pixel_block_slider,
@@ -2345,11 +2341,8 @@ struct AttachedFrame {
     color_index: usize,
     thickness: f32,
     zoom: f32,
-    text_size: f32,
     redaction_mode: RedactionMode,
     redaction_color_index: usize,
-    blur_radius: u8,
-    pixel_block_size: u8,
     crop_output_dimensions: Option<(u32, u32)>,
     blur_slider: Entity<SliderState>,
     pixel_block_slider: Entity<SliderState>,
@@ -2369,7 +2362,7 @@ struct AttachedFrame {
 }
 
 impl RenderOnce for AttachedFrame {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.root
             .clone()
             .update(app, |root, cx| {
@@ -2378,7 +2371,10 @@ impl RenderOnce for AttachedFrame {
                     self.mount,
                     cx,
                 )
-                .then(|| self.frame(cx))
+                .then(|| {
+                    self.editor.update(cx, |editor, cx| editor.prepare_numbers(window, cx));
+                    self.frame(cx)
+                })
             })
             .ok()
             .flatten()
@@ -2439,19 +2435,21 @@ impl AttachedFrame {
             .into_any_element()
     }
 
-    fn text_size_control(&self) -> AnyElement {
+    fn text_size_control(&self, cx: &App) -> AnyElement {
         div()
             .w(px(slider_slot(self.fitted.fitted.width, self.metrics.body_text_size)))
             .max_w_full()
             .flex()
             .items_center()
             .gap_2()
-            .child(Label::new(format!("Text Size {}", self.text_size as u8)))
+            .flex_wrap()
+            .child(Label::new("Text Size"))
+            .child(numbers::Field::Size.control(self.editor.read(cx)))
             .child(div().flex_1().min_w(px(40.)).child(Slider::new(&self.text_size_slider).w_full()))
             .into_any_element()
     }
 
-    fn zoom_control(&self) -> AnyElement {
+    fn zoom_control(&self, cx: &App) -> AnyElement {
         div()
             .id(format!("{KEY_PREFIX}-{}-zoom-control", self.id))
             .w(px(slider_slot(self.fitted.fitted.width, self.metrics.body_text_size)))
@@ -2461,7 +2459,9 @@ impl AttachedFrame {
             .gap_2()
             .role(Role::Group)
             .aria_label("Zoom from 0.1× to 4×; 1× displays one source pixel per GPUI pixel")
-            .child(Label::new(format!("Zoom {:.3}×", self.zoom)))
+            .flex_wrap()
+            .child(Label::new("Zoom ×"))
+            .child(numbers::Field::Zoom.control(self.editor.read(cx)))
             .child(div().flex_1().min_w(px(40.)).child(Slider::new(&self.zoom_slider).w_full()))
             .into_any_element()
     }
@@ -2562,18 +2562,14 @@ impl AttachedFrame {
                 }
                 RedactionMode::Blur => {
                     controls = controls
-                        .child(Label::new(format!(
-                            "Blur radius (image px): {}",
-                            self.blur_radius
-                        )))
+                        .child(Label::new("Blur radius (image px)"))
+                        .child(numbers::Field::Blur.control(self.editor.read(cx)))
                         .child(div().flex_1().min_w(px(80.)).child(Slider::new(&self.blur_slider).w_full()));
                 }
                 RedactionMode::Pixelate => {
                     controls = controls
-                        .child(Label::new(format!(
-                            "Pixel block size (image px): {}",
-                            self.pixel_block_size
-                        )))
+                        .child(Label::new("Pixel block size (image px)"))
+                        .child(numbers::Field::Block.control(self.editor.read(cx)))
                         .child(div().flex_1().min_w(px(80.)).child(Slider::new(&self.pixel_block_slider).w_full()));
                 }
             }
@@ -2676,7 +2672,7 @@ impl AttachedFrame {
             .gap_1()
             .p(px(8.))
             .child(exports)
-            .child(row().child(self.zoom_control()).child(self.text_size_control()))
+            .child(row().child(self.zoom_control(cx)).child(self.text_size_control(cx)))
             .child(tools)
             .when(self.tool == ActiveTool::Redact, |bar| bar.child(redaction_controls))
             .child(row().child(Label::new("Color")).children(colors))
@@ -2816,6 +2812,7 @@ impl AttachedFrame {
     fn body(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let id = self.id;
         let mount = self.mount;
+        let painted_zoom = self.zoom;
         let image_size = size(
             px(self.image_width as f32 * self.zoom),
             px(self.image_height as f32 * self.zoom),
@@ -2867,6 +2864,7 @@ impl AttachedFrame {
                         editor.update(cx, |editor, cx| {
                             if editor.mount == mount
                                 && !editor.text_draft_contains(event.position, cx)
+                                && editor.prepare_canvas_press(painted_zoom, window, cx)
                             {
                                 editor.begin_drag(event.position, window, cx);
                             }
@@ -2886,7 +2884,9 @@ impl AttachedFrame {
                     );
                     if let Some(editor) = root.screenshot_editors.get(&id).cloned() {
                         editor.update(cx, |editor, cx| {
-                            if editor.mount == mount {
+                            if editor.mount == mount
+                                && editor.prepare_canvas_press(painted_zoom, window, cx)
+                            {
                                 editor.begin_crop(event.position, cx);
                             }
                         });
@@ -2959,6 +2959,9 @@ impl AttachedFrame {
         let title = self.title(cx);
         let body = self.body(cx);
         let editor = self.editor.clone();
+        // Kit unmarks IME text and then propagates Escape. Remember whether it
+        // belonged to composition before the input handles it.
+        let composing = std::rc::Rc::new(std::cell::Cell::new(false));
         floating_workspace::floating_frame(
             format!("{KEY_PREFIX}-{id}-floating-frame").into(),
             "Screenshot Editor",
@@ -2973,9 +2976,28 @@ impl AttachedFrame {
         .track_focus(&self.focus)
         .capture_action(cx.listener({
             let editor = self.editor.clone();
+            let composing = composing.clone();
             move |_, _: &gpui_kit::base::input::Escape, window, cx| {
-                if editor.update(cx, |editor, cx| editor.cancel_text_draft(window, cx)) {
+                composing.set(editor.read(cx).number_composing(window, cx));
+                if editor.update(cx, |editor, cx| {
+                    editor.focused_number(window, cx).is_none()
+                        && editor.cancel_text_draft(window, cx)
+                }) {
                     cx.stop_propagation();
+                }
+            }
+        }))
+        .on_action(cx.listener({
+            let editor = self.editor.clone();
+            move |_, _: &gpui_kit::base::input::Escape, window, cx| {
+                // Menus consume Escape before this bubble handler.
+                if composing.get() {
+                    cx.stop_propagation();
+                } else if let Some(i) = editor.read(cx).focused_number(window, cx) {
+                    editor.update(cx, |editor, cx| editor.cancel_number(i, window, cx));
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
             }
         }))
@@ -3005,7 +3027,7 @@ impl AttachedFrame {
                     if !editor.open || !editor.focus.contains_focused(window, cx) {
                         return false;
                     }
-                    if editor.text_draft.as_ref().is_some_and(|draft| {
+                    if editor.focused_number(window, cx).is_some() || editor.text_draft.as_ref().is_some_and(|draft| {
                         draft.input.read(cx).focus_handle(cx).is_focused(window)
                     }) {
                         return false;

@@ -27,6 +27,14 @@ fn picker_current(mount: &utility_mount::MountReceipt, attempt: u64, current: u6
     mount.is_current() && attempt == current && open && host
 }
 
+fn retire_scan(session: &FolderSizeSession) {
+    if session.view().is_busy() { let _ = session.cancel(); }
+}
+
+fn reopen_allowed(open: bool, blocked: bool, busy: bool, fenced: bool) -> bool {
+    !open && !blocked && !busy && !fenced
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ScanDraft { root: ExplicitDirectoryRoot, recursive: bool }
 impl ScanDraft {
@@ -158,9 +166,23 @@ impl FolderSizeView {
         self.open && (self.focus.contains_focused(window, cx) || (!self.popout && self.resize_focus.is_focused(window)))
     }
     pub(super) fn shutdown(&mut self) {
+        if !self.open { return; }
         if let Some(lease) = &self.effect_lease { lease.store(false, Ordering::Release); }
         self.owner.retire(); self.picker_attempt = self.picker_attempt.wrapping_add(1);
-        self.open = false; self.rehosting = false; self.staging = false; self.session.close();
+        // Closing a presentation keeps the verified report and view preferences.
+        // Permanent session closure is owned by Drop.
+        retire_scan(&self.session);
+        self.jump = None; self.paint = jump::Paint::default();
+        self.report_ui.reset_navigation(); self.report_ui.reset_host();
+        self.open = false; self.rehosting = false; self.staging = false;
+    }
+    fn reopen(&mut self, window: &mut Window, native: Option<NativeWindow>, cx: &mut Context<Self>) -> bool {
+        if !reopen_allowed(self.open, self.host_close_blocked(), self.busy(), self.admission.is_fenced()) { return false; }
+        self.open = true; self.popout = false; self.staging = false;
+        self.message = None; self.presentation_error = None; self.geometry_error = None;
+        self.replace_mount(window.window_handle(), native, window, cx);
+        cx.notify();
+        true
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker || self.effect_pending { self.message = Some(WAIT.into()); cx.notify(); return; }
@@ -169,11 +191,12 @@ impl FolderSizeView {
         if self.popout { let _ = self.root.update(cx, |root, cx| root.drain_folder_size_geometry(cx, true)); self.shutdown(); window.remove_window(); return; }
         let owns = self.owns_focus(window, cx); let retired_focus = self.focus.clone();
         let retired_resize_focus = self.resize_focus.clone();
-        let root = self.root.clone(); let owner = cx.entity_id(); let native = self.native;
+        let root = self.root.clone(); let owner = cx.entity_id(); let native = self.native; let closing_mount = self.mount.clone();
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.shutdown();
         window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
-            let retired = root.folder_size_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open);
+            let retired = root.folder_size_view.as_ref().is_some_and(|view| view.entity_id() == owner
+                && !view.read(cx).open && view.read(cx).mount.matches(&closing_mount));
             if retired {
                 root.floating_workspace.unmount(FLOATING_KEY);
                 panel_stack::retire(&mut root.panel_stack, Panel::FolderSizeDialog);
@@ -470,12 +493,17 @@ impl RootWindow {
         if self.folder_size_popup.as_ref().is_some_and(|popup| popup.native.is_none_or(|target| !checked_hash_popup_visible(target))) {
             return Err("Restore the Folder Size window and retry.");
         }
-        let view = if fresh {
+        let view = if let Some(view) = self.folder_size_view.clone() {
+            if fresh && !view.update(cx, |view, cx| view.reopen(window, Some(native), cx)) {
+                return Err("Folder Size is busy.");
+            }
+            view
+        } else {
             let root = cx.entity().downgrade(); let visibility = self.root_visibility.clone();
             let admission = self.restart_admission.clone(); let activity = self.activity_center.clone();
             let view = cx.new(|cx| FolderSizeView::new(window, cx, root, Some(native), visibility, admission, activity));
             self.folder_size_view = Some(view.clone()); view
-        } else { self.folder_size_view.as_ref().unwrap().clone() };
+        };
         if self.folder_size_popup.is_some() {
             self.activate_inherited_folder_size_popup(origin, permit, cx); return Ok(());
         }
@@ -497,20 +525,34 @@ impl RootWindow {
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { return; }
         if self.folder_size_popup.is_some() { self.reveal_folder_size_popup(window, cx); return; }
-        if let Some(existing) = &self.folder_size_view {
+        if self.folder_size_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid)) {
+            self.launcher_search_error = Some(WAIT.into()); cx.notify(); return;
+        }
+        let native = self.native_window;
+        let view = if let Some(existing) = self.folder_size_view.clone() {
             if existing.read(cx).rehosting { return; }
             if existing.read(cx).open { self.raise_folder_size_workspace(window, cx); cx.notify(); return; }
-            if existing.read(cx).busy() { self.launcher_search_error = Some(WAIT.into()); cx.notify(); return; }
-        }
-        let root = cx.entity().downgrade(); let native = self.native_window;
-        let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
-        let activity = self.activity_center.clone();
-        let view = cx.new(|cx| FolderSizeView::new(window, cx, root, native, visibility, admission, activity));
-        self.folder_size_view = Some(view.clone()); self.query_history.reset(); self.raise_folder_size_workspace(window, cx);
+            if !existing.update(cx, |view, cx| view.reopen(window, native, cx)) {
+                self.launcher_search_error = Some(WAIT.into()); cx.notify(); return;
+            }
+            existing
+        } else {
+            let root = cx.entity().downgrade(); let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone(); let activity = self.activity_center.clone();
+            let view = cx.new(|cx| FolderSizeView::new(window, cx, root, native, visibility, admission, activity));
+            self.folder_size_view = Some(view.clone());
+            view
+        };
+        self.query_history.reset(); self.raise_folder_size_workspace(window, cx);
         let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("folder-size").ok().is_some_and(|key|
             self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
                 == multi_launcher::settings::RememberedPresentation::Popout);
-        if prefers_popup { let weak = view.downgrade(); cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| view.request_rehost(true, cx)); }).detach(); }
+        if prefers_popup {
+            let mount = view.read(cx).mount.clone(); let weak = view.downgrade();
+            cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| {
+                if mount.is_current() && mount.matches(&view.mount) { view.request_rehost(true, cx); }
+            }); }).detach();
+        }
         cx.notify();
     }
     fn reveal_folder_size_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -539,6 +581,38 @@ fn popup_focus_current(issued: &utility_mount::MountReceipt, current: &utility_m
 mod tests {
     use super::{current_provider, escape_disposition, inherited_prefers_popout, picker_current, prefill_changes_root, rehost_allowed, session_status_label, EscapeDisposition, ScanDraft};
     use multi_launcher::plugin::Plugin;
+    #[test]
+    fn reopen_waits_for_retired_work_and_respects_modal_and_shutdown() {
+        use super::reopen_allowed;
+        assert!(reopen_allowed(false, false, false, false));
+        assert!(!reopen_allowed(true, false, false, false));
+        assert!(!reopen_allowed(false, true, false, false));
+        assert!(!reopen_allowed(false, false, true, false));
+        assert!(!reopen_allowed(false, false, false, true));
+    }
+    #[test]
+    fn retiring_completed_scan_retains_the_same_result_without_refresh() {
+        use super::{retire_scan, ExplicitDirectoryRoot, FolderSizeSession};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("retained.txt"), b"abc").unwrap();
+        let root = ExplicitDirectoryRoot::new(fixture.path().to_path_buf()).unwrap();
+        let session = FolderSizeSession::new(|| {});
+        let generation = session.refresh(root, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            let view = session.view();
+            if !view.is_busy() && view.result_is_current() { break view.result().unwrap().clone(); }
+            assert!(Instant::now() < deadline, "scan did not settle");
+            std::thread::yield_now();
+        };
+        retire_scan(&session);
+        let retained = session.view();
+        assert_eq!(retained.generation(), generation);
+        assert!(Arc::ptr_eq(retained.result().unwrap(), &result));
+        assert!(!retained.is_closed());
+    }
     #[test]
     fn direct_popup_focus_rejects_picker_transitions_and_replaced_mounts() {
         use super::{popup_focus_current, utility_mount::MountOwner};

@@ -408,6 +408,15 @@ impl DownloadsTriageView {
 
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.open {
+            // A new dialog session starts with the stock view defaults. Refresh
+            // and host transfers retain the current session's view settings.
+            self.query_text.clear();
+            self.filter = Filter::default();
+            self.group = Group::default();
+            self.sort = RowSort::default();
+            self.set_page(0);
+            self.skipped_page = 0;
+            self.body_scroll.set_offset(point(px(0.0), px(0.0)));
             self.presentation.attach(window);
             self.bind_search(None, window, cx);
             self.open = true;
@@ -2317,6 +2326,47 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn downloads_fresh_open_resets_view_but_existing_open_and_refresh_retirement_keep_it() {
+        use super::*;
+        let profile_dir = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        let mut app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let handle = app.open_window(size(px(800.), px(650.)), |_, cx| {
+            DownloadsTriageView::new(cx, WeakEntity::new_invalid(), Arc::new(RestartAdmission::default()), profile)
+        });
+        handle.update(&mut app, |view, window, cx| {
+            // Suppress the external scan in this view-state test.
+            view.cancellation = Some(ScanCancellation::new());
+            view.show(window, cx);
+            view.query_text = "draft".into();
+            view.search.as_ref().unwrap().clone().update(cx, |input, cx| input.set_value("draft", window, cx));
+            view.filter = Filter::Archive;
+            view.group = Group::Origin;
+            view.sort = RowSort::Size;
+            view.page = 2;
+            view.skipped_page = 1;
+            let search = view.search.clone().unwrap();
+            view.show(window, cx);
+            assert_eq!(view.search.as_ref(), Some(&search));
+            assert_eq!(view.query_text, "draft");
+            assert!(view.filter == Filter::Archive && view.group == Group::Origin && view.sort == RowSort::Size);
+            view.retire();
+            assert_eq!(view.query_text, "draft", "refresh retirement preserves the view");
+            assert!(view.filter == Filter::Archive && view.group == Group::Origin && view.sort == RowSort::Size);
+            view.shutdown();
+            view.cancellation = Some(ScanCancellation::new());
+            view.show(window, cx);
+            assert!(view.query_text.is_empty());
+            assert!(view.search.as_ref().unwrap().read(cx).value().is_empty());
+            assert!(view.filter == Filter::All && view.group == Group::Type && view.sort == RowSort::Name);
+            assert_eq!((view.page, view.skipped_page), (0, 0));
+            assert_ne!(view.search.as_ref(), Some(&search));
+            view.shutdown();
+        }).unwrap();
+    }
+
     #[test]
     fn downloads_folder_picker_rejects_cancelled_replaced_and_stale_results() {
         use super::*;

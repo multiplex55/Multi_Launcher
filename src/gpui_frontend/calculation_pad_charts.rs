@@ -32,7 +32,10 @@ pub(in crate::gpui_frontend) const MAX_SIZE: PreferredWindowSize = PreferredWind
 const STALE: &str = "The Pad changed. Review the current chart.";
 const MAX_SELECTED_SERIES: usize = 8;
 const MAX_REFERENCES: usize = 16;
-const REFERENCE_SEARCH_FIELD: usize = 27;
+const STYLE_FIELD_START: usize = 12;
+const STYLE_FIELD_COUNT: usize = 6;
+const MAX_STYLE_SOURCES: usize = MAX_SELECTED_SERIES + 1;
+const REFERENCE_SEARCH_FIELD: usize = STYLE_FIELD_START + STYLE_FIELD_COUNT * MAX_STYLE_SOURCES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReferenceEdit {
@@ -288,7 +291,8 @@ impl Render for ChartsView {
         if let Some(selector) = &self.selector {
             selector_content[selector.kind.index()] = Some(self.selector_menu(selector, cx));
         }
-        let copy_ready = self.copy_committed() && scene.as_ref().is_some_and(Result::is_ok);
+        let copy_ready = self.copy_without_draft() && scene.as_ref().is_some_and(Result::is_ok);
+        let compact = |element: AnyElement| div().flex().self_start().child(element).into_any_element();
         let button = |id: &'static str, index: usize, label: String, action: ChartAction| {
             let ticket = ticket.clone();
             let enabled = self.pending.is_none() && (!matches!(&action, ChartAction::Copy) || copy_ready);
@@ -299,7 +303,17 @@ impl Render for ChartsView {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(action.clone(), &ticket, window, cx)
                 }));
-            chart_jump::button(panel.filter(|_| enabled), element, id, index, &label, cx)
+            compact(chart_jump::button(panel.filter(|_| enabled), element, id, index, &label, cx))
+        };
+        let choice = |id: &'static str, index: usize, label: String, selected: bool, action: ChartAction| {
+            let ticket = ticket.clone();
+            let enabled = self.pending.is_none();
+            let element = Button::new((id, index)).small().label(label.clone())
+                .selected(selected).disabled(!enabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.apply(action.clone(), &ticket, window, cx)
+                }));
+            compact(chart_jump::button(panel.filter(|_| enabled), element, id, index, &label, cx))
         };
         let input = |index: usize, width: f32, label: String| {
             let editor = &self.inputs[index];
@@ -822,32 +836,55 @@ impl Render for ChartsView {
             } else if definition.options.references.len() < MAX_REFERENCES {
                 body = body.child(button("chart-reference-add", 0, "Add reference".into(), ChartAction::AddReference(false)));
             }
-            for (i, key) in series_keys(&definition).into_iter().enumerate() {
-                let style = style_for(&definition, i, key);
-                body = body.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(Label::new(format!("Series {}", i + 1)).id(("chart-style-label", i)))
-                        .child(
-                            input(11 + 2 * i, 90., format!("Series {} RGBA", i + 1)),
-                        )
-                        .child(
-                            input(12 + 2 * i, 65., format!("Series {} thickness", i + 1)),
-                        )
-                        .child(button(
-                            "chart-style-line",
-                            i,
-                            format!("{:?}", style.line),
-                            ChartAction::Style(i, 1),
-                        ))
-                        .child(button(
-                            "chart-style-marker",
-                            i,
-                            format!("{:?}", style.marker),
-                            ChartAction::Style(i, 2),
-                        )),
-                );
+            body = body.child(Label::new("Series appearance").id("chart-styles-heading"));
+            for (i, (key, label)) in style_sources(&definition).into_iter().take(MAX_STYLE_SOURCES).enumerate() {
+                let style = definition.options.styles.iter().find(|style| style.key == key);
+                let mut row = div().id(("chart-style-row", i)).flex().flex_col().gap_1()
+                    .child(choice("chart-style-enabled", i, format!("Customize {label}"), style.is_some(),
+                        ChartAction::StyleEnabled(key.clone(), style.is_none())));
+                if let Some(style) = style {
+                    let controls = style_controls(definition.kind, &key, style.marker);
+                    if !controls.active {
+                        row = row.child(Label::new("This series is dormant in the current chart mode.")
+                            .id(("chart-style-dormant", i)));
+                    }
+                    let mut color = div().flex().flex_wrap().gap_1();
+                    for (channel, name) in ["R", "G", "B", "Alpha"].into_iter().enumerate() {
+                        color = color.child(div().flex().items_center().gap_1()
+                            .child(Label::new(name).id(("chart-style-channel-label", i * 4 + channel)))
+                            .child(input(style_field(i, channel), 48., format!("{label} {name}"))));
+                    }
+                    row = row.child(color);
+                    row = row.child(div().flex().items_center().gap_1()
+                        .child(Label::new("RGBA hex").id(("chart-style-hex-label", i)))
+                        .child(input(style_field(i, 5), 110., format!("{label} RGBA hex"))));
+                    if controls.line {
+                        let mut lines = div().flex().flex_wrap().gap_1();
+                        for (j, (line, name)) in [(ChartLineStyle::Solid, "Solid"),
+                            (ChartLineStyle::Dashed, "Dashed"), (ChartLineStyle::Dotted, "Dotted")]
+                            .into_iter().enumerate() {
+                            lines = lines.child(choice("chart-style-line", i * 3 + j, format!("{label} {name}"), style.line == line,
+                                ChartAction::StyleLine(key.clone(), line)));
+                        }
+                        row = row.child(lines);
+                    }
+                    if controls.marker {
+                        let mut markers = div().flex().flex_wrap().gap_1();
+                        for (j, (marker, name)) in [(ChartMarkerStyle::Auto, "Auto"), (ChartMarkerStyle::None, "None"),
+                            (ChartMarkerStyle::Circle, "Circle"), (ChartMarkerStyle::Square, "Square"),
+                            (ChartMarkerStyle::Cross, "Cross")].into_iter().enumerate() {
+                            markers = markers.child(choice("chart-style-marker", i * 5 + j, format!("{label} {name}"), style.marker == marker,
+                                ChartAction::StyleMarker(key.clone(), marker)));
+                        }
+                        row = row.child(markers);
+                    }
+                    if controls.thickness {
+                        row = row.child(div().flex().items_center().gap_1()
+                            .child(Label::new("Thickness").id(("chart-style-width-label", i)))
+                            .child(input(style_field(i, 4), 80., format!("{label} thickness"))));
+                    }
+                }
+                body = body.child(row);
             }
             body = body.child(
                 div()
@@ -1040,6 +1077,102 @@ fn series_keys(definition: &ChartDefinition) -> Vec<ChartSeriesKey> {
     }
 }
 
+// The vector or sensitivity series and the distribution can each retain a style
+// while another chart mode is active.
+fn style_sources(definition: &ChartDefinition) -> Vec<(ChartSeriesKey, String)> {
+    let mut sources = match &definition.source {
+        ChartSource::Vectors { y, .. } => y.iter().map(|reference| {
+            (ChartSeriesKey::Vector(reference.clone()), chart_adapter::reference_label(reference))
+        }).collect::<Vec<_>>(),
+        ChartSource::Sensitivity { outputs } => outputs.iter().map(|name| {
+            (ChartSeriesKey::Sensitivity(name.clone()), name.clone())
+        }).collect(),
+    };
+    if let Some(distribution) = &definition.distribution {
+        sources.push((ChartSeriesKey::Distribution(distribution.vector.clone()),
+            format!("Distribution: {}", chart_adapter::reference_label(&distribution.vector))));
+    }
+    sources
+}
+
+fn style_field(index: usize, field: usize) -> usize {
+    debug_assert!(index < MAX_STYLE_SOURCES && field < STYLE_FIELD_COUNT);
+    STYLE_FIELD_START + index * STYLE_FIELD_COUNT + field
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StyleControls {
+    active: bool,
+    line: bool,
+    marker: bool,
+    thickness: bool,
+}
+
+fn style_controls(kind: ChartKind, key: &ChartSeriesKey, marker: ChartMarkerStyle) -> StyleControls {
+    let distribution = matches!(key, ChartSeriesKey::Distribution(_));
+    let active = distribution == matches!(kind, ChartKind::Histogram | ChartKind::Cumulative);
+    let line = active && matches!(kind, ChartKind::Line | ChartKind::Cumulative);
+    let markers = active && matches!(kind, ChartKind::Line | ChartKind::Scatter | ChartKind::Cumulative);
+    StyleControls {
+        active,
+        line,
+        marker: markers,
+        thickness: line || (markers && kind == ChartKind::Scatter && marker == ChartMarkerStyle::Cross),
+    }
+}
+
+fn set_style_enabled(definition: &mut ChartDefinition, key: &ChartSeriesKey, enabled: bool) -> bool {
+    let Some(index) = style_sources(definition).iter().position(|(candidate, _)| candidate == key) else {
+        return false;
+    };
+    if index >= MAX_STYLE_SOURCES { return false; }
+    let existing = definition.options.styles.iter().position(|style| &style.key == key);
+    match (enabled, existing) {
+        (true, None) => {
+            let color_index = if matches!(key, ChartSeriesKey::Distribution(_)) { 0 } else { index };
+            definition.options.styles.push(ChartSeriesStyle {
+                key: key.clone(), color: calculation_pad::default_series_color(color_index),
+                line: ChartLineStyle::Solid, marker: ChartMarkerStyle::Auto,
+                thickness: ChartFiniteValue::try_from(2.).unwrap(),
+            });
+        }
+        (false, Some(index)) => { definition.options.styles.remove(index); }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_style_fields(
+    definition: &mut ChartDefinition,
+    mut read: impl FnMut(usize) -> String,
+) -> Result<(), String> {
+    if style_sources(definition).len() > MAX_STYLE_SOURCES {
+        return Err("The chart has too many series styles.".into());
+    }
+    for (index, (key, _)) in style_sources(definition).into_iter().enumerate() {
+        let Some(style) = definition.options.styles.iter_mut().find(|style| style.key == key) else { continue; };
+        let original_color = style.color;
+        let mut channels = [0; 4];
+        for channel in 0..4 {
+            channels[channel] = read(style_field(index, channel)).trim().parse::<u8>()
+                .map_err(|_| "Enter RGBA channel values between 0 and 255.".to_owned())?;
+        }
+        let hex = parse_rgba(&read(style_field(index, 5)))?;
+        style.color = match (channels != original_color, hex != original_color) {
+            (true, true) if channels != hex => return Err("Edit either the RGBA channels or the hex color, or make them agree.".into()),
+            (_, true) => hex,
+            _ => channels,
+        };
+        let thickness = read(style_field(index, 4)).trim().parse::<f64>()
+            .map_err(|_| "Enter a series thickness between 0.5 and 8.".to_owned())?;
+        if !(0.5..=8.).contains(&thickness) {
+            return Err("Enter a series thickness between 0.5 and 8.".into());
+        }
+        style.thickness = ChartFiniteValue::try_from(thickness).map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
 fn preserve_hidden(previous: &ChartDefinition, next: &mut ChartDefinition) {
     let old_keys = series_keys(previous);
     let hidden = previous
@@ -1077,8 +1210,8 @@ fn style_for(definition: &ChartDefinition, index: usize, key: ChartSeriesKey) ->
         .find(|style| style.key == key)
         .cloned()
         .unwrap_or_else(|| ChartSeriesStyle {
+            color: calculation_pad::default_series_color(if matches!(key, ChartSeriesKey::Distribution(_)) { 0 } else { index }),
             key,
-            color: calculation_pad::default_series_color(index),
             line: ChartLineStyle::Solid,
             marker: ChartMarkerStyle::Auto,
             thickness: ChartFiniteValue::try_from(2.).unwrap(),
@@ -1272,6 +1405,86 @@ mod chart_tests {
         }
     }
 
+    #[test]
+    fn style_customization_preserves_dormant_and_unmodified_series() {
+        use super::{apply_style_fields, set_style_enabled, style_sources, ChartSeriesKey,
+            DistributionBins, DistributionDefinition, DistributionScale};
+        let mut chart = definition();
+        let distribution = ChartVectorReference::Named { name: "distribution".into() };
+        chart.distribution = Some(DistributionDefinition {
+            vector: distribution.clone(), bins: DistributionBins::Auto, scale: DistributionScale::Count,
+        });
+        let sources = style_sources(&chart);
+        assert_eq!(sources.len(), 3);
+        let vector = sources[0].0.clone();
+        let dormant = ChartSeriesKey::Distribution(distribution);
+        assert_eq!(sources[2].0, dormant);
+        apply_style_fields(&mut chart, |_| panic!("Uncustomized styles must not read fields")).unwrap();
+        assert!(chart.options.styles.is_empty());
+        assert!(set_style_enabled(&mut chart, &vector, true));
+        assert!(set_style_enabled(&mut chart, &dormant, true));
+        let retained = chart.options.styles[1].clone();
+        assert!(!set_style_enabled(&mut chart, &vector, true));
+        assert!(set_style_enabled(&mut chart, &vector, false));
+        assert_eq!(chart.options.styles, vec![retained.clone()]);
+        chart.kind = ChartKind::Histogram;
+        assert_eq!(chart.options.styles, vec![retained]);
+        assert!(!set_style_enabled(&mut chart, &ChartSeriesKey::Sensitivity("missing".into()), true));
+    }
+
+    #[test]
+    fn style_color_fields_accept_channels_and_hex_and_reject_conflicts() {
+        use super::{apply_style_fields, set_style_enabled, style_sources, STYLE_FIELD_START};
+        let mut chart = definition();
+        let key = style_sources(&chart)[0].0.clone();
+        assert!(set_style_enabled(&mut chart, &key, true));
+        let original = chart.clone();
+        let color = original.options.styles[0].color;
+        let fields = |channels: [u8; 4], width: &str, hex: &str| {
+            [channels[0].to_string(), channels[1].to_string(), channels[2].to_string(),
+                channels[3].to_string(), width.into(), hex.into()]
+        };
+        let original_hex = format!("{:08X}", u32::from_be_bytes(color));
+        let channels = fields([0x12, 0xab, 0xcd, 0x80], "2.5", &original_hex);
+        apply_style_fields(&mut chart, |i| channels[i - STYLE_FIELD_START].clone()).unwrap();
+        assert_eq!(chart.options.styles[0].color, [0x12, 0xab, 0xcd, 0x80]);
+        assert_eq!(chart.options.styles[0].thickness.get(), 2.5);
+        chart = original.clone();
+        let hex = fields(color, "2", "#12aBcD80");
+        apply_style_fields(&mut chart, |i| hex[i - STYLE_FIELD_START].clone()).unwrap();
+        assert_eq!(chart.options.styles[0].color, [0x12, 0xab, 0xcd, 0x80]);
+        chart = original.clone();
+        let conflicting = fields([1, 2, 3, 4], "2", "12aBcD80");
+        assert!(apply_style_fields(&mut chart, |i| conflicting[i - STYLE_FIELD_START].clone()).is_err());
+        chart = original.clone();
+        let invalid_width = fields(color, "NaN", &original_hex);
+        assert!(apply_style_fields(&mut chart, |i| invalid_width[i - STYLE_FIELD_START].clone()).is_err());
+        chart = original;
+        let mut invalid_channel = fields(color, "2", &original_hex);
+        invalid_channel[0] = "256".into();
+        assert!(apply_style_fields(&mut chart, |i| invalid_channel[i - STYLE_FIELD_START].clone()).is_err());
+    }
+
+    #[test]
+    fn style_controls_follow_chart_mode_and_preserve_dormant_roles() {
+        use super::{style_controls, ChartMarkerStyle, ChartSeriesKey};
+        let vector = ChartSeriesKey::Vector(ChartVectorReference::Named { name: "v".into() });
+        let distribution = ChartSeriesKey::Distribution(ChartVectorReference::Named { name: "v".into() });
+        let line = style_controls(ChartKind::Line, &vector, ChartMarkerStyle::Auto);
+        assert!(line.active && line.line && line.marker && line.thickness);
+        let scatter = style_controls(ChartKind::Scatter, &vector, ChartMarkerStyle::Circle);
+        assert!(scatter.active && !scatter.line && scatter.marker && !scatter.thickness);
+        assert!(style_controls(ChartKind::Scatter, &vector, ChartMarkerStyle::Cross).thickness);
+        let bar = style_controls(ChartKind::Bar, &vector, ChartMarkerStyle::Cross);
+        assert!(bar.active && !bar.line && !bar.marker && !bar.thickness);
+        let dormant = style_controls(ChartKind::Histogram, &vector, ChartMarkerStyle::Cross);
+        assert!(!dormant.active && !dormant.line && !dormant.marker && !dormant.thickness);
+        let histogram = style_controls(ChartKind::Histogram, &distribution, ChartMarkerStyle::Auto);
+        assert!(histogram.active && !histogram.line && !histogram.marker && !histogram.thickness);
+        let cumulative = style_controls(ChartKind::Cumulative, &distribution, ChartMarkerStyle::Auto);
+        assert!(cumulative.active && cumulative.line && cumulative.marker && cumulative.thickness);
+    }
+
     #[::core::prelude::v1::test]
     fn reference_edits_preserve_identity_and_reject_invalid_values() {
         use super::{ReferenceEdit, stage_reference};
@@ -1439,6 +1652,58 @@ mod chart_tests {
     }
 
     #[test]
+    fn default_chart_copy_uses_current_scene_without_saving_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            dir.path().join("settings.json"),
+        )
+        .unwrap();
+        let mut session = multi_launcher::calculation_pad::CalculationPadSession::new(&root);
+        session.replace_source("values = [1, 2, 3]").unwrap();
+        session.evaluation();
+        assert!(session.view_metadata().and_then(|metadata| metadata.chart.as_ref()).is_none());
+
+        let runtime = ChartRuntime {
+            evaluation: session.displayed_evaluation(),
+            table: session.sensitivity_table(),
+            basis: session.evaluation_basis(),
+        };
+        let definition = super::initial_definition(&runtime);
+        let (stamp, scene) = super::checked_scene(&runtime, &definition, Default::default()).unwrap();
+        let writes = Cell::new(0);
+        copy_scene_if_current(
+            &scene,
+            || super::chart_adapter::chart_stamp(&runtime, &definition).as_ref() == Some(&stamp),
+            |image| {
+                assert_eq!(image.dimensions(), (640, 400));
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes.get(), 1);
+        assert!(session.view_metadata().and_then(|metadata| metadata.chart.as_ref()).is_none());
+
+        session.replace_source("values = [4, 5, 6]").unwrap();
+        session.evaluation();
+        let changed = ChartRuntime {
+            evaluation: session.displayed_evaluation(),
+            table: session.sensitivity_table(),
+            basis: session.evaluation_basis(),
+        };
+        assert!(copy_scene_if_current(
+            &scene,
+            || super::chart_adapter::chart_stamp(&changed, &definition).as_ref() == Some(&stamp),
+            |_| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        ).is_err());
+        assert_eq!(writes.get(), 1);
+        assert!(session.view_metadata().and_then(|metadata| metadata.chart.as_ref()).is_none());
+    }
+
+    #[test]
     fn exact_rgba_and_options_reject_invalid_log_and_named_references() {
         assert_eq!(parse_rgba("#12aBcD80").unwrap(), [0x12, 0xab, 0xcd, 0x80]);
         assert!(parse_rgba("123456").is_err());
@@ -1494,7 +1759,9 @@ enum ChartAction {
     ApplyReference,
     CancelReference,
     RemoveReference(u64),
-    Style(usize, u8),
+    StyleEnabled(ChartSeriesKey, bool),
+    StyleLine(ChartSeriesKey, ChartLineStyle),
+    StyleMarker(ChartSeriesKey, ChartMarkerStyle),
     BinMode(u8),
     BinScale(DistributionScale),
     ApplyBins,
@@ -1511,9 +1778,9 @@ enum ChartAction {
 }
 
 impl ChartsView {
-    fn copy_committed(&self) -> bool {
+    fn copy_without_draft(&self) -> bool {
         self.draft.is_none() && self.bin_draft.is_none() && self.bar_edit.is_none()
-            && self.runtime.definition.is_some()
+            && self.reference_edit.is_none()
     }
     fn definition(&self) -> ChartDefinition {
         self.draft
@@ -1649,15 +1916,13 @@ impl ChartsView {
                 {
                     self.set_field(i, value, window, cx);
                 }
-                for (i, key) in series_keys(&definition).into_iter().enumerate() {
+                for (i, (key, _)) in style_sources(&definition).into_iter().take(MAX_STYLE_SOURCES).enumerate() {
                     let style = style_for(&definition, i, key);
-                    self.set_field(
-                        11 + 2 * i,
-                        format!("{:08X}", u32::from_be_bytes(style.color)),
-                        window,
-                        cx,
-                    );
-                    self.set_field(12 + 2 * i, style.thickness.get().to_string(), window, cx);
+                    for (channel, value) in style.color.into_iter().enumerate() {
+                        self.set_field(style_field(i, channel), value.to_string(), window, cx);
+                    }
+                    self.set_field(style_field(i, 4), style.thickness.get().to_string(), window, cx);
+                    self.set_field(style_field(i, 5), format!("{:08X}", u32::from_be_bytes(style.color)), window, cx);
                 }
                 self.draft = Some(definition);
             }
@@ -1745,7 +2010,7 @@ impl ChartsView {
                     return;
                 }
                 let mut d = self.definition();
-                let fields: Vec<_> = (0..27).map(|i| self.field(i, cx)).collect();
+                let fields: Vec<_> = (0..REFERENCE_SEARCH_FIELD).map(|i| self.field(i, cx)).collect();
                 d.options.title = fields[0].clone();
                 d.x_label = fields[1].clone();
                 d.y_label = fields[2].clone();
@@ -1789,19 +2054,7 @@ impl ChartsView {
                             other => other,
                         };
                     }
-                    for (i, key) in series_keys(&d).into_iter().enumerate() {
-                        let mut style = style_for(&d, i, key.clone());
-                        style.color = parse_rgba(&fields[11 + 2 * i])?;
-                        style.thickness = parse(12 + 2 * i)?;
-                        if !(0.5..=8.).contains(&style.thickness.get()) {
-                            return Err("Series thickness must be between 0.5 and 8.".into());
-                        }
-                        if let Some(existing) = d.options.styles.iter_mut().find(|s| s.key == key) {
-                            *existing = style;
-                        } else {
-                            d.options.styles.push(style);
-                        }
-                    }
+                    apply_style_fields(&mut d, |index| fields[index].clone())?;
                     let old = self
                         .runtime
                         .definition
@@ -1816,7 +2069,7 @@ impl ChartsView {
                 }
             }
             ChartAction::Copy => {
-                if !self.copy_committed() {
+                if !self.copy_without_draft() {
                     self.error = Some("Apply or save the chart before copying.".into());
                     cx.notify();
                     return;
@@ -2072,58 +2325,29 @@ impl ChartsView {
                     ChartAction::Legend(v) => d.options.legend = v,
                     ChartAction::Grid => d.options.grid = !d.options.grid,
                     ChartAction::RemoveReference(id) => d.options.references.retain(|r| r.id != id),
-                    ChartAction::Style(i, change) => {
-                        let Some(key) = series_keys(&d).get(i).cloned() else {
-                            return;
-                        };
-                        let position = d.options.styles.iter().position(|s| s.key == key);
-                        let index = position.unwrap_or_else(|| {
-                            d.options.styles.push(ChartSeriesStyle {
-                                key,
-                                color: calculation_pad::default_series_color(i),
-                                line: ChartLineStyle::Solid,
-                                marker: ChartMarkerStyle::Auto,
-                                thickness: ChartFiniteValue::try_from(2.).unwrap(),
-                            });
-                            d.options.styles.len() - 1
-                        });
-                        let style = &mut d.options.styles[index];
-                        match change {
-                            0 => {
-                                let current = (0..8)
-                                    .find(|n| {
-                                        calculation_pad::default_series_color(*n) == style.color
-                                    })
-                                    .unwrap_or(i % 8);
-                                style.color =
-                                    calculation_pad::default_series_color((current + 1) % 8);
+                    ChartAction::StyleEnabled(key, enabled) => {
+                        if !set_style_enabled(&mut d, &key, enabled) { return; }
+                        if enabled {
+                            let Some(index) = style_sources(&d).iter().position(|(candidate, _)| candidate == &key) else { return; };
+                            let Some(style) = d.options.styles.iter().find(|style| style.key == key) else { return; };
+                            let color = style.color;
+                            let thickness = style.thickness;
+                            for (channel, value) in color.into_iter().enumerate() {
+                                self.set_field(style_field(index, channel), value.to_string(), window, cx);
                             }
-                            1 => {
-                                style.line = match style.line {
-                                    ChartLineStyle::Solid => ChartLineStyle::Dashed,
-                                    ChartLineStyle::Dashed => ChartLineStyle::Dotted,
-                                    ChartLineStyle::Dotted => ChartLineStyle::Solid,
-                                }
-                            }
-                            2 => {
-                                style.marker = match style.marker {
-                                    ChartMarkerStyle::Auto => ChartMarkerStyle::Circle,
-                                    ChartMarkerStyle::Circle => ChartMarkerStyle::Square,
-                                    ChartMarkerStyle::Square => ChartMarkerStyle::Cross,
-                                    ChartMarkerStyle::Cross => ChartMarkerStyle::None,
-                                    ChartMarkerStyle::None => ChartMarkerStyle::Auto,
-                                }
-                            }
-                            _ => {
-                                style.thickness =
-                                    ChartFiniteValue::try_from(if style.thickness.get() >= 5. {
-                                        1.
-                                    } else {
-                                        style.thickness.get() + 1.
-                                    })
-                                    .unwrap()
-                            }
+                            self.set_field(style_field(index, 4), thickness.get().to_string(), window, cx);
+                            self.set_field(style_field(index, 5), format!("{:08X}", u32::from_be_bytes(color)), window, cx);
                         }
+                    }
+                    ChartAction::StyleLine(key, line) => {
+                        let Some(style) = d.options.styles.iter_mut().find(|style| style.key == key) else { return; };
+                        if !style_controls(d.kind, &key, style.marker).line { return; }
+                        style.line = line;
+                    }
+                    ChartAction::StyleMarker(key, marker) => {
+                        let Some(style) = d.options.styles.iter_mut().find(|style| style.key == key) else { return; };
+                        if !style_controls(d.kind, &key, style.marker).marker { return; }
+                        style.marker = marker;
                     }
                     ChartAction::BinScale(scale) => {
                         if let Some(distribution) = &mut d.distribution {
@@ -2978,6 +3202,15 @@ impl RootWindow {
     }
 }
 impl RootWindow {
+    fn close_attached_charts(&mut self, mount: MountIdentity, cx: &mut Context<Self>) {
+        if self.charts_mount(cx) != Some(mount) { return; }
+        let Some(view) = self.charts.clone() else { return; };
+        let expected = view.clone();
+        super::sensitivity::defer_pad_companion_close(cx, view, move |state, app| {
+            state.charts.as_ref() == Some(&expected) && state.charts_mount(app) == Some(mount)
+        }, |view, cx| view.close(cx));
+    }
+
     pub(in crate::gpui_frontend) fn charts_can_resize(&self, cx: &App) -> bool {
         self.charts.clone().is_some_and(|view| {
             let state = view.read(cx);
@@ -3109,13 +3342,7 @@ impl RootWindow {
                     .px_0()
                     .tab_stop(false)
                     .on_click(cx.listener(move |root, _, _, cx| {
-                        if root.charts_mount(cx) == Some(mount)
-                            && let Some(view) = root.charts.clone()
-                        {
-                            view.update(cx, |view, cx| view.close(cx));
-                            root.floating_workspace.unmount(key);
-                            cx.notify();
-                        }
+                        root.close_attached_charts(mount, cx);
                     })),
             );
         let mut content = div()
@@ -3184,9 +3411,8 @@ impl RootWindow {
                         && !event.is_held
                         && root.charts_mount(cx) == Some(mount)
                         && root.charts_own_focus(window, cx)
-                        && let Some(view) = root.charts.clone()
                     {
-                        view.update(cx, |view, cx| view.close(cx));
+                        root.close_attached_charts(mount, cx);
                         cx.stop_propagation();
                     }
                 }))

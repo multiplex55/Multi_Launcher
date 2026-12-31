@@ -38,3 +38,5 @@ The [grip resize replay](../VALIDATION_LOG.md#g14-attached-json-and-xml-grip-jum
 ## Passive Unicode repair
 
 Paired Windows verified exact malformed input preservation, retained Unicode search and repaired escaped pointers through Pop Out. An unavailable Tree keeps the query, shows inline guidance and omits hints for disabled branch, Copy and traversal controls. Copy and Paste remained inactive. Wider acceptance stays open. [Evidence](../VALIDATION_LOG.md#g14-p110-json-passive-unicode-repair-stock-baseline)
+
+Paired input replay restored the exact fixture after Ctrl+Z followed by Ctrl+Shift+Z, and after Ctrl+Z followed by Ctrl+Y. [B01 replay](../VALIDATION_LOG.md#b01-pad-controls-and-file-review)

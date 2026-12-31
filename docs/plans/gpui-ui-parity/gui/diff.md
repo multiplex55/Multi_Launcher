@@ -34,3 +34,5 @@ Closed Folder Compare retains its workspace and Activity resolves the exact reta
 ## Pop Out and Dock checkpoint
 
 Checked native hosting retains the Diff workspace, session and draft state. Host and mount authority protect picker return, folder operations, Activity navigation, Escape and retirement. Focused automated verification passed. Native rehosting, visual and formal acceptance remain pending. [Verification](../VALIDATION_LOG.md#diff-rehosting-and-independent-note-graph)
+
+Folder comparison exposed Align With, Copy both ways, Delete either side, exclusions and Edit filters. Copy, Delete, extension and subtree were disabled in this fixture. Edit filters → Cancel and explicit Beta paths with Ctrl+O passed. After the fixed-height footer correction, first double-click opened Alpha on the left and Back then double-click opened Beta on the right. [B01 replay](../VALIDATION_LOG.md#b01-sensitivity-results-and-ordinary-controls)

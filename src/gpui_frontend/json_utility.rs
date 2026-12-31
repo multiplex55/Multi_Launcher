@@ -1440,12 +1440,20 @@ mod tests {
             input.read(cx).focus_handle(cx).clone().focus(window, cx);
             window.draw(cx).clear(cx);
         });
-        for expected in undo.into_iter().rev() {
+        for expected in undo.iter().rev() {
             cx.simulate_keystrokes("ctrl-z");
-            cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), expected));
+            cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), expected.as_str()));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.simulate_keystrokes("ctrl-shift-z");
+            cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), undo[1]));
+            cx.simulate_keystrokes("ctrl-z");
+            cx.update(|_, cx| assert_eq!(input.read(cx).value().as_str(), original));
         }
         cx.simulate_keystrokes("ctrl-y");
         cx.update(|window, cx| {
+            assert_eq!(input.read(cx).value().as_str(), undo[1]);
             assert_ne!(input.read(cx).value().as_str(), original);
             Projection.apply(&input, "[]", window, cx);
         });

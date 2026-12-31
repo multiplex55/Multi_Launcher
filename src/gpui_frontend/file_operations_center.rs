@@ -269,6 +269,32 @@ struct Ticket {
     revision: u64,
 }
 
+struct AlternativeDraft {
+    value: String,
+    input: Option<Entity<InputState>>,
+    changes: Option<Subscription>,
+}
+
+impl Default for AlternativeDraft {
+    fn default() -> Self { Self { value: String::new(), input: None, changes: None } }
+}
+
+fn retain_compatible_alternatives<K: Eq + std::hash::Hash, V>(drafts: &mut HashMap<K, V>, same_source: bool, eligible: &HashSet<K>) {
+    if same_source { drafts.retain(|node, _| eligible.contains(node)); } else { drafts.clear(); }
+}
+
+fn retain_compatible_selection<K: Eq + std::hash::Hash>(selected: &mut HashSet<K>, same_source: bool, eligible: &HashSet<K>) {
+    if same_source { selected.retain(|node| eligible.contains(node)); } else { selected.clear(); }
+}
+
+fn alternative_leaf(name: &str) -> Option<TransferLeaf> {
+    TransferLeaf::new(std::ffi::OsStr::new(name)).ok()
+}
+
+fn matching_alternative_leaf(painted: Option<&TransferLeaf>, name: &str) -> Option<TransferLeaf> {
+    alternative_leaf(name).filter(|leaf| Some(leaf) == painted)
+}
+
 #[derive(Default)]
 struct Draft {
     revision: u64,
@@ -499,7 +525,7 @@ pub(super) struct FileOperationsCenterView {
     draft: Draft,
     history: HistoryState,
     selected: HashSet<SourceNodeId>,
-    alternative: Option<(SourceNodeId, Entity<InputState>)>,
+    alternatives: HashMap<SourceNodeId, AlternativeDraft>,
     selection_scope: Option<(Ticket, ReviewGeneration)>,
     activity_job: Option<TransferJobId>,
     reveal_job: Option<TransferJobId>,
@@ -529,7 +555,7 @@ impl FileOperationsCenterView {
         let mount = MountIdentity { generation: receipt.generation(), session_epoch: receipt.owner_identity() };
         let view = Self {
             presentation: Presentation::Attached, owner, receipt, host, native, mount, root, admission,
-            draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternative: None, selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
+            draft: Draft::default(), history: HistoryState::default(), selected: HashSet::new(), alternatives: HashMap::new(), selection_scope: None, activity_job: None, host_error: None, geometry_error: None,
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), reorder_pending: false, reveal_job: None,
             body_scroll: ScrollHandle::new(),
             result_pages: HashMap::new(), expanded_sources: HashSet::new(), jump: jump::Paint::default(),
@@ -571,6 +597,12 @@ impl FileOperationsCenterView {
         self.open() && self.receipt.is_current() && self.host.window_id() == id && self.popout() == popup
     }
     pub(super) fn replace_host(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        let retain_selection = self.draft.review.as_ref().is_some_and(|review|
+            self.selection_scope == Some((self.draft.ticket(self.mount), review.generation())));
+        for draft in self.alternatives.values_mut() {
+            if let Some(input) = draft.input.take() { draft.value = input.read(cx).value().to_string(); }
+            draft.changes = None;
+        }
         self.history.retire();
         let enqueuing = self.history.enqueuing.take();
         let discarding = self.history.discarding.take();
@@ -579,6 +611,12 @@ impl FileOperationsCenterView {
         self.native = native;
         self.receipt = self.owner.attach();
         self.mount = MountIdentity { generation: self.receipt.generation(), session_epoch: self.receipt.owner_identity() };
+        if retain_selection {
+            self.selection_scope = self.draft.review.as_ref().map(|review| (self.draft.ticket(self.mount), review.generation()));
+        } else {
+            self.selected.clear();
+            self.selection_scope = None;
+        }
         self.focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         self.watch_queue(cx);
@@ -790,6 +828,9 @@ impl FileOperationsCenterView {
         let Some((issued, request, cancel)) = self.draft.begin_review(self.mount) else {
             return;
         };
+        self.alternatives.clear();
+        self.selected.clear();
+        self.selection_scope = None;
         let task = cx.background_executor().spawn(async move {
             let review = review_draft(&request, &cancel);
             (request, review)
@@ -808,6 +849,33 @@ impl FileOperationsCenterView {
         cx.notify();
     }
 
+    fn alternative_input(&mut self, node: SourceNodeId, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let draft = self.alternatives.entry(node).or_default();
+        if let Some(input) = &draft.input { return input.clone(); }
+        let value = draft.value.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Alternative filename").character_limit(255).default_value(value));
+        let changes = cx.subscribe(&input, move |view, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) { return; }
+            if let Some(draft) = view.alternatives.get_mut(&node).filter(|draft| draft.input.as_ref() == Some(&input)) {
+                draft.value = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        draft.input = Some(input.clone());
+        draft.changes = Some(changes);
+        input
+    }
+
+    fn alternative_current(&self, ticket: Ticket, generation: ReviewGeneration, page: usize, index: usize,
+        node: SourceNodeId, input: &Entity<InputState>, cx: &App) -> bool {
+        self.draft_current(ticket, cx) && self.draft.pending.is_none() && self.draft.picker.is_none()
+            && self.draft.review_page == page
+            && !input.read(cx).has_active_composition()
+            && self.alternatives.get(&node).is_some_and(|draft| draft.input.as_ref() == Some(input))
+            && self.draft.review.as_ref().is_some_and(|review| review.generation() == generation
+                && review.rows().get(index).is_some_and(|row| row.source() == node && matches!(row.state(), ReviewState::Conflict(_))))
+    }
+
     fn review_choice(
         &mut self, ticket: Ticket, generation: ReviewGeneration,
         choice: impl FnOnce(&TransferReview, &ScanCancellation) -> Result<TransferReview, String> + Send + 'static,
@@ -815,6 +883,7 @@ impl FileOperationsCenterView {
     ) {
         if !self.draft_current(ticket, cx) || self.draft.pending.is_some() { return; }
         let Some(review) = self.draft.review.clone().filter(|r| r.generation() == generation) else { return; };
+        let source = review.source().clone();
         let Some(permit) = self.admission.admit() else { return; };
         let cancel = ScanCancellation::new();
         self.draft.pending = Some(cancel.clone());
@@ -827,7 +896,15 @@ impl FileOperationsCenterView {
                     && view.draft.pending.take().is_some()
                 {
                     match result {
-                        Ok(review) => { view.draft.review = Some(Arc::new(review)); view.selected.clear(); view.alternative = None; view.draft.notice = None; }
+                        Ok(review) => {
+                            let same_source = Arc::ptr_eq(&source, review.source());
+                            let eligible = review.rows().iter().filter(|row| matches!(row.state(), ReviewState::Conflict(_)))
+                                .map(|row| row.source()).collect();
+                            retain_compatible_alternatives(&mut view.alternatives, same_source, &eligible);
+                            retain_compatible_selection(&mut view.selected, same_source, &eligible);
+                            view.selection_scope = Some((ticket, review.generation()));
+                            view.draft.review = Some(Arc::new(review)); view.draft.notice = None;
+                        }
                         Err(error) => view.draft.notice = Some(error),
                     }
                     cx.notify();
@@ -1250,7 +1327,7 @@ impl Render for FileOperationsCenterView {
         let scope = self.draft.review.as_ref().map(|review| (ticket, review.generation()));
         if self.selection_scope != scope {
             self.selected.clear();
-            self.alternative = None;
+            if scope.is_none() { self.alternatives.clear(); }
             self.selection_scope = scope;
         }
         let publisher = self.prepare_jump(window, cx);
@@ -1361,7 +1438,7 @@ impl Render for FileOperationsCenterView {
         if let Some(message) = &self.draft.notice {
             body = body.child(Label::new(message.clone()).id("file-operations-notice"));
         }
-        if let Some(review) = &self.draft.review {
+        if let Some(review) = self.draft.review.clone() {
             let generation = review.generation();
             body = body.child(Label::new("Review"));
             body = body.child(Label::new("Replacing a file retains the original backup; generic Undo is unavailable."));
@@ -1443,26 +1520,24 @@ impl Render for FileOperationsCenterView {
                                 view.review_choice(ticket, generation, move |review, cancel| review.choose(generation, node, choice, cancel).map_err(|e| e.to_string()), cx);
                             })), cx));
                     }
-                    choices = choices.child(jump.button(!(busy || !matches!(row.state(), ReviewState::Conflict(_))), format!("keep-{index}"), "Keep both…", Button::new(format!("keep-{index}")).label("Keep both…").disabled(busy || !matches!(row.state(), ReviewState::Conflict(_)))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.draft_current(ticket, cx) && view.draft.pending.is_none()
-                                && view.draft.review.as_ref().is_some_and(|r| r.generation() == generation) {
-                                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Alternative filename"));
-                                view.alternative = Some((node, input));
-                                cx.notify();
-                            }
-                        })), cx));
                     body = body.child(choices);
-                    if let Some((_, input)) = self.alternative.as_ref().filter(|(id, _)| *id == node) {
-                        let input = input.clone();
-                        body = body.child(div().flex().flex_wrap().items_center().gap_2().child(jump.input(Input::new(&input).disabled(busy), format!("input/row/{node:?}"), "Alternative filename", input.focus_handle(cx), cx))
-                            .child(jump.button(!(busy), format!("confirm-keep-{index}"), "Use name", Button::new(format!("confirm-keep-{index}")).label("Use name").disabled(busy)
+                    if matches!(row.state(), ReviewState::Conflict(_)) {
+                        let input = self.alternative_input(node, window, cx);
+                        let name = input.read(cx).value();
+                        let leaf = alternative_leaf(name.as_ref());
+                        let enabled = !busy && !input.read(cx).has_active_composition() && leaf.is_some();
+                        let click_input = input.clone();
+                        body = body.child(div().flex().flex_wrap().items_center().gap_2()
+                            .child(div().w(px(280.)).max_w_full().min_w_0().child(jump.input(
+                                Input::new(&input).w_full().aria_label("Alternative filename").disabled(busy),
+                                format!("input/row/{node:?}"), "Alternative filename", input.focus_handle(cx), cx)))
+                            .child(jump.button(enabled, format!("keep-{index}"), "Keep both", Button::new(format!("keep-{index}")).label("Keep both").disabled(!enabled)
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    let name = input.read(cx).value();
-                                    match TransferLeaf::new(std::ffi::OsStr::new(name.as_ref())) {
-                                        Ok(leaf) => view.review_choice(ticket, generation, move |review, cancel|
-                                            review.choose(generation, node, ReviewChoice::KeepBoth(leaf), cancel).map_err(|e| e.to_string()), cx),
-                                        Err(error) => { view.draft.notice = Some(error.to_string()); cx.notify(); }
+                                    if !view.alternative_current(ticket, generation, page, index, node, &click_input, cx) { return; }
+                                    let name = click_input.read(cx).value();
+                                    if let Some(leaf) = matching_alternative_leaf(leaf.as_ref(), name.as_ref()) {
+                                        view.review_choice(ticket, generation, move |review, cancel|
+                                            review.choose(generation, node, ReviewChoice::KeepBoth(leaf), cancel).map_err(|e| e.to_string()), cx);
                                     }
                                 })), cx)));
                     }
@@ -2297,6 +2372,31 @@ fn build_frame(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alternative_drafts_follow_only_eligible_nodes_in_the_same_source() {
+        let mut drafts = std::collections::HashMap::from([(1, "one"), (2, "two"), (3, "three")]);
+        let mut selected = std::collections::HashSet::from([1, 2, 3]);
+        let eligible = std::collections::HashSet::from([2, 3, 4]);
+        super::retain_compatible_alternatives(&mut drafts, true, &eligible);
+        super::retain_compatible_selection(&mut selected, true, &eligible);
+        assert_eq!(drafts, std::collections::HashMap::from([(2, "two"), (3, "three")]));
+        assert_eq!(selected, std::collections::HashSet::from([2, 3]));
+        super::retain_compatible_alternatives(&mut drafts, false, &eligible);
+        super::retain_compatible_selection(&mut selected, false, &eligible);
+        assert!(drafts.is_empty());
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn alternative_dispatch_requires_the_exact_valid_painted_leaf() {
+        let leaf = super::alternative_leaf("copy.txt").unwrap();
+        assert!(super::matching_alternative_leaf(Some(&leaf), "copy.txt").is_some());
+        assert!(super::matching_alternative_leaf(Some(&leaf), "other.txt").is_none());
+        assert!(super::matching_alternative_leaf(Some(&leaf), "../copy.txt").is_none());
+        assert!(super::matching_alternative_leaf(None, "copy.txt").is_none());
+        assert!(super::alternative_leaf("").is_none());
+    }
+
     #[::core::prelude::v1::test]
     fn draft_enqueue_owns_settlement_across_retirement_and_rejects_competing_work() {
         use super::{ActionKind, Draft, Presentation};

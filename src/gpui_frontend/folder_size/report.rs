@@ -51,6 +51,12 @@ pub(super) struct ReportUi {
     pub(super) menu_serial: u64,
 }
 impl ReportUi { pub(super) fn reset_host(&mut self) { self.width = 0.0; self.tile_focus.clear(); self.menu = None; self.menu_serial = self.menu_serial.wrapping_add(1); self.details_scroll = gpui_kit::ScrollHandle::new(); } }
+impl ReportUi {
+    pub(super) fn reset_navigation(&mut self) {
+        if self.report.directory().is_some() { self.scroll.scroll_to(Default::default()); }
+        self.report.reset_navigation();
+    }
+}
 impl Default for ReportUi {
     fn default() -> Self { Self { report: FolderSizeReport::default(), mode: Mode::Table, width: 0.0,
         scroll: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Top, px(260.0)),
@@ -108,6 +114,10 @@ mod tests {
         assert_eq!(super::table_step(&rows, None, true), Some((0, 19)));
         assert_eq!(super::table_step(&rows, Some(45), false), Some((2, 12)));
         assert_eq!(super::table_step(&[], None, true), None);
+        assert_eq!(super::table_step_from(&rows, Some(19), Some(4), true), Some((2, 12)));
+        assert_eq!(super::table_step_from(&rows, Some(12), Some(4), false), Some((0, 19)));
+        assert_eq!(super::table_step_from(&rows, Some(19), Some(45), true), None);
+        assert_eq!(super::table_step_from(&rows, Some(19), None, true), Some((1, 4)));
     }
 
     use super::{issue_lines, report_receipt_current, retain_mounted_focus, Mode, ReportUi};
@@ -317,6 +327,20 @@ mod tests {
         ui.activate_row(next.generation(), child, true);
         assert_ne!(before_drill, ui.jump_scope());
         assert_eq!(ui.report.directory(), Some((next.generation(), child)));
+        let projection = ui.report.projection().unwrap().clone();
+        let sort = (ui.report.sort_column(), ui.report.sort_direction());
+        let filter = ui.report.filter();
+        let mode = ui.mode;
+        ui.reset_navigation();
+        ui.report.sync_visible_rows();
+        assert_eq!(ui.report.directory(), None);
+        assert_eq!(ui.report.directory_path(), None);
+        assert_eq!(ui.report.selected(), None);
+        assert_eq!((ui.report.sort_column(), ui.report.sort_direction()), sort);
+        assert_eq!(ui.report.filter(), filter);
+        assert_eq!(ui.mode, mode);
+        assert!(std::sync::Arc::ptr_eq(ui.report.projection().unwrap(), &projection));
+        assert_eq!(session.view().generation(), next.generation());
         session.close();
     }
 }
@@ -578,6 +602,28 @@ fn table_step(rows: &[usize], selected: Option<usize>, down: bool) -> Option<(us
     Some((position, rows[position]))
 }
 
+// A Jump-focused button may differ from the selected row. Navigate from the
+// focused row, and reject it if it is no longer in the current projection.
+fn table_step_from(rows: &[usize], selected: Option<usize>, focused: Option<usize>, down: bool) -> Option<(usize, usize)> {
+    if focused.is_some_and(|index| !rows.contains(&index)) { return None; }
+    table_step(rows, focused.or(selected), down)
+}
+
+impl FolderSizeView {
+    fn move_table_selection(&mut self, receipt: &Receipt, focused: Option<usize>, down: bool,
+        window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.picker || self.report_ui.menu.is_some() || !receipt.current(self, window, cx) { return false; }
+        let report = &mut self.report_ui.report;
+        let generation = receipt.key.generation();
+        let selected = report.selected().filter(|(g, _)| *g == generation).map(|(_, i)| i);
+        let Some((position, index)) = report.visible_rows()
+            .and_then(|rows| table_step_from(rows, selected, focused, down)) else { return false; };
+        if !report.select(generation, index) { return false; }
+        self.report_ui.scroll.scroll_to_reveal_item(position);
+        true
+    }
+}
+
 impl ReportUi {
     fn activate_row(&mut self, generation: u64, index: usize, double: bool) {
         if self.report.select(generation, index) && double && self.report.drill(generation, index).is_some() {
@@ -650,16 +696,8 @@ fn render_table(
                 _ => return,
             };
             if event.keystroke.modifiers != Modifiers::default() || window.default_prevented()
-                || !view.table_focus.is_focused(window) || view.report_ui.menu.is_some()
-                || view.picker || !keyboard.current(view, window, cx) { return; }
-            let report = &mut view.report_ui.report;
-            let generation = keyboard.key.generation();
-            let selected = report.selected().filter(|(g, _)| *g == generation).map(|(_, i)| i);
-            if let Some((position, index)) = report.visible_rows()
-                .and_then(|rows| table_step(rows, selected, down))
-                && report.select(generation, index)
-            {
-                view.report_ui.scroll.scroll_to_reveal_item(position);
+                || !view.table_focus.is_focused(window) { return; }
+            if view.move_table_selection(&keyboard, None, down, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
                 cx.notify();
@@ -688,6 +726,7 @@ fn render_table_row(
     let target = owner.clone(); let issued = receipt.clone();
     let menu_owner = owner.clone(); let menu_receipt = issued.clone();
     let right_owner = owner.clone(); let right_receipt = issued.clone();
+    let key_owner = owner.clone(); let key_receipt = issued.clone();
     let name = Button::new(SharedString::from(format!("folder-size-row-{index}"))).label(row.name().to_owned())
         .selected(selected == Some((issued.key.generation(), index)))
         .on_click(move |event, window, app| { let _ = target.update(app, |view, cx| {
@@ -706,6 +745,16 @@ fn render_table_row(
     let fallback = row.name().to_owned();
     let status = row_status(row);
     Some(div().id(SharedString::from(format!("folder-size-report-row-{index}"))).flex().items_center().gap_1().w_full().h(px(32.0))
+        .on_key_down(move |event: &KeyDownEvent, window, app| {
+            let down = match event.keystroke.key.as_str() { "up" => false, "down" => true, _ => return };
+            if event.keystroke.modifiers != Modifiers::default() || window.default_prevented() { return; }
+            let _ = key_owner.update(app, |view, cx| {
+                if view.move_table_selection(&key_receipt, Some(index), down, window, cx) {
+                    view.table_focus.focus(window, cx);
+                    window.prevent_default(); cx.stop_propagation(); cx.notify();
+                }
+            });
+        })
         .tooltip(move |_, cx| {
             let text = row_tooltip(&fallback, source.path_at(index).as_deref(), &status);
             cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(text)).into()

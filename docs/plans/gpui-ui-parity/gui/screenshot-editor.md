@@ -29,3 +29,5 @@ All stock Window, Desktop, and Region destinations consult the current Screensho
 ## Active-window Screenshot replay
 
 Stock opened Editor from the disposable active-window capture and verified Pen, Undo, Redo and explicit PNG Save. GPUI refused the covered window without writing output or history. Positive GPUI replay requires an unobstructed display. [Evidence](../VALIDATION_LOG.md#g18-p113-active-window-screenshot-obstruction)
+
+Numeric entry, bounds and first-gesture ownership have focused automated coverage. No screen capture was performed in this batch. [B01 replay](../VALIDATION_LOG.md#b01-pad-controls-and-file-review)

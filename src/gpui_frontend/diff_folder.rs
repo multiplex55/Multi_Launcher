@@ -2,6 +2,7 @@
 use super::*;
 use gpui_kit::ScrollStrategy;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::menu::ContextMenuExt;
 use multi_launcher::diff::file_ops::{
     self, CopyDirection, CopyPlan, DeleteMode, DeletePlan, ExecutionReport, ItemOutcome,
     OperationEvent, OperationHandle,
@@ -959,6 +960,22 @@ mod tests {
         assert_eq!(left.size.width, px(widths[0]));
         assert_eq!(right.left(), row.left() + px(widths[..4].iter().sum::<f32>() + 4.0 * 8.0));
         assert_eq!(right.size.width, px(widths[4]));
+
+        // The first click exposes alignment and exclusion actions. The next
+        // press at the same screen point must still hit the same path.
+        handle.update(&mut app, |view, _, cx| {
+            let id = view.current_view_id();
+            view.update_folder(id, |state, presentation| {
+                let first = &presentation.rows[0].path;
+                apply_selection(state, &presentation.rows, Some(first), SelectionGesture::Click);
+                assert!(state.selected_paths.contains(first));
+            });
+            cx.notify();
+        }).unwrap();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(visual.debug_bounds("diff-folder-table-viewport").unwrap(), viewport);
+        assert_eq!(visual.debug_bounds("diff-folder-left-path-0").unwrap(), left);
+        assert_eq!(visual.debug_bounds("diff-folder-right-path-0").unwrap(), right);
     }
 
     #[test]
@@ -1744,6 +1761,103 @@ impl DiffView {
     }
 }
 
+#[derive(Clone)]
+struct PathCell {
+    mount: MountIdentity,
+    id: u64,
+    generation: u64,
+    index: usize,
+    path: PathBuf,
+    directory: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathActivation { Toggle, Open }
+
+fn folder_surface_blocked(view: &DiffView, window: &Window) -> bool {
+    view.folder_transfer_blocked()
+        || view.folder_rules.is_some()
+        || view.text_rules.is_some()
+        || view.edit_inputs.is_some()
+        || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+}
+
+impl PathCell {
+    fn action(&self) -> PathActivation {
+        if self.directory { PathActivation::Toggle } else { PathActivation::Open }
+    }
+
+    fn activation(&self, click_count: usize) -> Option<PathActivation> {
+        (click_count == 2).then_some(self.action())
+    }
+
+    fn matches(&self, id: u64, generation: u64, rows: &[Row]) -> bool {
+        self.id == id && self.generation == generation
+            && rows.get(self.index).is_some_and(|row| row.path == self.path && row.directory == self.directory)
+    }
+
+    fn current(&self, view: &DiffView) -> bool {
+        view.mount == self.mount && !view.folder_rescan_pending()
+            && view.folders.get(&self.id).is_some_and(|p| {
+                self.matches(view.current_view_id(), p.generation, &p.rows)
+            })
+    }
+
+    fn press(&self, view: &mut DiffView, selection: Option<Modifiers>, activation: Option<PathActivation>,
+        window: &mut Window, cx: &mut Context<DiffView>) {
+        if folder_surface_blocked(view, window)
+            || !self.current(view) || !view.callback_current(self.mount, window, cx) {
+            return;
+        }
+        if let Some(modifiers) = selection {
+            let gesture = if modifiers.shift { SelectionGesture::Range }
+                else if modifiers.control || modifiers.platform { SelectionGesture::Toggle }
+                else { SelectionGesture::Click };
+            view.update_folder(self.id, |state, p| {
+                apply_selection(state, &p.rows, Some(&self.path), gesture);
+                p.table_focus.focus(window, cx);
+            });
+            cx.notify();
+        }
+        let Some(activation) = activation else { return };
+        if view.action_blocked(cx) { return; }
+        if activation == PathActivation::Toggle {
+            view.update_folder(self.id, |state, p| {
+                if !state.expanded_nodes.remove(&self.path) {
+                    state.expanded_nodes.insert(self.path.clone());
+                }
+                p.rows = project(state);
+            });
+            cx.notify();
+        } else {
+            view.open_folder_row(&self.path, cx);
+        }
+    }
+
+    fn button(&self, owner: WeakEntity<DiffView>, left: bool, label: String, selected: bool) -> AnyElement {
+        let index = self.index;
+        let (side, id) = if left { ("left", "diff-folder-entry") } else { ("right", "diff-folder-right-entry") };
+        let cell = self.clone();
+        let menu_cell = self.clone();
+        let menu_owner = owner.clone();
+        let button = Button::new((id, index)).label(label)
+            .w_full().min_w(px(0.0)).small().tab_stop(true).selected(selected)
+            .debug_selector(|| format!("diff-folder-{side}-path-{index}"))
+            .on_click(move |event, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    cell.press(view, Some(event.modifiers()), cell.activation(event.click_count()), window, cx);
+                });
+            });
+        div().id((if left { "diff-left-cell" } else { "diff-right-cell" }, index))
+            .min_w(px(0.)).when(left, |cell| cell.flex_1()).when(!left, |cell| cell.w_full())
+            .child(button)
+            .context_menu(move |menu, _, cx| {
+                organization::path_menu(menu, &menu_owner, &menu_cell, left, cx)
+            })
+            .into_any_element()
+    }
+}
+
 fn status_label(status: FolderStatus) -> &'static str {
     match status {
         FolderStatus::Identical => "Identical",
@@ -1797,32 +1911,12 @@ pub(super) fn render(
                     } else { "—".into() };
                     let expanded = state.expanded_nodes.contains(&path);
                     let selected = state.selected_paths.contains(&path);
-                    let select_owner = owner.downgrade();
-                    let right_owner = owner.downgrade();
                     let expand_owner = owner.downgrade();
-                    let selected_path = path.clone();
-                    let right_selected_path = path.clone();
-                    let action_path = path.clone();
                     let action_owner = owner.downgrade();
                     let directory = row.directory;
-                    let right_select = Button::new(("diff-folder-right-entry", index)).label(right_path)
-                        .w_full().min_w(px(0.0))
-                        .debug_selector(|| format!("diff-folder-right-path-{index}"))
-                        .small().tab_stop(true).selected(selected).on_click(move |event, window, app| {
-                            let modifiers = event.modifiers();
-                            let gesture = if modifiers.shift { SelectionGesture::Range }
-                                else if modifiers.control || modifiers.platform { SelectionGesture::Toggle }
-                                else { SelectionGesture::Click };
-                            let _ = right_owner.update(app, |view, cx| {
-                                if !view.callback_current(mount, window, cx)
-                                    || !view.folders.get(&id).is_some_and(|p| p.generation == generation) { return; }
-                                view.update_folder(id, |state, presentation| {
-                                    apply_selection(state, &presentation.rows, Some(&right_selected_path), gesture);
-                                    presentation.table_focus.focus(window, cx);
-                                });
-                                cx.notify();
-                            });
-                        });
+                    let cell = PathCell { mount, id, generation, index, path: path.clone(), directory };
+                    let left_select = cell.button(owner.downgrade(), true, label, selected);
+                    let right_select = cell.button(owner.downgrade(), false, right_path, selected);
                     let expansion = row.branch.then(|| {
                         Button::new(("diff-folder-expand", index))
                             .label(if expanded { "▾" } else { "▸" })
@@ -1850,18 +1944,7 @@ pub(super) fn render(
                         .label(if directory { "Toggle" } else { "Open" }).small().tab_stop(true)
                         .on_click(move |_, window, app| {
                             let _ = action_owner.update(app, |view, cx| {
-                                if !view.callback_current(mount, window, cx)
-                                    || !view.folders.get(&id).is_some_and(|p| p.generation == generation
-                                        && p.rows.iter().any(|r| r.path == action_path)) { return; }
-                                if directory {
-                                    view.update_folder(id, |state, presentation| {
-                                        if !state.expanded_nodes.remove(&action_path) {
-                                            state.expanded_nodes.insert(action_path.clone());
-                                        }
-                                        presentation.rows = project(state);
-                                    });
-                                    cx.notify();
-                                } else { view.open_folder_row(&action_path, cx); }
+                                cell.press(view, None, Some(cell.action()), window, cx);
                             });
                         });
                     let row_element = div()
@@ -1878,46 +1961,7 @@ pub(super) fn render(
                                     .items_center()
                                     .pl(px(row.depth.min(40) as f32 * 12.0))
                                     .children(expansion)
-                                    .child(
-                                        Button::new(("diff-folder-entry", index))
-                                            .label(label)
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .debug_selector(|| format!("diff-folder-left-path-{index}"))
-                                            .small()
-                                            .tab_stop(true)
-                                            .selected(selected)
-                                            .on_click(move |event, window, app| {
-                                                let modifiers = event.modifiers();
-                                                let gesture = if modifiers.shift {
-                                                    SelectionGesture::Range
-                                                } else if modifiers.control || modifiers.platform {
-                                                    SelectionGesture::Toggle
-                                                } else {
-                                                    SelectionGesture::Click
-                                                };
-                                                let _ = select_owner.update(app, |view, cx| {
-                                                    if !view.callback_current(mount, window, cx)
-                                                        || !view.folders.get(&id).is_some_and(|p| p.generation == generation)
-                                                    { return; }
-                                                    view.update_folder(
-                                                        id,
-                                                        |state, presentation| {
-                                                            apply_selection(
-                                                                state,
-                                                                &presentation.rows,
-                                                                Some(&selected_path),
-                                                                gesture,
-                                                            );
-                                                            presentation
-                                                                .table_focus
-                                                                .focus(window, cx);
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )))
+                                    .child(left_select)))
                             .child(table::cell(widths[1], Label::new(row.sizes[0].map_or_else(|| "—".into(), table::size))))
                             .child(table::cell(widths[2], Label::new(table::modified(row.modified[0]))))
                             .child(table::cell(widths[3], Label::new(status_label(row.status))))
@@ -1959,6 +2003,17 @@ pub(super) fn render(
     #[cfg(debug_assertions)]
     let table_viewport = table_viewport.debug_selector(|| "diff-folder-table-viewport".into());
     let table_viewport = table_viewport.overflow_x_scrollbar().child(table);
+    let (organization, review) = organization::render(view, presentation, state, id, cx);
+    let path_filter = render_path_filter(view, presentation, state, id, cx);
+    // Keep the same viewport throughout a double-click, including the last
+    // visible row. Selection changes only the contents of this fixed strip.
+    let footer = div().flex().items_center().gap_1().h(px(32.)).flex_shrink_0()
+        .child(div().flex_shrink_0()
+            .when(presentation.path_filter.is_some(), |filter| filter.w(px(240.)))
+            .child(path_filter))
+        .child(div().id("diff-folder-organization").flex_1().min_w(px(0.)).h_full()
+            .overflow_x_scrollbar()
+            .child(div().flex().h_full().items_center().child(organization)));
 
     div()
         .flex()
@@ -1978,7 +2033,8 @@ pub(super) fn render(
         .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
             if view.callback_current(mount, window, cx) { view.folder_selection_key(id, event, window, cx); }
         }))
-        .child(render_controls(view, presentation, state, id, cx))
+        .child(render_filters(state, presentation, id, view.mount, cx))
+        .child(render_actions(view, presentation, state, id, cx))
         .children(view.folder_operations.feedback.as_ref().map(|feedback| {
             Label::new(feedback.clone()).id("diff-folder-operation-feedback")
         }))
@@ -1993,28 +2049,8 @@ pub(super) fn render(
                 .track_focus(&presentation.table_focus)
                 .child(table_viewport),
         )
-        .into_any_element()
-}
-
-#[inline(never)]
-fn render_controls(
-    view: &DiffView,
-    presentation: &FolderPresentation,
-    state: &FolderCompareState,
-    id: u64,
-    cx: &Context<DiffView>,
-) -> AnyElement {
-    let filters = render_filters(state, presentation, id, view.mount, cx);
-    let path_filter = render_path_filter(view, presentation, state, id, cx);
-    let actions = render_actions(view, presentation, state, id, cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(filters)
-        .child(path_filter)
-        .child(actions)
-        .child(organization::render(view, presentation, state, id, cx))
+        .child(footer)
+        .children(review)
         .into_any_element()
 }
 
@@ -2150,7 +2186,7 @@ fn render_actions(
         .flex_wrap()
         .gap_1()
         .child(render_difference_navigation(id, mount, cx))
-        .child(render_operation_actions(view, state, id, cx))
+        .child(render_operation_actions(view, state, id, generation, cx))
         .child(open_file)
         .child(
             Button::new("diff-folder-rules")
@@ -2193,43 +2229,47 @@ fn render_actions(
         .into_any_element()
 }
 
+const FOLDER_ACTIONS: [(&str, OperationKind, bool); 4] = [
+    ("Copy to left", OperationKind::CopyLeft, false),
+    ("Copy to right", OperationKind::CopyRight, true),
+    ("Delete left", OperationKind::DeleteLeft, true),
+    ("Delete right", OperationKind::DeleteRight, false),
+];
+
+fn operation_available(state: &FolderCompareState, left: bool) -> bool {
+    state.model.entries.values().any(|entry| {
+        state.selected_paths.contains(&entry.relative_path)
+            && if left { entry.left.is_some() } else { entry.right.is_some() }
+    })
+}
+
 fn render_operation_actions(
     view: &DiffView,
     state: &FolderCompareState,
     id: u64,
+    generation: u64,
     cx: &Context<DiffView>,
 ) -> AnyElement {
     let mount = view.mount;
+    let target = std::rc::Rc::new(organization::Target::capture(id, state, generation));
     let busy = view.running.get()
         || MUTATION_ACTIVE.load(Ordering::Acquire)
         || view.folder_rescan_pending()
         || view.folder_operations.planning.is_some();
     let aligned = organization::blocks_operation(state);
-    let actions = [
-        ("Copy to left", OperationKind::CopyLeft, false),
-        ("Copy to right", OperationKind::CopyRight, true),
-        ("Delete left", OperationKind::DeleteLeft, true),
-        ("Delete right", OperationKind::DeleteRight, false),
-    ];
-    let buttons = actions
+    let buttons = FOLDER_ACTIONS
         .into_iter()
         .enumerate()
         .map(|(index, (label, kind, left))| {
-            let available = state.model.entries.values().any(|entry| {
-                state.selected_paths.contains(&entry.relative_path)
-                    && if left {
-                        entry.left.is_some()
-                    } else {
-                        entry.right.is_some()
-                    }
-            });
+            let available = operation_available(state, left);
+            let target = target.clone();
             Button::new(("diff-folder-operation", index))
                 .label(label)
                 .small()
                 .tab_stop(true)
                 .disabled(busy || aligned || !available)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if view.callback_current(mount, window, cx) { view.preview_folder_operation(id, kind, window, cx); }
+                    view.preview_toolbar_selection(mount, target.clone(), kind, window, cx);
                 }))
         });
     div()
@@ -2237,7 +2277,6 @@ fn render_operation_actions(
         .flex_wrap()
         .gap_1()
         .children(buttons)
-        .children(aligned.then(|| Label::new("Remove intersecting alignment overrides before copying or deleting these paths.")))
         .into_any_element()
 }
 

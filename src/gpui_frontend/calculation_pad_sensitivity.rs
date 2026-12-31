@@ -63,6 +63,21 @@ fn change_definition(session: &mut CalculationPadSession, settings: Option<Sensi
     session.set_view_metadata(view).map_err(str::to_owned)
 }
 const STALE: &str = "The Pad changed. Review the current sensitivity settings.";
+const RESULT_ROW_HEIGHT: f32 = 26.;
+const RESULT_VISIBLE_ROWS: usize = 10;
+
+fn sensitivity_result_rows<R: IntoElement>(
+    count: usize,
+    render: impl Fn(std::ops::Range<usize>, &mut Window, &mut App) -> Vec<R> + 'static,
+) -> impl IntoElement {
+    // The surrounding panel scrolls vertically. Keep the list's own viewport
+    // from collapsing when its controls consume the available height.
+    gpui_kit::uniform_list("sensitivity-rows", count, render)
+        .w_full()
+        .h(px(RESULT_ROW_HEIGHT * count.min(RESULT_VISIBLE_ROWS) as f32))
+        .flex_shrink_0()
+}
+
 #[derive(Clone)]
 struct Runtime {
     identity: Option<Identity>,
@@ -108,6 +123,59 @@ impl Runtime {
             table: session.and_then(|s| s.sensitivity_table()),
         }
     }
+}
+
+fn table_basis_current(
+    basis: &SensitivityBasis,
+    settings: Option<&SensitivitySettings>,
+    draft: Option<&SensitivitySettings>,
+    active: Option<&SensitivityBasis>,
+    status: &SensitivityStatus,
+) -> bool {
+    *status == SensitivityStatus::Ready
+        && active == Some(basis)
+        && settings == draft
+        && settings.is_some_and(|settings| {
+            settings.input_name == basis.input_name && settings.definition == basis.definition
+        })
+}
+
+fn matches_published_settings(
+    identity: Option<Identity>,
+    settings: Option<&SensitivitySettings>,
+    published: Option<&(Identity, SensitivitySettings)>,
+) -> bool {
+    published.is_some_and(|(expected_identity, expected_settings)| {
+        identity == Some(*expected_identity) && settings == Some(expected_settings)
+    })
+}
+
+fn latest_settings<'a>(
+    identity: Option<Identity>,
+    observed: Option<&'a SensitivitySettings>,
+    published: Option<&'a (Identity, SensitivitySettings)>,
+) -> Option<&'a SensitivitySettings> {
+    published
+        .filter(|(published_identity, _)| Some(*published_identity) == identity)
+        .map(|(_, settings)| settings)
+        .or(observed)
+}
+
+// A root listener already owns the parent entity. Close the child after that
+// lease ends because child cleanup can read the parent again.
+pub(super) fn defer_pad_companion_close<Parent: 'static, Child: 'static>(
+    cx: &mut Context<Parent>,
+    child: Entity<Child>,
+    current: impl Fn(&Parent, &App) -> bool + 'static,
+    close: impl FnOnce(&mut Child, &mut Context<Child>) + 'static,
+) {
+    let parent = cx.weak_entity();
+    cx.defer(move |app| {
+        let Some(parent) = parent.upgrade() else { return; };
+        if current(parent.read(app), app) {
+            child.update(app, close);
+        }
+    });
 }
 impl CalculationPadView {
     pub(super) fn open_sensitivity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,7 +287,9 @@ pub(in crate::gpui_frontend) struct SensitivityView {
     scroll: ScrollHandle,
     runtime: Runtime,
     inputs: Vec<Entity<InputState>>,
+    _input_observers: Vec<Subscription>,
     draft_identity: Option<Identity>,
+    published_settings: Option<(Identity, SensitivitySettings)>,
     step_mode: bool,
     selected_input: Option<(LineId, String)>,
     input_chooser: bool,
@@ -245,7 +315,15 @@ impl SensitivityView {
             if view.runtime.identity != runtime.identity
                 || view.runtime.settings != runtime.settings
             {
-                view.draft_identity = None;
+                let own = matches_published_settings(
+                    runtime.identity, runtime.settings.as_ref(), view.published_settings.as_ref(),
+                );
+                if !own { view.draft_identity = None; }
+                view.published_settings = None;
+            } else if matches_published_settings(
+                runtime.identity, runtime.settings.as_ref(), view.published_settings.as_ref(),
+            ) {
+                view.published_settings = None;
             }
             view.runtime = runtime;
             view.revision = view.revision.wrapping_add(1);
@@ -254,6 +332,7 @@ impl SensitivityView {
         let inputs: Vec<_> = (0..11)
             .map(|_| cx.new(|cx| InputState::new(window, cx)))
             .collect();
+        let input_observers = Self::observe_inputs(&inputs, cx);
         let owner = utility_mount::MountOwner::default();
         let focus = cx.focus_handle();
         Self {
@@ -276,7 +355,9 @@ impl SensitivityView {
             scroll: ScrollHandle::new(),
             runtime,
             inputs,
+            _input_observers: input_observers,
             draft_identity: None,
+            published_settings: None,
             step_mode: false,
             selected_input: None,
             input_chooser: false,
@@ -369,6 +450,7 @@ impl SensitivityView {
                 })
             })
             .collect();
+        self._input_observers = Self::observe_inputs(&self.inputs, cx);
         self.mount = self.owner.attach();
         self.jump.rebind(&self.focus, &self.inputs, window, cx);
         self.host = window.window_handle();
@@ -405,6 +487,7 @@ impl SensitivityView {
         });
     }
     fn close(&mut self, cx: &mut Context<Self>) {
+        self.publish_draft(cx);
         self.retire_geometry(cx);
         self.cancel_pending(cx);
         let popup = self.popup();
@@ -715,6 +798,71 @@ impl SensitivityView {
 }
 
 impl SensitivityView {
+    fn observe_inputs(inputs: &[Entity<InputState>], cx: &mut Context<Self>) -> Vec<Subscription> {
+        inputs.iter().map(|input| cx.subscribe(input, |view, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.revision = view.revision.wrapping_add(1);
+                cx.notify();
+                view.queue_publish(cx);
+            }
+        })).collect()
+    }
+
+    fn queue_publish(&self, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let mount = self.mount.clone();
+        cx.defer(move |app| {
+            let _ = view.update(app, |view, cx| {
+                if view.open && mount.is_current() && view.mount.matches(&mount) {
+                    view.publish_draft(cx);
+                }
+            });
+        });
+    }
+
+    fn publish_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(identity) = self.runtime.identity else { return; };
+        if !self.open || self.draft_identity != Some(identity) || self.runtime.settings.is_none() {
+            return;
+        }
+        let Ok(settings) = self.draft(cx) else { return; };
+        if self.latest_settings() == Some(&settings) {
+            return;
+        }
+        let published = settings.clone();
+        let result = self.with_session(cx, |session| {
+            change_definition(session, Some(settings))
+        });
+        match result {
+            Ok(()) => {
+                // Keep the input entities and caret when our update is observed.
+                self.published_settings = Some((identity, published));
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn latest_settings(&self) -> Option<&SensitivitySettings> {
+        latest_settings(
+            self.runtime.identity,
+            self.runtime.settings.as_ref(),
+            self.published_settings.as_ref(),
+        )
+    }
+
+    fn current_table(&self, cx: &App) -> Option<&Arc<SensitivityTable>> {
+        let draft = self.draft(cx).ok()?;
+        self.runtime.table.as_ref().filter(|table| {
+            table_basis_current(
+                &table.basis,
+                self.runtime.settings.as_ref(),
+                Some(&draft),
+                self.runtime.active.as_ref(),
+                &self.runtime.status,
+            )
+        })
+    }
+
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft_identity == self.runtime.identity {
             return;
@@ -765,11 +913,9 @@ impl SensitivityView {
         let sampling = if self.step_mode {
             Sampling::Step(value(2))
         } else {
-            Sampling::Count(
-                value(2)
-                    .parse::<usize>()
-                    .map_err(|_| "Enter a sample count between 1 and 1000.")?,
-            )
+            let count = value(2).parse::<usize>().ok().filter(|count| (1..=1000).contains(count))
+                .ok_or("Enter a sample count between 1 and 1000.")?;
+            Sampling::Count(count)
         };
         let outputs: Vec<String> = (3..11)
             .filter_map(|i| {
@@ -781,8 +927,7 @@ impl SensitivityView {
                 }
             })
             .collect();
-        if outputs.is_empty()
-            || outputs.iter().any(|name| {
+        if outputs.iter().any(|name| {
                 calculation_pad::watch_name(&format!("{{{name}}}")).as_ref() != Some(name)
             })
             || outputs
@@ -790,14 +935,22 @@ impl SensitivityView {
                 .enumerate()
                 .any(|(i, name)| outputs[..i].contains(name))
         {
-            return Err("Choose one to eight distinct valid output names.".into());
+            return Err("Choose at most eight distinct valid output names.".into());
+        }
+        let start = value(0);
+        let end = value(1);
+        let valid_text = |text: &str| text.len() <= 256 && !text.chars().any(char::is_control);
+        if !valid_text(&start) || !valid_text(&end)
+            || matches!(&sampling, Sampling::Step(step) if !valid_text(step))
+        {
+            return Err("Sensitivity values must be at most 256 bytes without control characters.".into());
         }
         Ok(SensitivitySettings {
             input_name: input.name.clone(),
             definition: SensitivityDefinition {
                 input: *id,
-                start: value(0),
-                end: value(1),
+                start,
+                end,
                 sampling,
                 outputs,
             },
@@ -814,6 +967,7 @@ impl SensitivityView {
             return;
         }
         self.error = None;
+        let publish = matches!(&action, Action::PickInput(..) | Action::PickWatch(_) | Action::Mode(_));
         match action {
             Action::Close => {
                 self.close(cx);
@@ -875,6 +1029,7 @@ impl SensitivityView {
                 Err(e) => self.error = Some(e),
                 Ok(settings) => {
                     let generate = matches!(action, Action::Generate);
+                    let changed = self.latest_settings() != Some(&settings);
                     let result = self.with_session(cx, |s| {
                         let mut view = s.view_metadata().cloned().ok_or("No document is open.")?;
                         if view.sensitivity.as_ref() != Some(&settings) {
@@ -883,12 +1038,18 @@ impl SensitivityView {
                             s.sensitivity_definition_changed(&settings.definition);
                         }
                         if generate {
-                            s.request_sensitivity(settings.definition.clone())?;
+                            return Ok(s.request_sensitivity(settings.definition.clone()).map(|_| ()));
                         }
-                        Ok(())
+                        Ok(Ok(()))
                     });
-                    if let Err(e) = result {
-                        self.error = Some(e);
+                    match result {
+                        Ok(generation) => {
+                            if changed && let Some(identity) = self.runtime.identity {
+                                self.published_settings = Some((identity, settings));
+                            }
+                            if let Err(e) = generation { self.error = Some(e); }
+                        }
+                        Err(e) => self.error = Some(e),
                     }
                 }
             },
@@ -899,7 +1060,7 @@ impl SensitivityView {
                 });
             }
             Action::Copy(basis, format) => {
-                if self.draft(cx).ok().as_ref() != self.runtime.settings.as_ref() {
+                if !self.current_table(cx).is_some_and(|table| table.basis == basis) {
                     self.error = Some(STALE.into());
                 } else {
                     let result = self.with_session(cx, |s| {
@@ -916,6 +1077,7 @@ impl SensitivityView {
                 }
             }
         }
+        if publish { self.queue_publish(cx); }
         self.revision = self.revision.wrapping_add(1);
         cx.notify();
     }
@@ -930,6 +1092,7 @@ impl SensitivityView {
             return Err(STALE.into());
         }
         let expected = self.runtime.clone();
+        let published = self.published_settings.clone();
         pad.update(cx, |pad, cx| {
             let current = Runtime::read(pad);
             if current.identity.is_none()
@@ -939,7 +1102,8 @@ impl SensitivityView {
                     .host
                     .as_ref()
                     .is_some_and(|host| host.matches_view(pad))
-                || current.settings != expected.settings
+                || (current.settings != expected.settings
+                    && !matches_published_settings(current.identity, current.settings.as_ref(), published.as_ref()))
                 || pad.admission.is_fenced()
                 || pad.transition_pending
             {
@@ -983,10 +1147,110 @@ fn checked_export(
 mod tests {
     use super::{
         CalculationPadSession, Sampling, SensitivityDefinition, SensitivitySettings,
-        SensitivityStatus, TableExport, calculation_pad, checked_export, resolve_input,
+        SensitivityStatus, TableExport, WeakEntity, calculation_pad, checked_export,
+        defer_pad_companion_close, latest_settings, matches_published_settings, resolve_input, table_basis_current,
     };
     use multi_launcher::platform::app_data::AppDataRoot;
     use std::{sync::mpsc, time::Duration};
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn sensitivity_result_rows_do_not_collapse_under_panel_controls() {
+        use super::*;
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(320.)).h(px(160.)).flex().flex_col()
+                    .child(div().h(px(120.)).flex_shrink_0())
+                    .child(sensitivity_result_rows(5, |range, _, _| {
+                        range.map(|i| div().h(px(RESULT_ROW_HEIGHT))
+                            .debug_selector(move || format!("sensitivity-test-row-{i}"))
+                            .child(format!("Row {i}"))).collect::<Vec<_>>()
+                    }))
+            }
+        }
+        let app = gpui_test::TestAppContext::single();
+        app.update(gpui_kit::init);
+        let (handle, _) = app.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+            cx.new(|_| Fixture)
+        }).unwrap());
+        let mut visual = gpui_test::VisualTestContext::from_window(handle, &app);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let first = visual.debug_bounds("sensitivity-test-row-0").expect("first result row");
+        let last = visual.debug_bounds("sensitivity-test-row-4").expect("last result row");
+        assert_eq!(first.size.height, px(super::RESULT_ROW_HEIGHT));
+        assert_eq!(last.bottom() - first.top(), px(5. * super::RESULT_ROW_HEIGHT));
+    }
+
+    #[test]
+    fn sensitivity_live_edit_preserves_own_draft_and_retires_previous_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("x = 1\ny = x * 2").unwrap();
+        let mut settings = SensitivitySettings {
+            input_name: "x".into(),
+            definition: SensitivityDefinition {
+                input: session.line_id(0).unwrap(), start: "1".into(), end: "3".into(),
+                sampling: Sampling::Count(3), outputs: vec!["y".into()],
+            },
+        };
+        let mut view = session.view_metadata().unwrap().clone();
+        view.watches = vec!["y".into()];
+        session.set_view_metadata(view).unwrap();
+        super::change_definition(&mut session, Some(settings.clone())).unwrap();
+        let basis = session.request_sensitivity(settings.definition.clone()).unwrap();
+        settings.definition.end = "4".into();
+        super::change_definition(&mut session, Some(settings.clone())).unwrap();
+        let identity = session.current_id().zip(session.document_incarnation()).unwrap();
+        let published = (identity, settings.clone());
+        let saved = session.view_metadata().unwrap();
+        assert_eq!(saved.sensitivity.as_ref(), Some(&settings));
+        assert_eq!(saved.watches, vec!["y"]);
+        assert!(session.active_sensitivity_basis().is_none());
+        assert!(checked_export(&session, &basis, TableExport::Csv, |_| panic!("stale export")).is_err());
+        assert!(matches_published_settings(Some(identity), saved.sensitivity.as_ref(), Some(&published)));
+        let mut external = settings.clone();
+        external.definition.end = "5".into();
+        // A rapid edit back to the observed value must still supersede an
+        // earlier publication whose observer has not run yet.
+        assert_eq!(latest_settings(Some(identity), Some(&external), Some(&published)), Some(&settings));
+        assert_eq!(latest_settings(None, Some(&external), Some(&published)), Some(&external));
+        assert!(!matches_published_settings(Some(identity), Some(&external), Some(&published)));
+        assert!(!matches_published_settings(None, Some(&settings), Some(&published)));
+        assert!(!matches_published_settings(Some(identity), None, Some(&published)));
+    }
+
+    #[test]
+    fn deferred_companion_close_releases_parent_and_rejects_stale_generation() {
+        use gpui_kit::AppContext;
+        struct Parent { generation: u64 }
+        struct Child { parent: WeakEntity<Parent>, closed: bool }
+        let app = gpui_test::TestAppContext::single();
+        let (parent, child) = app.update(|cx| {
+            let parent = cx.new(|_| Parent { generation: 1 });
+            let child = cx.new(|_| Child { parent: parent.downgrade(), closed: false });
+            (parent, child)
+        });
+        app.update(|cx| {
+            parent.update(cx, |parent, cx| {
+                defer_pad_companion_close(cx, child.clone(), |parent, _| parent.generation == 1,
+                    |child, _| child.closed = true);
+                parent.generation = 2;
+            });
+        });
+        app.update(|cx| assert!(!child.read(cx).closed));
+        app.update(|cx| {
+            parent.update(cx, |_, cx| {
+                defer_pad_companion_close(cx, child.clone(), |parent, _| parent.generation == 2,
+                    |child, cx| {
+                        assert_eq!(child.parent.upgrade().unwrap().read(cx).generation, 2);
+                        child.closed = true;
+                    });
+            });
+        });
+        app.update(|cx| assert!(child.read(cx).closed));
+    }
 
     #[::core::prelude::v1::test]
     fn definition_lifecycle_preserves_metadata_and_retires_old_work() {
@@ -1071,6 +1335,41 @@ mod tests {
     }
 
     #[test]
+    fn sensitivity_table_visibility_requires_matching_draft_and_active_basis() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("x = 1\ny = x * 2").unwrap();
+        let settings = SensitivitySettings {
+            input_name: "x".into(),
+            definition: SensitivityDefinition {
+                input: session.line_id(0).unwrap(), start: "1".into(), end: "3".into(),
+                sampling: Sampling::Count(3), outputs: vec!["y".into()],
+            },
+        };
+        let mut view = session.view_metadata().unwrap().clone();
+        view.sensitivity = Some(settings.clone());
+        session.set_view_metadata(view).unwrap();
+        let basis = session.request_sensitivity(settings.definition.clone()).unwrap();
+        let ready = SensitivityStatus::Ready;
+        assert!(table_basis_current(&basis, Some(&settings), Some(&settings), Some(&basis), &ready));
+        let mut changed = settings.clone();
+        changed.definition.end = "4".into();
+        assert!(!table_basis_current(&basis, Some(&settings), Some(&changed), Some(&basis), &ready));
+        assert!(!table_basis_current(&basis, Some(&changed), Some(&changed), Some(&basis), &ready));
+        assert!(!table_basis_current(&basis, None, None, Some(&basis), &ready));
+        assert!(!table_basis_current(&basis, Some(&settings), None, Some(&basis), &ready));
+        let mut newer = basis.clone();
+        newer.generation += 1;
+        assert!(!table_basis_current(&basis, Some(&settings), Some(&settings), Some(&newer), &ready));
+        for status in [SensitivityStatus::Pending { completed: 1, total: 3 },
+            SensitivityStatus::Outdated, SensitivityStatus::Canceled, SensitivityStatus::Idle,
+            SensitivityStatus::Failed("failed".into())] {
+            assert!(!table_basis_current(&basis, Some(&settings), Some(&settings), Some(&basis), &status));
+        }
+    }
+
+    #[test]
     fn retained_generate_copy_and_stale_guards_in_manual_mode() {
         let directory = tempfile::tempdir().unwrap();
         let root =
@@ -1113,6 +1412,10 @@ mod tests {
                 break;
             }
         }
+        let table = session.sensitivity_table().expect("completed table");
+        let saved = session.view_metadata().unwrap().sensitivity.as_ref().unwrap();
+        assert!(table_basis_current(&table.basis, Some(saved), Some(saved),
+            session.active_sensitivity_basis().as_ref(), &session.sensitivity_status()));
         let mut writes = Vec::new();
         assert!(
             checked_export(&session, &canceled, TableExport::Csv, |s| {
@@ -1160,17 +1463,18 @@ impl Render for SensitivityView {
             revision: self.revision,
         };
         let publisher = self.begin_jump(&ticket, window, cx);
+        let compact = |element: AnyElement| div().flex().self_start().child(element).into_any_element();
         let button = |id: &'static str, label: String, action: Action| {
             let ticket = ticket.clone();
-            let enabled = self.jump_enabled(&action, cx);
+            let enabled = self.pending.is_none() && self.jump_enabled(&action, cx);
             let button = Button::new(id)
                 .small()
                 .label(label.clone())
-                .disabled(self.pending.is_some())
+                .disabled(!enabled)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(action.clone(), &ticket, window, cx)
                 }));
-            self.jump.button(button, id, &label, enabled, cx)
+            compact(self.jump.button(button, id, &label, enabled, cx))
         };
         let mut body = div()
             .id("sensitivity-body")
@@ -1255,12 +1559,12 @@ impl Render for SensitivityView {
                 let id = *id;
                 let name = input.name.clone();
                 body = body.child(
-                    self.jump.button(Button::new(("sensitivity-input-choice", id.get()))
+                    compact(self.jump.button(Button::new(("sensitivity-input-choice", id.get()))
                         .small()
                         .label(format!("{} · line {}", name, input.line + 1))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.apply(Action::PickInput(id, name.clone()), &ticket, window, cx);
-                        })), &format!("input/{}", id.get()), &input.name, true, cx),
+                        })), &format!("input/{}", id.get()), &input.name, true, cx)),
                 );
             }
         }
@@ -1303,12 +1607,12 @@ impl Render for SensitivityView {
                 let name = name.clone();
                 let action_name = name.clone();
                 body = body.child(
-                    self.jump.button(Button::new(("sensitivity-watch-choice", index))
+                    compact(self.jump.button(Button::new(("sensitivity-watch-choice", index))
                         .small()
                         .label(name)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.apply(Action::PickWatch(action_name.clone()), &ticket, window, cx);
-                        })), &format!("watch/{index}"), &self.runtime.watches[index], true, cx),
+                        })), &format!("watch/{index}"), &self.runtime.watches[index], true, cx)),
                 );
             }
         }
@@ -1365,52 +1669,41 @@ impl Render for SensitivityView {
         if let Some(e) = &self.error {
             body = body.child(Label::new(e.clone()).id("sensitivity-error"));
         }
-        if let Some(table) = &self.runtime.table {
-            let basis = table.basis.clone();
-            body = body.child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(button(
-                        "sensitivity-copy-table",
-                        "Copy table".into(),
-                        Action::Copy(basis.clone(), TableExport::Table),
-                    ))
-                    .child(button(
-                        "sensitivity-copy-csv",
-                        "Copy CSV".into(),
-                        Action::Copy(basis.clone(), TableExport::Csv),
-                    ))
-                    .child(button(
-                        "sensitivity-copy-markdown",
-                        "Copy Markdown".into(),
-                        Action::Copy(basis, TableExport::Markdown),
-                    )),
-            );
-            let table = table.clone();
+        let current = self.current_table(cx).cloned();
+        let mut exports = div().flex().gap_1();
+        for (id, label, format) in [
+            ("sensitivity-copy-table", "Copy table", TableExport::Table),
+            ("sensitivity-copy-csv", "Copy CSV", TableExport::Csv),
+            ("sensitivity-copy-markdown", "Copy Markdown", TableExport::Markdown),
+        ] {
+            exports = if let Some(table) = &current {
+                exports.child(button(id, label.into(), Action::Copy(table.basis.clone(), format)))
+            } else {
+                exports.child(Button::new(id).small().label(label).disabled(true))
+            };
+        }
+        body = body.child(exports);
+        if let Some(table) = current {
+            let row_count = table.rows.len();
             body = body.child(
                 Label::new(calculation_pad::table_header(&table).join(" | "))
                     .id("sensitivity-table-header"),
             );
             body = body.child(
-                gpui_kit::uniform_list("sensitivity-rows", table.rows.len(), move |range, _, _| {
+                sensitivity_result_rows(row_count, move |range, _, _| {
                     range
                         .map(|i| {
-                            div().h(px(26.)).child(
+                            div().h(px(RESULT_ROW_HEIGHT)).w_full().flex_shrink_0().child(
                                 Label::new(calculation_pad::table_row(&table.rows[i]).join(" | "))
                                     .id(("sensitivity-table-row", i)),
                             )
                         })
                         .collect::<Vec<_>>()
-                })
-                .w_full()
-                .h(px(26.
-                    * self
-                        .runtime
-                        .table
-                        .as_ref()
-                        .map_or(0, |t| t.rows.len().min(10)) as f32)),
+                }),
             );
+        } else {
+            body = body.child(Label::new("Copy is available for a current completed table.")
+                .id("sensitivity-no-current-table"));
         }
         body.children(publisher)
     }
@@ -1529,6 +1822,16 @@ impl RootWindow {
     }
 }
 impl RootWindow {
+    fn close_attached_sensitivity(&mut self, mount: MountIdentity, cx: &mut Context<Self>) {
+        if self.sensitivity_mount(cx) != Some(mount) { return; }
+        let Some(view) = self.sensitivity_explorer.clone() else { return; };
+        let expected = view.clone();
+        defer_pad_companion_close(cx, view, move |state, app| {
+            state.sensitivity_explorer.as_ref() == Some(&expected)
+                && state.sensitivity_mount(app) == Some(mount)
+        }, |view, cx| view.close(cx));
+    }
+
     pub(in crate::gpui_frontend) fn sensitivity_can_resize(&self, cx: &App) -> bool {
         self.sensitivity_explorer.clone().is_some_and(|view| {
             let state = view.read(cx);
@@ -1660,13 +1963,7 @@ impl RootWindow {
                     .px_0()
                     .tab_stop(false)
                     .on_click(cx.listener(move |root, _, _, cx| {
-                        if root.sensitivity_mount(cx) == Some(mount)
-                            && let Some(view) = root.sensitivity_explorer.clone()
-                        {
-                            view.update(cx, |view, cx| view.close(cx));
-                            root.floating_workspace.unmount(key);
-                            cx.notify();
-                        }
+                        root.close_attached_sensitivity(mount, cx);
                     })),
             );
         let mut content = div()
@@ -1735,9 +2032,8 @@ impl RootWindow {
                         && !event.is_held
                         && root.sensitivity_mount(cx) == Some(mount)
                         && root.sensitivity_own_focus(window, cx)
-                        && let Some(view) = root.sensitivity_explorer.clone()
                     {
-                        view.update(cx, |view, cx| view.close(cx));
+                        root.close_attached_sensitivity(mount, cx);
                         cx.stop_propagation();
                     }
                 }))

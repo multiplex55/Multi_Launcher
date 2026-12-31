@@ -410,6 +410,10 @@ fn back_key(key: &str, modifiers: Modifiers, held: bool) -> bool {
     !held && key == "left" && modifiers == (Modifiers { alt: true, ..Default::default() })
 }
 
+fn compare_paths_key(key: &str, modifiers: Modifiers, held: bool) -> bool {
+    !held && key == "o" && modifiers == (Modifiers { control: true, ..Default::default() })
+}
+
 fn text_navigation_key(key: &str, modifiers: Modifiers) -> Option<NavigationDirection> {
     if modifiers != Modifiers::default() {
         return None;
@@ -1129,6 +1133,16 @@ mod tests {
                 .effective_status,
             FolderStatus::Identical
         );
+    }
+
+    #[test]
+    fn diff_compare_paths_requires_fresh_ctrl_o() {
+        let ctrl = super::Modifiers { control: true, ..Default::default() };
+        assert!(super::compare_paths_key("o", ctrl, false));
+        assert!(!super::compare_paths_key("o", ctrl, true));
+        assert!(!super::compare_paths_key("o", Default::default(), false));
+        assert!(!super::compare_paths_key("o", super::Modifiers { shift: true, ..ctrl }, false));
+        assert!(!super::compare_paths_key("f", ctrl, false));
     }
 
     #[test]
@@ -2652,6 +2666,18 @@ impl Render for DiffView {
             .key_context("DiffPane")
             .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if view.folder_transfer_blocked() || view.text_rules.is_some() || view.edit_inputs.is_some() { return; }
+                if compare_paths_key(&event.keystroke.key, event.keystroke.modifiers, event.is_held)
+                    && !window.default_prevented()
+                    && view.folder_rules.is_none()
+                    && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                    && view.focus.contains_focused(window, cx)
+                    && !view.close_blocked(cx)
+                    && view.callback_current(mount, window, cx)
+                {
+                    view.compare_files(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.handle_text_edit_key(mount, event, window, cx) {
                     cx.stop_propagation();
                     return;

@@ -37,3 +37,5 @@ The Scan, Refresh and Cancel controls now have matched staged, completed and act
 ### Scan details
 
 The current publication supplies expandable, bounded scan issue details and entry/issue counts. Path-bearing issues use the stock path and message, while pathless issues show the kind. Retired publications cannot supply details. Native and visual verification remains pending. [Validation](../VALIDATION_LOG.md#folder-size-scan-details-and-mkmacro-window-state)
+
+The paired SizeProof replay retained the report, sort, filter and subfolder preference across close and direct reopen. Refresh returned 25 bytes at the top level. [B01 replay](../VALIDATION_LOG.md#b01-pad-controls-and-file-review)
