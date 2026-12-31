@@ -65,6 +65,23 @@ mod image_action_tests {
         }
     }
 
+    #[::core::prelude::v1::test]
+    fn image_click_forces_failure_on_apply_but_find_keeps_the_choice() {
+        let mut action = Kind::ImageClick.default_action();
+        let MkAction::ImageClick(payload) = &mut action else { unreachable!() };
+        payload.image = MkImageRef::new("reference.png").unwrap();
+        payload.not_found_policy = MkImageNotFoundPolicy::Continue;
+        let find = Payload::from_action(MkAction::ImageFind(payload.clone())).unwrap();
+        let click = Payload::from_action(action).unwrap();
+        let fields = click.values();
+        let mut values = fields.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(values[16], "Continue");
+        assert!(matches!(click.compose(&values), Ok(MkAction::ImageClick(p)) if p.not_found_policy == MkImageNotFoundPolicy::Fail));
+        assert!(matches!(find.compose(&values), Ok(MkAction::ImageFind(p)) if p.not_found_policy == MkImageNotFoundPolicy::Continue));
+        values[16] = "Fail";
+        assert!(matches!(find.compose(&values), Ok(MkAction::ImageFind(p)) if p.not_found_policy == MkImageNotFoundPolicy::Fail));
+    }
+
     #[test]
     fn image_action_rejects_invalid_reference_and_outputs() {
         let draft = Payload::from_action(Kind::ImageFind.default_action()).unwrap();
@@ -365,6 +382,20 @@ mod visual_action_tests {
                 let fields = draft.values();
                 assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
             }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_actions_reject_truncated_and_extra_fields() {
+        for kind in [Kind::CaptureScreenshot, Kind::WaitForVisualChange] {
+            let draft = Payload::from_action(kind.default_action()).unwrap();
+            let fields = draft.values();
+            let mut values = fields.iter().map(String::as_str).collect::<Vec<_>>();
+            for len in 0..values.len() {
+                assert!(draft.compose(&values[..len]).is_err());
+            }
+            values.push("");
+            assert!(draft.compose(&values).is_err());
         }
     }
 
@@ -1040,7 +1071,9 @@ pub(super) enum ClickTarget {
     Screen,
     ActiveWindow,
     MatchedWindow,
-    Retained,
+    Variable,
+    Image,
+    Pixel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1053,11 +1086,19 @@ const MAX_MOVE_DURATION_MS: u64 = 86_400_000;
 pub(super) const DEFAULT_SMOOTH_DURATION_MS: u64 = 250;
 
 impl ClickTarget {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::CurrentPosition,
         Self::Screen,
         Self::ActiveWindow,
         Self::MatchedWindow,
+        Self::Variable,
+        Self::Image,
+        Self::Pixel,
+    ];
+
+    pub const STANDARD: [Self; 6] = [
+        Self::Screen, Self::ActiveWindow, Self::MatchedWindow,
+        Self::Variable, Self::Image, Self::Pixel,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1066,7 +1107,29 @@ impl ClickTarget {
             Self::Screen => "Screen",
             Self::ActiveWindow => "Active Window",
             Self::MatchedWindow => "Matched Window",
-            Self::Retained => "Existing target",
+            Self::Variable => "Variable",
+            Self::Image => "Image Result",
+            Self::Pixel => "Pixel Result",
+        }
+    }
+
+    /// Coordinate-specific fields reset when the user chooses a different
+    /// target kind, like the stock editor. The action's count/duration is separate.
+    pub fn initial_fields(self) -> [(usize, &'static str); 6] {
+        [(CLICK_X, "0"), (CLICK_Y, "0"),
+         (CLICK_PROCESS, if self == Self::Pixel { "0" } else { "" }),
+         (CLICK_TITLE, ""), (CLICK_REGEX, ""), (CLICK_CLASS, "")]
+    }
+
+    fn of(target: &MkCoordinateTarget) -> Self {
+        match target {
+            MkCoordinateTarget::CurrentPosition => Self::CurrentPosition,
+            MkCoordinateTarget::Screen { .. } => Self::Screen,
+            MkCoordinateTarget::ActiveWindow { .. } => Self::ActiveWindow,
+            MkCoordinateTarget::WindowClient { .. } => Self::MatchedWindow,
+            MkCoordinateTarget::Variable { .. } => Self::Variable,
+            MkCoordinateTarget::Image { .. } => Self::Image,
+            MkCoordinateTarget::Pixel { .. } => Self::Pixel,
         }
     }
 }
@@ -1086,15 +1149,7 @@ struct CoordinateDraft {
 
 impl CoordinateDraft {
     fn new(original_target: &MkCoordinateTarget) -> Self {
-        let target = match original_target {
-            MkCoordinateTarget::CurrentPosition => ClickTarget::CurrentPosition,
-            MkCoordinateTarget::Screen { .. } => ClickTarget::Screen,
-            MkCoordinateTarget::ActiveWindow { .. } => ClickTarget::ActiveWindow,
-            MkCoordinateTarget::WindowClient { .. } => ClickTarget::MatchedWindow,
-            MkCoordinateTarget::Variable { .. }
-            | MkCoordinateTarget::Image { .. }
-            | MkCoordinateTarget::Pixel { .. } => ClickTarget::Retained,
-        };
+        let target = ClickTarget::of(original_target);
         Self {
             original_target: original_target.clone(),
             target,
@@ -1106,22 +1161,10 @@ impl CoordinateDraft {
     }
 
     fn select_target(&mut self, target: ClickTarget, allow_current_position: bool) {
-        if self.target == ClickTarget::Retained
-            || target == ClickTarget::Retained
-            || (!allow_current_position && target == ClickTarget::CurrentPosition)
-        {
+        if !allow_current_position && target == ClickTarget::CurrentPosition {
             return;
         }
         self.target = target;
-    }
-
-    fn retained_target_label(&self) -> Option<&'static str> {
-        match &self.original_target {
-            MkCoordinateTarget::Variable { .. } => Some("Variable"),
-            MkCoordinateTarget::Image { .. } => Some("Image"),
-            MkCoordinateTarget::Pixel { .. } => Some("Pixel result"),
-            _ => None,
-        }
     }
 
     fn original_fields(&self) -> (MkPoint, MkWindowMatcher) {
@@ -1130,17 +1173,26 @@ impl CoordinateDraft {
             MkCoordinateTarget::ActiveWindow { point } | MkCoordinateTarget::Screen { point } => {
                 (*point, MkWindowMatcher::default())
             }
+            MkCoordinateTarget::Image { offset, .. } | MkCoordinateTarget::Pixel { offset, .. } => {
+                (*offset, MkWindowMatcher::default())
+            }
             _ => (MkPoint::default(), MkWindowMatcher::default()),
         }
     }
 
     fn values(&self, third: String) -> Vec<String> {
         let (point, matcher) = self.original_fields();
+        let reference = match &self.original_target {
+            MkCoordinateTarget::Variable { name } => Some(name.clone()),
+            MkCoordinateTarget::Image { image, .. } => Some(image.filename().to_owned()),
+            MkCoordinateTarget::Pixel { search_id, .. } => Some(search_id.to_string()),
+            _ => None,
+        };
         vec![
             point.x.to_string(),
             point.y.to_string(),
             third,
-            matcher.process.unwrap_or_default(),
+            reference.unwrap_or_else(|| matcher.process.unwrap_or_default()),
             matcher.title.unwrap_or_default(),
             matcher.title_regex.unwrap_or_default(),
             matcher.class.unwrap_or_default(),
@@ -1167,6 +1219,16 @@ impl CoordinateDraft {
                 y: coordinate(CLICK_Y)?,
             })
         };
+        // Preserve historical references exactly when untouched, including
+        // missing assets that the document validator can report.
+        if matches!(self.target, ClickTarget::Variable | ClickTarget::Image | ClickTarget::Pixel)
+            && self.target == ClickTarget::of(&self.original_target)
+        {
+            let original = self.values(fields[CLICK_COUNT].to_owned());
+            if [CLICK_X, CLICK_Y, CLICK_PROCESS].into_iter().all(|index| original[index] == fields[index]) {
+                return Ok(self.original_target.clone());
+            }
+        }
         Ok(match self.target {
             ClickTarget::CurrentPosition => MkCoordinateTarget::CurrentPosition,
             ClickTarget::Screen => MkCoordinateTarget::Screen { point: point()? },
@@ -1195,7 +1257,21 @@ impl CoordinateDraft {
                     point: point()?,
                 }
             }
-            ClickTarget::Retained => self.original_target.clone(),
+            ClickTarget::Variable => {
+                validate_variable_name(fields[CLICK_PROCESS])
+                    .map_err(|_| "Enter a valid point variable name.")?;
+                MkCoordinateTarget::Variable { name: fields[CLICK_PROCESS].to_owned() }
+            }
+            ClickTarget::Image => MkCoordinateTarget::Image {
+                image: MkImageRef::new(fields[CLICK_PROCESS])
+                    .map_err(|_| "Choose a valid reference image.")?,
+                offset: point()?,
+            },
+            ClickTarget::Pixel => MkCoordinateTarget::Pixel {
+                search_id: fields[CLICK_PROCESS].trim().parse::<u64>().ok().filter(|id| *id != 0)
+                    .ok_or("Enter a non-zero Find Pixel Color search ID.")?,
+                offset: point()?,
+            },
         })
     }
 }
@@ -1219,10 +1295,6 @@ impl MouseClickDraft {
 
     pub fn select_target(&mut self, target: ClickTarget) {
         self.coordinate.select_target(target, true);
-    }
-
-    pub fn retained_target_label(&self) -> Option<&'static str> {
-        self.coordinate.retained_target_label()
     }
 
     fn values(&self, clicks: u32) -> Vec<String> {
@@ -1275,10 +1347,6 @@ impl MouseMoveDraft {
 
     pub fn target(&self) -> ClickTarget {
         self.coordinate.target()
-    }
-
-    pub fn retained_target_label(&self) -> Option<&'static str> {
-        self.coordinate.retained_target_label()
     }
 
     pub fn select_target(&mut self, target: ClickTarget) {
@@ -1366,10 +1434,6 @@ impl MouseDragDraft {
         self.coordinate(endpoint).target()
     }
 
-    pub fn retained_target_label(&self, endpoint: DragEndpoint) -> Option<&'static str> {
-        self.coordinate(endpoint).retained_target_label()
-    }
-
     fn coordinate(&self, endpoint: DragEndpoint) -> &CoordinateDraft {
         match endpoint {
             DragEndpoint::Start => &self.start,
@@ -1402,6 +1466,10 @@ impl MouseDragDraft {
             from, to, button: self.button.clone(), duration_ms,
         }))
     }
+}
+
+pub(super) fn play_sound_supported(sound: &str) -> bool {
+    sound != "None" && multi_launcher::sound::SOUND_NAMES.contains(&sound)
 }
 
 pub(super) enum Payload {
@@ -1911,6 +1979,9 @@ impl Payload {
                 if !fields.is_empty() {
                     return Err("Play Sound fields changed.");
                 }
+                if !play_sound_supported(&payload.sound) {
+                    return Err("Choose a supported sound before applying.");
+                }
                 Ok(MkAction::PlaySound(payload.clone()))
             }
             Self::OpenFolder(_) => {
@@ -2014,9 +2085,10 @@ impl Payload {
                     "Top Left" => multi_launcher::mkmacro::ReturnPoint::TopLeft,
                     _ => return Err("Choose Center or Top Left."),
                 };
-                payload.not_found_policy = match fields[16] {
-                    "Continue" => MkImageNotFoundPolicy::Continue,
-                    "Fail" => MkImageNotFoundPolicy::Fail,
+                payload.not_found_policy = match (kind, fields[16]) {
+                    (Kind::ImageClick, _) => MkImageNotFoundPolicy::Fail,
+                    (Kind::ImageFind, "Continue") => MkImageNotFoundPolicy::Continue,
+                    (Kind::ImageFind, "Fail") => MkImageNotFoundPolicy::Fail,
                     _ => return Err("Choose Continue or Fail."),
                 };
                 if *kind == Kind::ImageFind {
@@ -2031,6 +2103,7 @@ impl Payload {
                     _ => Err("The image action changed."),
                 }
             }
+            Self::Screenshot(_) | Self::VisualWait(_) if fields.len() != 20 => Err("Visual action fields changed."),
             Self::Screenshot(original) => compose_visual_region(&original.region, fields).and_then(|region| {
                 let mut payload = original.clone();
                 payload.region = region;
@@ -2921,7 +2994,7 @@ mod tests {
     }
 
     #[test]
-    fn mkmacro_mouse_drag_retains_opaque_targets_and_refuses_legacy_current_position() {
+    fn mkmacro_mouse_drag_preserves_targets_and_refuses_legacy_current_position() {
         use super::{DragEndpoint, ClickTarget, MkCoordinateTarget, MkMouseButton,
             MkMouseDragPayload, MkPoint};
         let action = MkAction::MouseDrag(MkMouseDragPayload {
@@ -2929,9 +3002,9 @@ mod tests {
             to: MkCoordinateTarget::Screen { point: MkPoint { x: 3, y: -5 } },
             button: MkMouseButton::X2, duration_ms: u64::MAX,
         });
-        let mut editor = Payload::from_action(action.clone()).unwrap();
-        let Payload::MouseDrag(draft) = &mut editor else { panic!("expected Drag"); };
-        draft.select_target(DragEndpoint::Start, ClickTarget::Screen);
+        let editor = Payload::from_action(action.clone()).unwrap();
+        let Payload::MouseDrag(draft) = &editor else { panic!("expected Drag"); };
+        assert_eq!(draft.target(DragEndpoint::Start), ClickTarget::Variable);
         let fields = editor.values();
         assert_eq!(editor.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(action));
         let invalid = Payload::from_action(MkAction::MouseDrag(MkMouseDragPayload {
@@ -3038,7 +3111,7 @@ mod tests {
     #[test]
     fn mkmacro_mouse_click_advanced_targets_stay_exact_when_editing_button_and_count() {
         use super::{
-            CLICK_COUNT, CLICK_X, ClickTarget, MkCoordinateTarget as Target, MkMouseButton,
+            CLICK_COUNT, ClickTarget, MkCoordinateTarget as Target, MkMouseButton,
             MkMousePayload, MkPoint,
         };
         use multi_launcher::mkmacro::MkImageRef;
@@ -3065,12 +3138,9 @@ mod tests {
             let Payload::MouseClick { draft, .. } = &mut editor else {
                 panic!("click draft")
             };
-            draft.select_target(ClickTarget::Screen);
-            assert_eq!(draft.target(), ClickTarget::Retained);
-            assert!(draft.retained_target_label().is_some());
+            assert_eq!(draft.target(), ClickTarget::of(&target));
             draft.button = MkMouseButton::X2;
             values[CLICK_COUNT] = "12".into();
-            values[CLICK_X] = "ignored".into();
             assert_eq!(
                 editor
                     .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
@@ -3082,6 +3152,74 @@ mod tests {
                 }),
             );
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_coordinate_advanced_targets_can_be_selected_and_edited() {
+        use super::{CLICK_PROCESS, CLICK_X, CLICK_Y, ClickTarget, CoordinateDraft,
+            MkCoordinateTarget as Target, MkImageRef, MkPoint};
+
+        let mut draft = CoordinateDraft::new(&Target::Screen { point: MkPoint::default() });
+        let mut fields = draft.values("7".into());
+        let compose = |draft: &CoordinateDraft, fields: &[String]| {
+            draft.compose_target(&fields.iter().map(String::as_str).collect::<Vec<_>>(), "invalid fields")
+        };
+        for (kind, reference, expected) in [
+            (ClickTarget::Variable, "destination", Target::Variable { name: "destination".into() }),
+            (ClickTarget::Image, "target.png", Target::Image {
+                image: MkImageRef::new("target.png").unwrap(), offset: MkPoint { x: -5, y: 62 },
+            }),
+            (ClickTarget::Pixel, "123", Target::Pixel { search_id: 123, offset: MkPoint { x: -5, y: 62 } }),
+        ] {
+            draft.select_target(kind, true);
+            fields[CLICK_PROCESS] = reference.into();
+            fields[CLICK_X] = "-5".into();
+            fields[CLICK_Y] = "62".into();
+            assert_eq!(compose(&draft, &fields), Ok(expected));
+            fields[CLICK_PROCESS] = "".into();
+            assert!(compose(&draft, &fields).is_err());
+        }
+        fields[CLICK_PROCESS] = "0".into();
+        assert!(compose(&draft, &fields).is_err());
+        fields[CLICK_PROCESS] = "123".into();
+        fields[CLICK_X] = "not a coordinate".into();
+        assert!(compose(&draft, &fields).is_err());
+        assert!(!ClickTarget::Pixel.initial_fields().iter().any(|(index, _)| *index == super::CLICK_COUNT));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_drag_and_pixel_check_edit_advanced_references_independently() {
+        use super::{CLICK_COUNT, CLICK_PROCESS, CLICK_X, CLICK_Y, DragEndpoint, MkCoordinateTarget as Target,
+            MkMouseButton, MkMouseDragPayload, MkPoint, Payload};
+        use multi_launcher::mkmacro::MkImageRef;
+
+        let original = MkAction::MouseDrag(MkMouseDragPayload {
+            from: Target::Image { image: MkImageRef::new("old.png").unwrap(), offset: MkPoint { x: -2, y: 3 } },
+            to: Target::Pixel { search_id: 17, offset: MkPoint { x: 4, y: -5 } },
+            button: MkMouseButton::Right, duration_ms: 400,
+        });
+        let draft = Payload::from_action(original).unwrap();
+        let mut fields = draft.values();
+        fields[CLICK_PROCESS] = "new.png".into();
+        fields[CLICK_X] = "-12".into();
+        let end = DragEndpoint::Destination.fields_start();
+        fields[end + CLICK_PROCESS] = "42".into();
+        fields[end + CLICK_Y] = "9".into();
+        fields[CLICK_COUNT] = "800".into();
+        assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(MkAction::MouseDrag(MkMouseDragPayload {
+            from: Target::Image { image: MkImageRef::new("new.png").unwrap(), offset: MkPoint { x: -12, y: 3 } },
+            to: Target::Pixel { search_id: 42, offset: MkPoint { x: 4, y: 9 } },
+            button: MkMouseButton::Right, duration_ms: 800,
+        })));
+
+        let draft = Payload::from_action(MkAction::PixelCheck {
+            target: Target::Variable { name: "first".into() }, color: "#123456".into(), tolerance: 8,
+        }).unwrap();
+        let mut fields = draft.values();
+        fields[CLICK_PROCESS] = "second".into();
+        assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(MkAction::PixelCheck {
+            target: Target::Variable { name: "second".into() }, color: "#123456".into(), tolerance: 8,
+        }));
     }
 
     #[test]
@@ -3262,9 +3400,7 @@ mod tests {
             let Payload::MouseMove(draft) = &mut editor else {
                 panic!("Mouse Move should use its retained action editor")
             };
-            assert_eq!(draft.target(), ClickTarget::Retained);
-            assert!(draft.retained_target_label().is_some());
-            draft.select_target(ClickTarget::Screen);
+            assert_eq!(draft.target(), ClickTarget::of(&target));
             draft.select_mode(MoveMode::Instant);
             values[CLICK_COUNT] = "ignored".into();
             assert_eq!(

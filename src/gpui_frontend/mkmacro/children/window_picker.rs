@@ -69,16 +69,24 @@ fn visual_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload
     actual == kind && mode == if client_area { "Client Area" } else { "Window" }
 }
 
+// Metadata fields follow the action fields in the same vector. A short or
+// replaced draft must never lend its metadata inputs to the matcher picker.
+fn visual_matcher_fields<T>(fields: &[T], payload_count: usize) -> Option<(&T, &[T])> {
+    let payload = fields.get(..payload_count)?;
+    Some((payload.get(4)?, payload.get(6..10)?))
+}
+
 impl Slot {
     fn fields<'a>(&self, pane: &'a Pane, app: &App) -> Option<&'a [Entity<InputState>]> {
         match self {
             Self::ConditionVisual(target) => target.window_fields(pane, app),
             Self::Visual(kind, client_area) => {
                 let editor = pane.editor.as_ref()?;
-                if !visual_slot_matches(*kind, &editor.payload, *client_area, editor.fields[4].read(app).value().as_str()) {
+                let (mode, fields) = visual_matcher_fields(&editor.fields, editor.payload_field_count)?;
+                if mode.read(app).has_active_composition()
+                    || !visual_slot_matches(*kind, &editor.payload, *client_area, mode.read(app).value().as_str()) {
                     return None;
                 }
-                let fields = editor.fields.get(6..10)?;
                 if fields.iter().any(|field| field.read(app).has_active_composition()) { return None; }
                 Some(fields)
             }
@@ -146,6 +154,19 @@ impl Slot {
 #[cfg(test)]
 mod window_slot_tests {
     use super::{action_draft::{Kind, Payload}, visual_slot_matches, window_slot_matches};
+
+    #[::core::prelude::v1::test]
+    fn visual_picker_rejects_short_or_replaced_payload_before_reading_mode() {
+        let fields = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        for count in 0..10 {
+            assert!(super::visual_matcher_fields(&fields[..count], count).is_none());
+            assert!(super::visual_matcher_fields(&fields, count).is_none());
+        }
+        assert!(super::visual_matcher_fields(&fields, 13).is_none());
+        let (mode, matcher) = super::visual_matcher_fields(&fields, 10).unwrap();
+        assert_eq!(*mode, 4);
+        assert_eq!(matcher, &[6, 7, 8, 9]);
+    }
 
     #[::core::prelude::v1::test]
     fn visual_picker_rejects_changed_region_or_action() {
@@ -292,10 +313,13 @@ impl Pane {
             .on_click(cx.listener(move |pane, _, window, cx| pane.open_window_picker(Slot::Visual(kind, client_area), window, cx)))
     }
     pub(super) fn window_action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Editor { payload, fields, .. }) = &self.editor else {
+        let Some(Editor { payload, fields, payload_field_count, .. }) = &self.editor else {
             return Empty.into_any_element();
         };
-        let Some((kind, _)) = payload.window_picker_shape() else { return Empty.into_any_element(); };
+        let Some((kind, count)) = payload.window_picker_shape() else { return Empty.into_any_element(); };
+        let Some(fields) = fields.get(..count).filter(|_| *payload_field_count == count) else {
+            return Label::new("Window fields are unavailable. Reopen the action.").into_any_element();
+        };
         let enabled = self.interactive(cx);
         let mut form = div().id("mkmacro-window-action").flex().flex_col().gap_2()
             .child(Label::new("Window").id("mkmacro-window-action-title"))
@@ -356,7 +380,9 @@ impl Pane {
 
     fn window_move_pair_fields(&self, moving: bool, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else { return Empty.into_any_element(); };
-        let fields = &editor.fields;
+        let Some(fields) = editor.fields.get(..8).filter(|_| editor.payload_field_count == 8) else {
+            return Empty.into_any_element();
+        };
         let start = if moving { 4 } else { 6 };
         let active = !fields[start].read(cx).value().is_empty() || !fields[start + 1].read(cx).value().is_empty();
         let receipt = self.receipt;
@@ -372,10 +398,12 @@ impl Pane {
                     let Some(editor) = pane.editor.as_mut() else { return; };
                     if editor.comment.entity_id() != draft
                         || !matches!(editor.payload, action_draft::Payload::WindowMoveResize(_)) { return; }
-                    let active = !editor.fields[start].read(cx).value().is_empty()
-                        || !editor.fields[start + 1].read(cx).value().is_empty();
+                    let Some(pair) = editor.fields.get(start..start + 2)
+                        .filter(|_| editor.payload_field_count == 8) else { return };
+                    if pair.iter().any(|field| field.read(cx).has_active_composition()) { return; }
+                    let active = pair.iter().any(|field| !field.read(cx).value().is_empty());
                     let values = if active { ["", ""] } else if moving { ["0", "0"] } else { ["1200", "800"] };
-                    for (field, value) in editor.fields[start..start + 2].iter().zip(values) {
+                    for (field, value) in pair.iter().zip(values) {
                         field.update(cx, |input, cx| input.set_value(value, window, cx));
                     }
                     editor.error = None;

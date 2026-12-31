@@ -1,5 +1,6 @@
 use super::*;
 use action_draft::Payload;
+use super::direct_open::Browse;
 
 fn select_wait(wait: &mut bool, expected: bool, selected: bool) -> bool {
     if *wait != expected || *wait == selected {
@@ -16,6 +17,11 @@ impl Pane {
         };
         let Payload::Process { payload, .. } = &editor.payload else {
             return Empty.into_any_element();
+        };
+        let Some(fields) = editor.fields.get(..action_draft::PROCESS_FIELD_COUNT)
+            .filter(|_| editor.payload_field_count == action_draft::PROCESS_FIELD_COUNT)
+        else {
+            return Label::new("Run Program fields are unavailable. Reopen the action.").into_any_element();
         };
         let enabled = self.interactive(cx);
         let wait = payload.wait;
@@ -38,16 +44,20 @@ impl Pane {
             div()
                 .id(("mkmacro-process-field", index as u64))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(Label::new(label).id(("mkmacro-process-field-label", index as u64)))
                 .child(
                     div().w(px(420.)).max_w_full().child(
-                        Input::new(&editor.fields[index])
+                        Input::new(&fields[index])
                             .aria_label(label)
                             .disabled(!enabled),
                     ),
                 )
+                .when(index == action_draft::PROCESS_WORKING_DIRECTORY_FIELD, |row| {
+                    row.child(self.browse_button(Browse::WorkingDirectory, editor, cx))
+                })
                 .into_any_element()
         };
         let program = div()
@@ -64,11 +74,12 @@ impl Pane {
                     .min_w(px(120.))
                     .max_w(px(420.))
                     .child(
-                        Input::new(&editor.fields[0])
+                        Input::new(&fields[0])
                             .aria_label("Program")
                             .disabled(!enabled),
                     ),
             )
+            .child(self.browse_button(Browse::Program, editor, cx))
             .child(
                 Button::new("mkmacro-choose-launcher-program")
                     .label("Choose From Launcher…")

@@ -13,6 +13,10 @@ mod process;
 mod play_sound;
 mod direct_open;
 mod image_assets;
+#[cfg(test)]
+mod image_initialization_tests;
+#[cfg(test)]
+mod action_matrix_tests;
 mod image_test;
 mod pixel_test;
 mod pixel_color;
@@ -20,6 +24,7 @@ mod ocr_actions;
 mod ocr_test;
 mod binding_form;
 mod clipboard_write;
+mod mouse_targets;
 pub(super) use binding_form::BindingContext;
 mod repeat_form;
 mod position_picker;
@@ -213,6 +218,10 @@ impl EditorDraftReceipt {
 }
 
 impl Editor {
+    fn has_common_fields(&self) -> bool {
+        self.fields.len().checked_sub(3) == Some(self.payload_field_count)
+    }
+
     fn notify_title_empty(&self, cx: &App) -> bool {
         matches!(self.payload, action_draft::Payload::Notify(_))
             && self.fields[0].read(cx).value().trim().is_empty()
@@ -281,6 +290,10 @@ pub(in crate::gpui_frontend) struct Pane {
     pending_image_import: Option<image_assets::PendingImageImport>,
     image_assets: Vec<multi_launcher::mkmacro::MkImageRef>,
     image_refresh: Rc<()>,
+    image_browser_query: Option<Entity<InputState>>,
+    image_preview: Option<image_assets::ImageAssetPreview>,
+    image_preview_request: Rc<()>,
+    image_crop: Option<image_assets::ImageCrop>,
     rehost_button_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     attached_frame_bounds: Rc<std::cell::Cell<Option<(MountIdentity, gpui::Bounds<gpui::Pixels>)>>>,
 }
@@ -434,6 +447,10 @@ impl Pane {
             pending_image_import: None,
             image_assets: Vec::new(),
             image_refresh: Rc::new(()),
+            image_browser_query: None,
+            image_preview: None,
+            image_preview_request: Rc::new(()),
+            image_crop: None,
             rehost_button_bounds: Rc::default(),
             attached_frame_bounds: Rc::default(),
         }
@@ -571,9 +588,7 @@ impl Pane {
         }) {
             pane.refresh_visual_monitors(cx);
         }
-        if pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload, action_draft::Payload::Image { .. })) {
-            pane.refresh_image_assets(cx);
-        }
+        pane.defer_image_initialization(window, cx);
         if pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload, action_draft::Payload::Ocr { .. })) {
             pane.refresh_ocr_languages(cx);
         }
@@ -581,6 +596,40 @@ impl Pane {
         pane.observe_launcher_query(window, cx);
         pane.observe_process_arguments(window, cx);
         pane
+    }
+
+    // Editor construction can run inside a mutable Manager update. Reading the
+    // manager for its store must wait until that update has completed.
+    fn defer_image_initialization(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_ref().filter(|editor| matches!(
+            editor.payload, action_draft::Payload::Image { .. } | action_draft::Payload::If(_)
+                | action_draft::Payload::While(_) | action_draft::Payload::WaitUntil { .. }
+                | action_draft::Payload::MouseClick { .. } | action_draft::Payload::MouseMove(_)
+                | action_draft::Payload::MouseDrag(_) | action_draft::Payload::PixelCheck(_)
+        )) else { return; };
+        let draft = editor.comment.entity_id();
+        let mount = self.mount.clone();
+        let pane = cx.weak_entity();
+        window.defer(cx, move |window, app| {
+            let _ = pane.update(app, |pane, cx| {
+                if !mount.is_current() || !mount.matches(&pane.mount)
+                    || !pane.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft)
+                {
+                    return;
+                }
+                let visual = pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload,
+                    action_draft::Payload::Image { .. } | action_draft::Payload::If(_)
+                    | action_draft::Payload::While(_) | action_draft::Payload::WaitUntil { .. }
+                ));
+                if visual {
+                    pane.initialize_image_browser(window, cx);
+                }
+                pane.refresh_image_assets(cx);
+                if visual {
+                    pane.refresh_image_preview(cx);
+                }
+            });
+        });
     }
 
     fn observe_click_matcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -791,6 +840,10 @@ impl Pane {
                         }),
                     ),
             )
+            .children((payload.mode == MkTextMode::Paste).then(|| {
+                Label::new("Temporarily replaces clipboard text during playback and attempts to restore it. Non-text clipboard contents cannot be preserved.")
+                    .id("mkmacro-text-paste-help").text_size(px(13.))
+            }))
             .into_any_element()
     }
 
@@ -1092,6 +1145,9 @@ impl Pane {
     }
 
     pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
+        self.image_crop = None;
+        self.image_preview = None;
+        self.image_preview_request = Rc::new(());
         self.pending_image_import = None;
         self.key_capture = None;
         let popup = self.popout.then_some(self.host);
@@ -1415,15 +1471,24 @@ impl Pane {
             })
     }
 
-    fn composing_review_text(&self, cx: &App) -> bool {
-        self.review.is_some() && self.editor.as_ref().is_some_and(|editor| {
-            editor.fields.iter().any(|field| field.read(cx).has_active_composition())
-                || editor.comment.read(cx).has_active_composition()
-                || editor.text.as_ref().is_some_and(|field| field.read(cx).has_active_composition())
-        })
+    fn composing_editor_input(&self, cx: &App) -> bool {
+        self.filter.iter().chain(self.image_browser_query.iter())
+            .any(|input| input.read(cx).has_active_composition())
+            || self.editor.as_ref().is_some_and(|editor| {
+                editor.fields.iter().any(|field| field.read(cx).has_active_composition())
+                    || editor.comment.read(cx).has_active_composition()
+                    || editor.text.as_ref().is_some_and(|field| field.read(cx).has_active_composition())
+                    || editor.condition.as_ref().is_some_and(|condition| {
+                        condition.inputs().iter().any(|field| field.read(cx).has_active_composition())
+                    })
+            })
     }
 
     fn escape_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_crop.is_some() {
+            self.cancel_image_crop(window, cx);
+            return;
+        }
         if let Some(editor) = self.editor.as_mut()
             && let Some(picker) = match &mut editor.payload {
                 action_draft::Payload::Key { picker, .. }
@@ -1443,11 +1508,16 @@ impl Pane {
 
     fn apply(&mut self, target: Option<binding_form::OpenTarget>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive(cx) || !self.in_host(window) { return; }
-        if self.composing_review_text(cx) { return; }
+        if self.image_crop.is_some() || self.composing_editor_input(cx) { return; }
         if self.position_picker.is_some() || self.selecting_region() { return; }
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
+        if !editor.has_common_fields() {
+            editor.error = Some("Action fields changed. Cancel and reopen this step.".into());
+            cx.notify();
+            return;
+        }
         let values = editor
             .fields
             .iter()
@@ -2075,11 +2145,7 @@ impl Pane {
         };
         let enabled = self.interactive(cx);
         let target = draft.target();
-        let selector = if let Some(label) = draft.retained_target_label() {
-            Label::new(label).id("mkmacro-pixel-retained-target").into_any_element()
-        } else {
-            self.coordinate_target_choices(target, enabled, CoordinateSelector::Pixel, cx)
-        };
+        let selector = self.coordinate_target_choices(target, enabled, CoordinateSelector::Pixel, cx);
         let mut form = div().id("mkmacro-pixel-check").flex().flex_col().gap_2()
             .child(Label::new("Check Pixel Color").id("title"))
             .child(selector);
@@ -2090,6 +2156,9 @@ impl Pane {
         if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
             form = form.child(Self::click_point_fields(fields, enabled))
                 .child(self.render_position_picker_button(position_picker::PositionSlot::Pixel, target, enabled, cx));
+        }
+        if let Some(reference) = self.coordinate_reference_fields(target, 0, enabled, cx) {
+            form = form.child(reference);
         }
         for (index, label) in [(7, "Color (#RRGGBB)"), (8, "RGB tolerance (0–255)")] {
             form = form.child(div().id(("mkmacro-pixel-field", index as u64)).flex().flex_col().gap_1()
@@ -2121,13 +2190,7 @@ impl Pane {
         };
         let enabled = self.interactive(cx);
         let target = draft.target();
-        let selector = if let Some(label) = draft.retained_target_label() {
-            Label::new(label)
-                .id("mkmacro-click-retained-target")
-                .into_any_element()
-        } else {
-            self.coordinate_target_choices(target, enabled, CoordinateSelector::Click, cx)
-        };
+        let selector = self.coordinate_target_choices(target, enabled, CoordinateSelector::Click, cx);
         let matcher = (target == ClickTarget::MatchedWindow)
             .then(|| div().flex().flex_col().gap_1()
                 .child(Self::click_matcher_fields(fields, enabled))
@@ -2149,6 +2212,7 @@ impl Pane {
             .child(selector)
             .children(matcher)
             .children(point)
+            .children(self.coordinate_reference_fields(target, 0, enabled, cx))
             .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), |row| {
                 row.child(self.render_position_picker_button(position_picker::PositionSlot::Click, target, enabled, cx))
             })
@@ -2193,18 +2257,7 @@ impl Pane {
         };
         let enabled = self.interactive(cx);
         let target = draft.target();
-        let retained = draft.retained_target_label();
-        let selector = if target == ClickTarget::Retained {
-            retained.map(|label| {
-                Label::new(label)
-                    .id("mkmacro-move-retained-target")
-                    .into_any_element()
-            })
-        } else {
-            None
-        };
-        let selector =
-            selector.unwrap_or_else(|| self.coordinate_target_choices(target, enabled, CoordinateSelector::Move, cx));
+        let selector = self.coordinate_target_choices(target, enabled, CoordinateSelector::Move, cx);
         let matcher = (target == ClickTarget::MatchedWindow)
             .then(|| div().flex().flex_col().gap_1()
                 .child(Self::click_matcher_fields(fields, enabled))
@@ -2268,6 +2321,7 @@ impl Pane {
             .child(selector)
             .children(matcher)
             .children(point)
+            .children(self.coordinate_reference_fields(target, 0, enabled, cx))
             .when(matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), |row| {
                 row.child(self.render_position_picker_button(position_picker::PositionSlot::Move, target, enabled, cx))
             })
@@ -2303,13 +2357,10 @@ impl Pane {
             let target = draft.target(endpoint);
             let mut row = div().id(id).flex().flex_col().items_start().gap_1()
                 .child(Label::new(label).id("mkmacro-drag-endpoint-label"));
-            if let Some(retained) = draft.retained_target_label(endpoint) {
-                row = row.child(Label::new(retained).id("mkmacro-drag-retained-target"));
-            } else {
-                row = row.child(self.coordinate_target_choices(
-                    target, enabled, CoordinateSelector::Drag(endpoint), cx,
-                ));
-            }
+            row = row.child(self.coordinate_target_choices(
+                target, enabled, CoordinateSelector::Drag(endpoint), cx,
+            ));
+            row = row.children(self.coordinate_reference_fields(target, start, enabled, cx));
             if target == ClickTarget::CurrentPosition {
                 row = row.child(Label::new("Legacy target: Current Position; choose a target to Apply.")
                     .id("mkmacro-drag-current-position"));
@@ -2343,19 +2394,14 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use action_draft::{ClickTarget, Payload};
-        let move_targets = [
-            ClickTarget::Screen,
-            ClickTarget::ActiveWindow,
-            ClickTarget::MatchedWindow,
-        ];
         let (id, targets) = match selector {
             CoordinateSelector::Click => ("mkmacro-click-target", ClickTarget::ALL.as_slice()),
-            CoordinateSelector::Pixel => ("mkmacro-pixel-target", move_targets.as_slice()),
-            CoordinateSelector::Move => ("mkmacro-move-target", move_targets.as_slice()),
+            CoordinateSelector::Pixel => ("mkmacro-pixel-target", ClickTarget::STANDARD.as_slice()),
+            CoordinateSelector::Move => ("mkmacro-move-target", ClickTarget::STANDARD.as_slice()),
             CoordinateSelector::Drag(action_draft::DragEndpoint::Start) =>
-                ("mkmacro-drag-start-target", move_targets.as_slice()),
+                ("mkmacro-drag-start-target", ClickTarget::STANDARD.as_slice()),
             CoordinateSelector::Drag(action_draft::DragEndpoint::Destination) =>
-                ("mkmacro-drag-destination-target", move_targets.as_slice()),
+                ("mkmacro-drag-destination-target", ClickTarget::STANDARD.as_slice()),
         };
         let mount = self.mount.clone();
         div()
@@ -2372,11 +2418,24 @@ impl Pane {
                 .disabled(!enabled)
                 .tab_stop(enabled)
                 .on_click(cx.listener(move |pane, _, window, cx| {
+                    let start = match selector {
+                        CoordinateSelector::Drag(endpoint) => endpoint.fields_start(),
+                        _ => 0,
+                    };
+                    let image = (choice == ClickTarget::Image)
+                        .then(|| pane.image_assets.first().map(|image| image.filename().to_owned()))
+                        .flatten();
                     if mount.is_current() && mount.matches(&pane.mount)
                         && pane.in_host(window) && pane.interactive(cx)
-                        && !window.has_active_dialog(cx)
+                        && !window.has_active_dialog(cx) && !window.has_active_prompt()
                         && let Some(editor) = pane.editor.as_mut()
                     {
+                        if choice == target || editor.payload.coordinate_target_at(start) != Some(target)
+                            || editor.fields[start..start + action_draft::COORDINATE_FIELD_COUNT]
+                                .iter().any(|field| field.read(cx).has_active_composition())
+                        {
+                            return;
+                        }
                         match (selector, &mut editor.payload) {
                             (CoordinateSelector::Click, Payload::MouseClick { draft, .. }) => draft.select_target(choice),
                             (CoordinateSelector::Pixel, Payload::PixelCheck(draft)) => draft.select_target(choice),
@@ -2388,6 +2447,12 @@ impl Pane {
                                 draft.select_target(endpoint, choice);
                             }
                             _ => return,
+                        }
+                        for (index, value) in choice.initial_fields() {
+                            let value = if choice == ClickTarget::Image && index == action_draft::CLICK_PROCESS {
+                                image.as_deref().unwrap_or(value)
+                            } else { value };
+                            editor.fields[start + index].update(cx, |field, cx| field.set_value(value, window, cx));
                         }
                         pane.position_capture_error = None;
                         editor.error = None;
@@ -2886,16 +2951,18 @@ impl Pane {
                     }
                 }
             }
-            action_draft::Payload::Image { .. } => {
+            action_draft::Payload::Image { kind, .. } => {
                 form = form.child(self.image_asset_controls(cx)).child(field(10, "Managed PNG filename"))
                     .child(field(11, "Timeout (ms, 0 = unlimited)"))
                     .child(field(12, "Poll interval (ms)"))
                     .child(field(13, "Color tolerance"))
                     .child(choice(14, "Alpha", &["Compare", "Ignore"], cx))
-                    .child(choice(15, "Return point", &["Center", "Top Left"], cx))
-                    .child(choice(16, "When not found", &["Continue", "Fail"], cx));
+                    .child(choice(15, "Return point", &["Center", "Top Left"], cx));
+                if *kind == action_draft::Kind::ImageFind {
+                    form = form.child(choice(16, "When not found", &["Continue", "Fail"], cx));
+                }
                 form = form.child(self.image_test_control(cx));
-                if matches!(editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }) {
+                if *kind == action_draft::Kind::ImageFind {
                     form = form.child(field(17, "Found variable (optional)"))
                         .child(field(18, "Point variable (optional)"))
                         .child(field(19, "X variable (optional)"))
@@ -3115,9 +3182,16 @@ impl Pane {
 
     #[inline(never)]
     fn action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.image_crop.is_some() {
+            return self.image_crop_editor(cx);
+        }
         let Some(delay) = &self.editor else {
             return Empty.into_any_element();
         };
+        if !delay.has_common_fields() {
+            return Label::new("Action fields changed. Cancel and reopen this step.")
+                .id("mkmacro-incomplete-action-fields").into_any_element();
+        }
         let disabled = !self.interactive(cx);
         let compact = self.compact_block_form();
         let field = |index: usize, label: &'static str, cx: &App| {
@@ -3325,6 +3399,9 @@ impl Pane {
 
     #[inline(never)]
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.image_crop.is_some() {
+            return Empty.into_any_element();
+        }
         let disabled = !self.interactive(cx);
         let shown = self.mount.clone();
         let compact = self.compact_block_form();
@@ -3333,7 +3410,8 @@ impl Pane {
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if let Some(editor) = &self.editor {
             let shown = shown.clone();
-            let invalid = editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx)
+            let invalid = !editor.has_common_fields() || editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx)
+                || matches!(&editor.payload, action_draft::Payload::PlaySound(payload) if !action_draft::play_sound_supported(&payload.sound))
                 || editor.clipboard_write_diagnostic(cx).is_some_and(|(severity, _)| severity == multi_launcher::mkmacro::DiagnosticSeverity::Fatal);
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
@@ -3591,7 +3669,7 @@ impl Pane {
     pub(super) fn focus_trigger(&self, window: &mut Window, cx: &mut App) {
         if let Some(filter) = &self.filter {
             let query = filter.read(cx).value().trim().to_lowercase();
-            if self.catalog_trigger.matches_query(&query) {
+            if self.receipt.catalog() && self.catalog_trigger.matches_query(&query) {
                 self.triggers[self.catalog_trigger.index()].focus(window, cx);
             } else {
                 filter.focus_handle(cx).focus(window, cx);
@@ -3605,7 +3683,11 @@ impl Pane {
                     | action_draft::Payload::Hotkey { picker: true, .. }
             )
         {
-            editor.fields[0].focus_handle(cx).focus(window, cx);
+            if let Some(field) = editor.fields.first() {
+                field.focus_handle(cx).focus(window, cx);
+            } else {
+                self.focus.focus(window, cx);
+            }
         } else {
             self.focus.focus(window, cx);
         }
@@ -3985,7 +4067,7 @@ impl Render for Pane {
                         cx.notify();
                         return;
                     }
-                    if pane.dialog_interactive(cx) && !pane.composing_review_text(cx)
+                    if pane.dialog_interactive(cx) && !pane.composing_editor_input(cx)
                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                     {
                         pane.escape_editor(window, cx);
@@ -4038,7 +4120,7 @@ impl Render for Pane {
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held
-                    && !pane.composing_review_text(cx)
+                    && !pane.composing_editor_input(cx)
                     && pane.dialog_interactive(cx)
                     && !window.has_active_dialog(cx)
                 {

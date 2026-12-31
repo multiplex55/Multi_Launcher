@@ -90,7 +90,6 @@ impl PixelCheckDraft {
     }
     pub(crate) fn target(&self) -> ClickTarget { self.coordinate.target() }
     pub(crate) fn select_target(&mut self, target: ClickTarget) { self.coordinate.select_target(target, false); }
-    pub(crate) fn retained_target_label(&self) -> Option<&'static str> { self.coordinate.retained_target_label() }
     pub(crate) fn values(&self) -> Vec<String> {
         let mut fields = self.coordinate.values(String::new());
         fields.extend([self.color.clone(), self.tolerance.to_string()]);

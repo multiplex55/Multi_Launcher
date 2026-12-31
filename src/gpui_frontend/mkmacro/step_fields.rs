@@ -11,6 +11,10 @@ use std::collections::BTreeSet;
 
 pub(super) mod marker_menu;
 pub(super) mod reorder;
+#[cfg(test)]
+mod legacy_uia_tests;
+#[cfg(test)]
+mod action_matrix_tests;
 
 pub(super) const STEP_EDIT_WIDTH: f32 = 48.;
 pub(super) const STEP_EDIT_GAP: f32 = 8.;
@@ -183,6 +187,7 @@ enum RowCommand {
     Delete,
     Clipboard(step_clipboard::Command),
     Edit,
+    EditAnnotations,
 }
 
 fn consume_drag_shortcut(key: &str, mods: Modifiers, dragging: bool) -> bool {
@@ -386,6 +391,42 @@ fn ordinary_row_index(steps: &[MkStep], folds: &step_folding::Folds, key: RowId)
     folds.project(key.0, steps, false).iter().any(|row| row.source_index == index).then_some(index)
 }
 
+// Selection includes structural markers. Mutation still goes through the
+// checked structural operations, which reject incomplete blocks.
+fn selection_row_index(steps: &[MkStep], folds: &step_folding::Folds, key: RowId) -> Option<usize> {
+    let index = steps.iter().position(|step| step.id == key.1)?;
+    if !steps[index].action.is_block_marker() {
+        return ordinary_row_index(steps, folds, key);
+    }
+    let mut ids = BTreeSet::new();
+    if !steps.iter().all(|step| step.id != 0 && ids.insert(step.id)) {
+        return None;
+    }
+    folds.project(key.0, steps, false).iter().any(|row| row.source_index == index).then_some(index)
+}
+
+// Folding may display an opener as primary while the selected IDs remain in
+// its body. A command operates on those IDs, never on the displayed opener.
+fn selection_receipt_matches(steps: &[MkStep], selection: &Selection, id: u64) -> bool {
+    if selection.ids.contains(&id) {
+        return true;
+    }
+    if selection.primary != Some(id) {
+        return false;
+    }
+    let analysis = analyze_structure(steps);
+    analysis.block_for_marker(id).is_some_and(|block| {
+        block.opener_id == id
+            && steps.get(block.range.clone()).is_some_and(|body| {
+                body.iter().any(|step| selection.ids.contains(&step.id))
+            })
+    })
+}
+
+fn is_selection_mutation(command: RowCommand) -> bool {
+    matches!(command, RowCommand::Duplicate | RowCommand::MoveUp | RowCommand::MoveDown | RowCommand::Delete)
+}
+
 #[derive(Clone, Copy)]
 enum RowDebug {
     ThisStep,
@@ -458,6 +499,7 @@ fn command_availability(
                 .is_ok_and(|_| candidate != steps)
         }
         RowCommand::Edit => action_draft::Kind::of(&steps[index].action).is_some(),
+        RowCommand::EditAnnotations => true,
         RowCommand::ToggleEnabled => steps[index].action.can_be_disabled(),
         RowCommand::InsertAbove | RowCommand::InsertBelow | RowCommand::ToggleBreakpoint => true,
         RowCommand::Duplicate | RowCommand::Delete => !selected.is_empty(),
@@ -566,6 +608,7 @@ fn mutate_rows(
         }
         RowCommand::Delete => selection.replace(delete_selection(steps, &selection.ids)?),
         RowCommand::Edit
+        | RowCommand::EditAnnotations
         | RowCommand::InsertAbove
         | RowCommand::InsertBelow
         | RowCommand::ToggleEnabled
@@ -691,6 +734,22 @@ impl Manager {
         ordinary_row_index(&item.steps, &self.step_folds, receipt.key)
     }
 
+    fn admitted_selection_row(
+        &self,
+        receipt: &RowReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if !self.row_host_current(receipt, window, cx)
+            || self.field_host != window.window_handle().window_id()
+            || !window.is_window_active() || window.has_active_prompt()
+            || cx.has_active_drag() || self.preserves_numeric_text(cx)
+        {
+            return None;
+        }
+        selection_row_index(&self.selected()?.steps, &self.step_folds, receipt.key)
+    }
+
     pub(super) fn jump_to_step(&mut self, key: (u64, u64), window: &mut Window, cx: &mut Context<Self>) {
         let receipt = self.step_row_receipt(key);
         self.select_step_row(&receipt, RowSelectionInput::Click(Modifiers::default()), window, cx);
@@ -703,7 +762,7 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(index) = self.admitted_row(receipt, window, cx) else {
+        let Some(index) = self.admitted_selection_row(receipt, window, cx) else {
             return false;
         };
         let Some(item) = self.selected() else {
@@ -807,19 +866,41 @@ Normal Run and macro hotkeys ignore breakpoints."
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.step_selection.ids.contains(&receipt.key.1) || self.preserves_numeric_text(cx) {
-            return false;
-        }
-        let Some(index) = self.admitted_row(receipt, window, cx) else {
+        let Some(item) = self.selected() else {
             return false;
         };
-        let Some(item) = self.selected() else {
+        let selection_command = is_selection_mutation(command) || command == RowCommand::Edit;
+        let matches_selection = if selection_command {
+            selection_receipt_matches(&item.steps, &self.step_selection, receipt.key.1)
+        } else {
+            self.step_selection.ids.contains(&receipt.key.1)
+        };
+        if !matches_selection || self.preserves_numeric_text(cx) {
+            return false;
+        }
+        let index = if selection_command {
+            self.admitted_selection_row(receipt, window, cx)
+        } else {
+            self.admitted_row(receipt, window, cx)
+        };
+        let Some(index) = index else {
             return false;
         };
         if command == RowCommand::ToggleBreakpoint {
             let changed = self.toggle_row_breakpoint(receipt, window, cx);
             if changed { self.step_table_focus.focus(window, cx); }
             return changed;
+        }
+        if command == RowCommand::Edit && item.steps[index].action.is_block_marker() {
+            let Some(block) = self.marker_block_current(receipt, window, cx) else { return false; };
+            let kind = match block.kind {
+                MkBlockKind::Repeat => action_draft::Kind::Repeat,
+                MkBlockKind::While => action_draft::Kind::While,
+                MkBlockKind::If => action_draft::Kind::If,
+            };
+            self.prior_focus = Some(ManagerFocus::StepTable);
+            self.begin_action(Some(block.opener_id), kind, window, cx);
+            return true;
         }
         if !command_availability(command, &item.steps, index, &self.step_selection.ids) {
             return matches!(command, RowCommand::MoveUp | RowCommand::MoveDown);
@@ -835,6 +916,11 @@ Normal Run and macro hotkeys ignore breakpoints."
             };
             self.prior_focus = Some(ManagerFocus::StepTable);
             self.begin_action(Some(receipt.key.1), kind, window, cx);
+            return true;
+        }
+        if command == RowCommand::EditAnnotations {
+            self.prior_focus = Some(ManagerFocus::StepTable);
+            self.begin_action_annotations(receipt.key.1, window, cx);
             return true;
         }
 
@@ -1023,6 +1109,14 @@ Normal Run and macro hotkeys ignore breakpoints."
         if !self.step_folds.toggle(macro_id, steps, &disclosure) {
             return;
         }
+        self.finish_step_fold(window, cx);
+    }
+
+    fn finish_step_fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(macro_id) = self.selected else { return; };
+        let Some(steps) = self.draft.macros.iter().find(|item| item.id == macro_id).map(|item| &item.steps) else {
+            return;
+        };
         self.step_table_epoch = Arc::new(());
         if let Some(primary) = self.step_selection.primary {
             let visible = self.step_folds.visible_primary(macro_id, primary, steps);
@@ -1081,16 +1175,13 @@ Normal Run and macro hotkeys ignore breakpoints."
     }
 
     fn debug_row_subset(&self, command: RowDebug, key: RowId, cx: &App) -> Option<MkInvocationSubset> {
-        use multi_launcher::mkmacro::runtime::PreparedExplicitRun;
         let item = self.selected()?;
         if item.id != key.0 || !item.enabled || self.baseline.is_none() || self.active_run(cx).is_some() {
             return None;
         }
         let subset = command.subset(&item.steps, &self.step_selection, key.1)?;
-        if self.dirty(cx) {
-            PreparedExplicitRun::classify_debug_subset_draft(&self.draft, key.0, &subset).ok()?;
-        } else {
-            PreparedExplicitRun::required_debug_kind_for_subset(&self.draft, key.0, &subset).ok()?;
+        if !super::playback::editor_debug_subset_supported(&self.draft, key.0, &subset, self.dirty(cx)) {
+            return None;
         }
         Some(subset)
     }
@@ -1172,7 +1263,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                 ("Copy", RowCommand::Clipboard(step_clipboard::Command::Copy), copy_cut, true),
                 ("Cut", RowCommand::Clipboard(step_clipboard::Command::Cut), copy_cut, false),
                 ("Paste", RowCommand::Clipboard(step_clipboard::Command::Paste), true, false),
-                ("Edit annotations", RowCommand::Edit, edit, false),
+                ("Edit annotations", RowCommand::EditAnnotations, true, false),
             ] {
                 if separator_before {
                     menu = menu.separator();
@@ -1384,8 +1475,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                             return;
                         };
                         if view.step_folds.toggle(item.id, &item.steps, &disclosure) {
-                            view.step_table_epoch = Arc::new(());
-                            cx.notify();
+                            view.finish_step_fold(window, cx);
                         }
                     })), target, label, !locked, cx),
             );
@@ -1438,7 +1528,8 @@ Normal Run and macro hotkeys ignore breakpoints."
         let key = (owner, step.id);
         let receipt = self.step_row_receipt(key);
         let commands = !locked && !step.action.is_block_marker() && !self.preserves_numeric_text(cx);
-        let selection = if commands {
+        let selectable = !locked && !self.preserves_numeric_text(cx);
+        let selection = if selectable {
             CellSelection::Ordinary
         } else {
             CellSelection::Disabled
@@ -1446,7 +1537,7 @@ Normal Run and macro hotkeys ignore breakpoints."
         let number = self.step_drag_handle(&receipt, projection.source_index + 1, selection,
             !locked && !self.preserves_numeric_text(cx), cx);
         let number = self.jump.target(number, format!("step/{owner}/{}", step.id), "Step",
-            TargetKind::Action, commands.then(|| self.step_table_focus.clone()), cx);
+            TargetKind::Action, selectable.then(|| self.step_table_focus.clone()), cx);
         let striped = projection.visible_index % 2 == 0;
         let action = if flat && diagnostic.is_none() {
             self.step_cell(
@@ -2455,6 +2546,85 @@ mod tests {
     }
 
     #[test]
+    fn mkmacro_folded_primary_keeps_the_exact_selected_fragment() {
+        use super::{RowCommand, Selection, mutate_rows, selection_receipt_matches, selection_row_index, step_folding::Folds};
+        use multi_launcher::mkmacro::MkCondition;
+
+        let steps = vec![row(1),
+            MkStep { action: MkAction::If(MkCondition::All { conditions: vec![] }), ..row(2) },
+            MkStep { action: MkAction::RepeatStart { count: 2 }, ..row(3) },
+            row(4), MkStep { action: MkAction::RepeatEnd, ..row(5) },
+            MkStep { action: MkAction::Else, ..row(6) }, row(7),
+            MkStep { action: MkAction::EndIf, ..row(8) }, row(9)];
+        let mut folds = Folds::default();
+        let mut selection = Selection::default();
+        selection.replace([4]);
+        let disclosure = folds.project(1, &steps, false).remove(1).block.unwrap();
+        assert!(folds.toggle(1, &steps, &disclosure));
+        selection.primary = Some(folds.visible_primary(1, 4, &steps));
+        assert_eq!(selection.primary, Some(2));
+        assert_eq!(selection.ids, [4].into());
+        assert_eq!(selection_row_index(&steps, &folds, (1, 2)), Some(1));
+        assert_eq!(selection_row_index(&steps, &folds, (1, 4)), None);
+        assert!(selection_receipt_matches(&steps, &selection, 2));
+        assert!(!selection_receipt_matches(&steps, &selection, 6));
+
+        let mut edited = steps.clone();
+        mutate_rows(&mut edited, &mut selection, RowCommand::Duplicate).unwrap();
+        assert_eq!(&edited[..4], &steps[..4]);
+        let mut copy = steps[3].clone();
+        copy.id = edited[4].id;
+        assert_ne!(copy.id, 4);
+        assert_eq!(edited[4], copy);
+        assert_eq!(&edited[5..], &steps[4..]);
+        assert_eq!(selection.ids, [copy.id].into());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_structural_marker_selection_drives_checked_block_commands() {
+        use super::{RowCommand, Selection, mutate_rows, selection_receipt_matches, selection_row_index, step_folding::Folds};
+        use multi_launcher::mkmacro::MkCondition;
+
+        let original = vec![row(1), MkStep { action: MkAction::RepeatStart { count: 2 }, ..row(2) },
+            MkStep { action: MkAction::If(MkCondition::All { conditions: vec![] }), ..row(3) },
+            row(4), MkStep { action: MkAction::Else, ..row(5) }, row(6),
+            MkStep { action: MkAction::EndIf, ..row(7) }, row(8),
+            MkStep { action: MkAction::RepeatEnd, ..row(9) }, row(10)];
+        let folds = Folds::default();
+        for id in [2, 3, 5, 7, 9] {
+            assert!(selection_row_index(&original, &folds, (1, id)).is_some());
+        }
+        let mut selection = Selection::default();
+        selection.replace([5]);
+        assert!(selection_receipt_matches(&original, &selection, 5));
+        assert!(!selection_receipt_matches(&original, &selection, 2));
+
+        let mut duplicated = original.clone();
+        mutate_rows(&mut duplicated, &mut selection, RowCommand::Duplicate).unwrap();
+        assert_eq!(&duplicated[..7], &original[..7]);
+        assert_eq!(selection.ids.len(), 5);
+        assert!(duplicated[7..12].iter().all(|step| selection.ids.contains(&step.id)));
+        assert_eq!(&duplicated[12..], &original[7..]);
+
+        let mut moved = original.clone();
+        selection.replace([5]);
+        mutate_rows(&mut moved, &mut selection, RowCommand::MoveDown).unwrap();
+        assert_eq!(moved.iter().map(|step| step.id).collect::<Vec<_>>(), [1, 2, 8, 3, 4, 5, 6, 7, 9, 10]);
+        assert_eq!(selection.ids, [3, 4, 5, 6, 7].into());
+        mutate_rows(&mut moved, &mut selection, RowCommand::Delete).unwrap();
+        assert_eq!(moved.iter().map(|step| step.id).collect::<Vec<_>>(), [1, 2, 8, 9, 10]);
+        assert_eq!(selection.ids, [9].into());
+
+        let mut malformed = original[..7].to_vec();
+        malformed[6].action = MkAction::RepeatEnd;
+        selection.replace([5]);
+        let before = malformed.clone();
+        assert!(mutate_rows(&mut malformed, &mut selection, RowCommand::Delete).is_err());
+        assert_eq!(malformed, before);
+        assert_eq!(selection.ids, [5].into());
+    }
+
+    #[::core::prelude::v1::test]
     fn mkmacro_row_debug_scopes_clicked_step_without_changing_multi_selection() {
         use super::{MkInvocationSubset, RowDebug, Selection};
         let steps = [row(82), row(9), row(51)];

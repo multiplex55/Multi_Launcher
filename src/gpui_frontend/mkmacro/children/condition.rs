@@ -740,7 +740,7 @@ fn visual_picker_field_range(
         (VisualPickerKind::Window, None, "Window" | "Client Area") => Some(6..10),
         (VisualPickerKind::Window, Some(ClickTarget::MatchedWindow), _) => Some(3..7),
         (VisualPickerKind::Point, Some(ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), _) => Some(0..2),
-        (VisualPickerKind::Color, Some(ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow), _) => Some(7..8),
+        (VisualPickerKind::Color, Some(_), _) => Some(7..8),
         _ => None,
     }
 }
@@ -754,6 +754,11 @@ fn visual_picker_revision_current(
 }
 
 impl VisualTarget {
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        self.route.node == other.route.node && self.route.draft == other.route.draft
+            && Rc::ptr_eq(&self.revision, &other.revision)
+            && self.issued_revision == other.issued_revision
+    }
     pub(super) fn node_id(&self) -> u64 { self.route.node }
 
     fn capture(pane: &Pane, route: &Route, fields: &[Entity<InputState>], kind: VisualPickerKind,
@@ -796,6 +801,31 @@ impl VisualTarget {
             return None;
         }
         Some((draft, fields))
+    }
+
+    pub(super) fn test_condition(&self, pane: &Pane, cx: &App) -> Option<MkCondition> {
+        let (draft, fields) = self.leaf(pane, cx)?;
+        let editor = pane.editor.as_ref()?;
+        let node = self.route.resolve(&editor.condition.as_ref()?.root, &pane.mount,
+            pane.receipt, editor.comment.entity_id())?;
+        let NodeKind::Visual { found, .. } = &node.kind else { return None; };
+        let values: Vec<_> = fields.iter().map(|field| field.read(cx).value().to_string()).collect();
+        draft.compose(&values.iter().map(String::as_str).collect::<Vec<_>>(), *found).ok()
+    }
+
+    pub(super) fn test_region(&self, pane: &Pane, cx: &App) -> Option<multi_launcher::mkmacro::SearchRegion> {
+        let (draft, fields) = self.leaf(pane, cx)?;
+        let values: Vec<_> = fields.iter().map(|field| field.read(cx).value().to_string()).collect();
+        draft.region(&values.iter().map(String::as_str).collect::<Vec<_>>()).ok()
+    }
+
+    pub(super) fn set_ocr_language(&self, pane: &Pane, tag: &str, window: &mut Window, cx: &mut Context<Pane>) -> bool {
+        let Some((draft, fields)) = self.leaf(pane, cx) else { return false; };
+        let visual::Draft::Ocr(_) = draft else { return false; };
+        let (Some(mode), Some(value)) = (fields.get(11).cloned(), fields.get(12).cloned()) else { return false; };
+        mode.update(cx, |input, cx| input.set_value("Language tag", window, cx));
+        value.update(cx, |input, cx| input.set_value(tag.to_owned(), window, cx));
+        true
     }
 
     pub(super) fn picker_fields<'a>(&self, pane: &'a Pane, cx: &App) -> Option<&'a [Entity<InputState>]> {
@@ -888,6 +918,7 @@ enum Edit {
     },
     PreviousImage { issued: PreviousImage, image: Option<MkImageRef>, found: bool },
     VisualField { index: usize, field: EntityId, expected: String, value: String },
+    VisualReference { field: EntityId, target: super::super::action_draft::ClickTarget, expected: String, value: String },
     VisualFound { field: EntityId, expected: bool, selected: bool },
     VisualTarget { field: EntityId, expected: super::super::action_draft::ClickTarget, selected: super::super::action_draft::ClickTarget },
 }
@@ -908,7 +939,7 @@ impl Pane {
         };
         if let Some(target) = draft.target() {
             let mut choices = div().flex().flex_wrap().gap_1();
-            for choice in [ClickTarget::Screen, ClickTarget::ActiveWindow, ClickTarget::MatchedWindow] {
+            for choice in ClickTarget::STANDARD {
                 let route = route.clone();
                 let field = fields[0].entity_id();
                 choices = choices.child(Button::new(("condition-pixel-target", choice as u64))
@@ -919,7 +950,7 @@ impl Pane {
             }
             panel = panel.child(Label::new(format!("Target: {}", target.label())).id("condition-pixel-target-label"))
                 .child(choices);
-            if target != ClickTarget::Retained {
+            if matches!(target, ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow) {
                 panel = panel.child(field(0, "X")).child(field(1, "Y"));
                 if target == ClickTarget::MatchedWindow {
                     for (index, label) in [(3, "Executable"), (4, "Title contains"), (5, "Title regex"), (6, "Class")] {
@@ -932,19 +963,52 @@ impl Pane {
                             pane.open_condition_visual_window_picker(picker.clone(), window, cx);
                         })));
                 }
-                for (kind, label) in [
-                    (VisualPickerKind::Point, "Pick Position"),
-                    (VisualPickerKind::Color, "Pick Color"),
-                ] {
-                    let picker = VisualTarget::capture(self, route, fields, kind, revision, cx);
-                    panel = panel.child(Button::new(("condition-pixel-picker", kind as u64))
-                        .label(label).small().disabled(!enabled || !cfg!(windows))
-                        .on_click(cx.listener(move |pane, _, window, cx| {
-                            if picker.picker_fields(pane, cx).is_some() {
-                                pane.start_condition_position_picker(picker.clone(), window, cx);
-                            }
+            }
+            if target == ClickTarget::Variable {
+                panel = panel.child(field(3, "Point variable"));
+            }
+            if target == ClickTarget::Pixel {
+                panel = panel.child(field(3, "Search ID"));
+            }
+            if target == ClickTarget::Image {
+                let current = fields[3].read(cx).value().to_string();
+                panel = panel.child(Label::new(if current.is_empty() {
+                    "No reference image selected".to_owned()
+                } else { current.clone() }).id("condition-coordinate-image-current"));
+                for (index, image) in self.image_assets.iter().enumerate() {
+                    let route = route.clone();
+                    let image = image.clone();
+                    let field = fields[3].entity_id();
+                    let expected = current.clone();
+                    panel = panel.child(Button::new(("condition-coordinate-image", index as u64))
+                        .label(image.filename().to_owned()).small().selected(current == image.filename())
+                        .disabled(!enabled).on_click(cx.listener(move |pane, _, window, cx| {
+                            if !pane.image_assets.contains(&image) { return; }
+                            pane.edit_condition(&route, Edit::VisualReference {
+                                field, target, expected: expected.clone(), value: image.filename().to_owned(),
+                            }, window, cx);
                         })));
                 }
+            }
+            if matches!(target, ClickTarget::Image | ClickTarget::Pixel) {
+                panel = panel.child(Label::new("Offset").id("condition-coordinate-offset"))
+                    .child(field(0, "X")).child(field(1, "Y"));
+            }
+            for (kind, label) in [
+                (VisualPickerKind::Point, "Pick Position"),
+                (VisualPickerKind::Color, "Pick Color"),
+            ] {
+                if kind == VisualPickerKind::Point && !matches!(target,
+                    ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow)
+                { continue; }
+                let picker = VisualTarget::capture(self, route, fields, kind, revision, cx);
+                panel = panel.child(Button::new(("condition-pixel-picker", kind as u64))
+                    .label(label).small().disabled(!enabled || !cfg!(windows))
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if picker.picker_fields(pane, cx).is_some() {
+                            pane.start_condition_position_picker(picker.clone(), window, cx);
+                        }
+                    })));
             }
             return panel.child(field(7, "Color (#RRGGBB)")).child(field(8, "Tolerance (0–255)")).into_any_element();
         }
@@ -976,6 +1040,11 @@ impl Pane {
             }
             _ => {}
         }
+        let test_target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
+        if !draft.is_pixel() {
+            panel = panel.child(self.nested_visual_test_control(test_target.clone(), draft.is_image(), cx))
+                .child(self.nested_region_preview_control(test_target.clone(), cx));
+        }
         if draft.is_image() {
             let target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
             panel = panel.child(field(10, "Managed PNG filename"))
@@ -998,6 +1067,9 @@ impl Pane {
             if let Some(pending) = self.condition_image_pending(route.node, cx) {
                 panel = panel.child(pending);
             }
+            let image = MkImageRef::from_filename(fields[10].read(cx).value().to_string());
+            panel = panel.child(self.image_reference_preview(&image, cx))
+                .child(self.image_crop_button(Some(test_target.clone()), cx));
             for (index, image) in self.image_assets.iter().enumerate() {
                 let selected = image.filename().to_owned();
                 let route = route.clone();
@@ -1020,6 +1092,7 @@ impl Pane {
                 .child(visual_choices(fields, 12, "Alpha", &["Compare", "Ignore"], route, enabled, cx))
                 .child(visual_choices(fields, 13, "Return point", &["Center", "Top Left"], route, enabled, cx));
         } else {
+            panel = panel.child(self.nested_ocr_language_controls(test_target.clone(), cx));
             panel = panel.child(field(10, "Text or template"))
                 .child(visual_choices(fields, 11, "OCR language", &["Auto", "Language tag"], route, enabled, cx));
             if fields[11].read(cx).value().as_str() == "Language tag" {
@@ -1143,6 +1216,13 @@ impl Pane {
                     || input.read(cx).has_active_composition() { return; }
                 input.update(cx, |input, cx| input.set_value(value, window, cx));
             }
+            Edit::VisualReference { field, target, expected, value } => {
+                let NodeKind::Visual { fields, draft, .. } = &node.kind else { return; };
+                if draft.target() != Some(target) || fields[3].entity_id() != field
+                    || fields[3].read(cx).value().as_str() != expected
+                    || fields[3].read(cx).has_active_composition() { return; }
+                fields[3].update(cx, |input, cx| input.set_value(value, window, cx));
+            }
             Edit::VisualFound { field, expected, selected } => {
                 let NodeKind::Visual { fields, found, draft, revision, .. } = &mut node.kind else { return; };
                 if draft.is_pixel() || fields[0].entity_id() != field || *found != expected { return; }
@@ -1151,8 +1231,15 @@ impl Pane {
             }
             Edit::VisualTarget { field, expected, selected } => {
                 let NodeKind::Visual { fields, draft, revision, .. } = &mut node.kind else { return; };
-                if fields[0].entity_id() != field || draft.target() != Some(expected) { return; }
+                if fields[0].entity_id() != field || draft.target() != Some(expected) || selected == expected
+                    || fields.iter().any(|field| field.read(cx).has_active_composition()) { return; }
                 draft.select_target(selected);
+                for (index, value) in selected.initial_fields() {
+                    let value = if selected == ClickTarget::Image && index == 3 {
+                        self.image_assets.first().map_or(value, |image| image.filename())
+                    } else { value };
+                    fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
+                }
                 revision.set(revision.get().wrapping_add(1));
             }
         }
@@ -1632,6 +1719,12 @@ fn nested_pixel_picker_uses_typed_target_and_rejects_changed_mode() {
     assert_eq!(visual_picker_field_range(VisualPickerKind::Window, draft.target(), ""), None);
     assert_eq!(visual_picker_field_range(VisualPickerKind::Region, draft.target(), "Rectangle"), None);
     assert_eq!(visual_picker_field_range(VisualPickerKind::Window, None, "Rectangle"), None);
+    for target in [ClickTarget::Variable, ClickTarget::Image, ClickTarget::Pixel] {
+        draft.select_target(target);
+        assert_eq!(visual_picker_field_range(VisualPickerKind::Point, draft.target(), ""), None);
+        assert_eq!(visual_picker_field_range(VisualPickerKind::Window, draft.target(), ""), None);
+        assert_eq!(visual_picker_field_range(VisualPickerKind::Color, draft.target(), ""), Some(7..8));
+    }
 }
 
 #[cfg(test)]

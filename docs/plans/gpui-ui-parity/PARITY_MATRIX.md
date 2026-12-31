@@ -2,6 +2,96 @@
 
 This is the authoritative register for the 219 GUI criterion statuses and their acceptance distinctions. The implementation stage, functional verification, native verification, visual equivalence, formal acceptance, evidence applicability and reviewer disposition below are separate facts; do not collapse them into one completion state. Provider-level maturity is tracked in [PLUGIN_MATURITY_REGISTER.md](PLUGIN_MATURITY_REGISTER.md), the 19 P0 workflow gates in [DAILY_DRIVER_READINESS.md](DAILY_DRIVER_READINESS.md), goal ownership and dependencies in [GOAL_REGISTER.md](GOAL_REGISTER.md), and the active continuation in [STATUS.md](STATUS.md). These registers use different denominators and do not replace the criterion-level status here.
 
+## B04 MkMacro action and condition checklist
+
+The [canonical model](../../../src/mkmacro/model.rs) contains 58 action variants and 10 condition variants. The [stock catalog](../../../src/gui/mkmacro_dialog/action_catalog.rs) supplies the action labels below. The [GPUI action picker](../../../src/gpui_frontend/mkmacro/action_draft.rs) and [condition editor](../../../src/gpui_frontend/mkmacro/children/condition.rs) supply the source mapping. A mapped picker label is source evidence only. Stock presets sharing a canonical variant are listed together.
+
+Each row tracks availability (A), editor opening (E), controls and stock behavior (C), action management (M), persistence and readback (P), native execution and observable result (X), failure and cancellation (F), and crash resistance (S). PASS requires exercised and verified behavior for the whole stated dimension. FAIL records observed incorrect behavior or a reported crash with its provenance. BLOCKED requires a documented prerequisite. UNVERIFIED includes source mapping and partial evidence. N/A requires a reason. The matrix retains the existing criterion and acceptance states. The [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) establishes picker selection and editor opening only where exercised. PASS on A includes the observed context-disabled boundary rows. PASS on E means the editor opened and Cancel returned to the catalog, with exceptions below. P on the image rows covers the saved configurations reopened in the replay. Other dimensions retain their broader scope.
+
+### Actions
+
+| Canonical variant | Stock catalog | GPUI picker or route | A | E | C | M | P | X | F | S |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `CallMacro` | Call Macro | Call Macro | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `KeyPress` | Key Press | Key Press | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Hotkey` | Hotkey | Hotkey | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Text` | Text | Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Notify` | Notify | Notify | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PlaySound` | Play Sound | Play Sound | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseMove` | Mouse Move | Mouse Move | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseDrag` | Mouse Drag | Mouse Drag | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseClick` | Mouse Click | Mouse Click | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ClickWithinRegion` | Click Within Region | Click Within Region | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseDown` | Mouse Down | Mouse Down | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseUp` | Mouse Up | Mouse Up | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseScroll` | Mouse Scroll | Mouse Scroll | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Delay` | Delay | Delay | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Process` | Run Program | Run Program | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OpenFolder` | Open Folder | Open Folder | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OpenUrl` | Open URL | Open URL | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowActivate` | Activate Window | Activate Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowClose` | Close Window | Close Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowWait` | Wait for Window | Wait for Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowMoveResize` | Move / Resize Window | Move / Resize Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowState` | Minimize Window / Maximize Window / Restore Window | Minimize Window / Maximize Window / Restore Window | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `VirtualDesktop` | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WaitUntil` | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ReadClipboardText` | Read Clipboard Text | Read Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WriteClipboardText` | Write Clipboard Text | Write Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `If` | If | If | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Else` | Else | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `EndIf` | End If | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `RepeatStart` | Repeat | Repeat | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `RepeatEnd` | End Repeat | Paired Repeat boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WhileStart` | While | While | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WhileEnd` | End While | Paired While boundary | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Break` | Break | Break | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Continue` | Continue | Continue | PASS | N/A | N/A | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ImageFind` | Find Image | Find Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ImageClick` | Click Image | Click Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrReadText` | Read Text Into Variable | Read Text Into Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `FindPixel` | Find Pixel Color | Find Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `CaptureScreenshot` | Capture Screenshot | Capture Screenshot | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WaitForVisualChange` | Wait for Visual Change | Wait for Visual Change | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `UiInvoke` | Invoke UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `UiSetValue` | Set UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `UiReadValue` | Read UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `UiToggle` | Toggle UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `UiSelect` | Select UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `UiFocus` | Focus UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+| `UiWait` | Wait for UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | UNVERIFIED | BLOCKED | UNVERIFIED | UNVERIFIED |
+
+The fresh empty disabled macro showed 61 picker rows. Else, End If, End Repeat, Break, Continue and End While were context-disabled. The other 55 were chosen individually. Forty-nine ordinary or preset editors opened and Cancel returned to the catalog. Find Image and Click Image initially crashed during editor creation on DB200E87 with the same Manager read. On rebuilt 0034B1AA, both rows passed new-picker Cancel, new Apply, Save, manager close/reopen and existing-step editor Cancel. Four direct desktop actions inserted without editors; save, close, reopen and exact serialized field inspection passed for those four only. The VirtualDesktop E entry covers Go To Virtual Desktop; the four direct actions have no editor. Find Image loaded the egui-authored tolerance 7, then saved and reopened tolerance 12 with alternate.png at 99 × 72, 800/120, Ignore, Top Left and Continue. Library filtering, removal and empty Apply error, corrupt signature and absent OS2 errors, popup rehost/Dock, crop full Save As, cancelled and completed PNG import were checked. Duplicate, copy, internal paste, Alt+Up reorder and Delete were saved and reopened. No capture or native image execution ran. In a separate enabled fixture on 0034B1AA, SetVariable, Variable, If, Else, EndIf, RepeatStart, RepeatEnd and Delay ran together. Debug observed false and “else” after two iterations. Resume, normal completion, Pause, Stop and subsequent playback passed. Individual X cells remain open for independent and subset checks. Paired boundaries are managed with their blocks. Break and Continue have no action-specific fields. UI Automation variants are hidden in the stock catalog with execution and editing unavailable, and have no GPUI picker kind. Their standalone picker is N/A for stock parity. GPUI action-specific editing and execution are blocked pending a supported route for saved variants. Generic management, preservation and failure behavior remain unverified. [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep).
+
+### Conditions
+
+Conditions are selected within If, While or Wait Until rather than added as independent actions. For M, validate nested condition editing and movement where supported. For X, validate evaluation and the resulting branch or wait behavior in a disposable macro. ALL, ANY and NOT require nested children. Check image and OCR resources, pixel coordinates and window matchers under failure and cancellation.
+
+| Canonical variant | GPUI condition choice | A | E | C | M | P | X | F | S |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `Variable` | Variable comparison | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowExists` | Window exists | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WindowActive` | Window active | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `ImageSearch` | Search image now | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrTextSearch` | Search text now | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PreviousImageResult` | Previous image result | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `PixelResult` | Pixel matches | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `All` | ALL | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Any` | ANY | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Not` | NOT | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+
+The [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) selected all ten condition kinds from If → Add Condition, starting with Variable. ALL and ANY each showed two Add Condition buttons with no Condition type at that point. NOT showed a default Variable child. A covers selection of the kinds. Full controls, nested management, persistence and evaluation remain unverified. Earlier scoped native evidence for If and Previous image result, including disabled macro readback, is in the [prior B04 replay](VALIDATION_LOG.md#b04-editor-conditions-file-groups-and-query-lists). Track further individual results and structured macro scenarios in the existing validation log. Cover picker defaults, Apply/Cancel and reopen, duplicate/copy/paste/delete/reorder/type changes and Undo/Redo, nested insertion and moves, saved stock compatibility, Run/Run Once/Debug/Stop where applicable, and repeated child close/Dock/Pop Out. Use disposable targets for external effects.
+
 ## Pass disposition
 
 The existing source-backed rows and their remaining-evidence entries carry forward as the Pass B behavior and structure backlog, Pass C native and integration evidence backlog, and Pass D visual delivery backlog. Preserve the recorded evidence and resolve only the affected gaps. A specified or implemented surface still needs its applicable verification and acceptance. The [functionality-first policy](../../FUNCTIONALITY_FIRST_POLICY.md) and [Pass D rubric](../../PASS_D_VISUAL_PARITY_DELIVERY.md) govern comparison with egui. Settings is the first visual priority. Match meaningful control placement, navigation, density and interaction while allowing minor native rendering differences. Radial-specific and Clipboard History criteria remain deferred to the Pass D tail. Existing scoped proof remains valid for its recorded scenarios.

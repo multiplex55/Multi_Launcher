@@ -662,6 +662,59 @@ impl MkMacroStore {
         self.write_image_bytes(encoded.get_ref(), requested, choice)
     }
 
+    /// GPUI authoring keeps a crop draft across asynchronous preparation and
+    /// collision prompts. Verify the reviewed source while serializing with
+    /// all other managed asset writers, after the new PNG has been staged.
+    pub fn write_cropped_png_checked(
+        &self,
+        image: &RgbaImage,
+        requested: MkImageRef,
+        choice: ImageImportChoice,
+        source: &MkImageRef,
+        expected: &RgbaImage,
+        current: impl Fn() -> bool,
+    ) -> Result<ImageImportResult> {
+        use std::io::Read;
+
+        let (target, replace) = match choice {
+            ImageImportChoice::Cancel => return Ok(ImageImportResult::Cancelled),
+            ImageImportChoice::SaveAs(name) => (name, false),
+            ImageImportChoice::ReplaceExisting => (requested, true),
+        };
+        anyhow::ensure!(current(), "Crop editor changed before saving");
+        super::asset_authoring::validate_image_dimensions(image.width(), image.height())?;
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image.clone()).write_to(&mut encoded, ImageFormat::Png)?;
+        let _authoring = self.inner.asset_authoring.lock()
+            .map_err(|_| anyhow::anyhow!("Managed image authoring is unavailable"))?;
+        anyhow::ensure!(current(), "Crop editor changed before saving");
+        let destination = self.image_path(&target)?;
+        if !replace && destination.try_exists()? {
+            return Ok(ImageImportResult::Collision { image: target });
+        }
+        // Match the GPUI decoder's encoded size bound even if the source was
+        // replaced with a much larger file after the preview was opened.
+        const LIMIT: u64 = super::asset_authoring::MAX_DECODED_RGBA_BYTES + 1024 * 1024;
+        crate::common::atomic_file::save_atomic_inspected(
+            &destination,
+            encoded.get_ref(),
+            replace,
+            |_| {
+                let mut bytes = Vec::new();
+                fs::File::open(self.image_path(source)?)?
+                    .take(LIMIT + 1)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(
+                    bytes.len() as u64 <= LIMIT && &decode_png(&bytes)? == expected,
+                    "The reference image changed. Reopen Crop."
+                );
+                Ok(())
+            },
+            |_, _| current(),
+        ).context("Could not publish the crop. Check the reference image and reopen Crop.")?;
+        Ok(ImageImportResult::Imported(target))
+    }
+
     fn write_image_bytes(
         &self,
         bytes: &[u8],
@@ -3251,6 +3304,71 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a.PNG", "z.png"]
         );
+    }
+
+    #[test]
+    fn managed_crop_rejects_replaced_or_deleted_source_and_keeps_competing_edit() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let source = MkImageRef::new("original.png").unwrap();
+        let original = RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        let crop = RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        let changed = RgbaImage::from_pixel(2, 2, image::Rgba([5, 6, 7, 255]));
+        store.write_captured_png(
+            &original, source.clone(), ImageImportChoice::SaveAs(source.clone()),
+        ).unwrap();
+        let prepared = store.validate_image_ref(&source).unwrap();
+        let publish = || store.write_cropped_png_checked(
+            &crop, source.clone(), ImageImportChoice::ReplaceExisting, &source, &prepared, || true,
+        );
+        store.write_captured_png(
+            &changed, source.clone(), ImageImportChoice::ReplaceExisting,
+        ).unwrap();
+        let path = store.image_path(&source).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert!(publish().is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_file(&path).unwrap();
+        assert!(publish().is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(store.asset_root()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn managed_crop_checks_owner_under_writer_lock_and_requires_explicit_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let source = MkImageRef::new("original.png").unwrap();
+        let copy = MkImageRef::new("cropped.png").unwrap();
+        let original = RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        let crop = RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        store.write_captured_png(
+            &original, source.clone(), ImageImportChoice::SaveAs(source.clone()),
+        ).unwrap();
+        let publish = |choice| store.write_cropped_png_checked(
+            &crop, source.clone(), choice, &source, &original, || true,
+        ).unwrap();
+        assert_eq!(publish(ImageImportChoice::Cancel), ImageImportResult::Cancelled);
+        assert_eq!(publish(ImageImportChoice::SaveAs(copy.clone())), ImageImportResult::Imported(copy.clone()));
+        assert_eq!(publish(ImageImportChoice::SaveAs(copy.clone())), ImageImportResult::Collision { image: copy.clone() });
+        assert_eq!(store.validate_image_ref(&copy).unwrap(), crop);
+        // Retire the editor once the atomic helper has staged the file.
+        let observed_stage = std::cell::Cell::new(false);
+        let result = store.write_cropped_png_checked(
+            &crop, source.clone(), ImageImportChoice::ReplaceExisting, &source, &original, || {
+                let staged = fs::read_dir(store.asset_root()).unwrap().count() > 2;
+                if staged {
+                    observed_stage.set(store.inner.asset_authoring.try_lock().is_err());
+                }
+                !staged
+            },
+        );
+        assert!(observed_stage.get());
+        assert!(result.is_err());
+        assert_eq!(store.validate_image_ref(&source).unwrap(), original);
+        assert_eq!(fs::read_dir(store.asset_root()).unwrap().count(), 2);
+        assert_eq!(publish(ImageImportChoice::ReplaceExisting), ImageImportResult::Imported(source.clone()));
+        assert_eq!(store.validate_image_ref(&source).unwrap(), crop);
     }
 
     #[test]

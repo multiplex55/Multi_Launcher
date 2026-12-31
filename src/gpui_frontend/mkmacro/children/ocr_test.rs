@@ -6,6 +6,7 @@ use multi_launcher::mkmacro::{
     ScreenRect, SearchRegion, recognize_region, search_document,
 };
 use std::{sync::atomic::Ordering, time::Duration};
+use super::image_test::VisualTestBasis;
 
 #[derive(Clone, Debug, PartialEq)]
 struct TestSpec {
@@ -55,6 +56,17 @@ fn editor_spec(editor: &Editor, cx: &App) -> Result<TestSpec, String> {
     test_spec(&action).ok_or_else(|| "The OCR action changed.".into())
 }
 
+fn condition_spec(target: &super::condition::VisualTarget, pane: &Pane, cx: &App) -> Result<TestSpec, String> {
+    let Some(multi_launcher::mkmacro::MkCondition::OcrTextSearch { search, .. }) =
+        target.test_condition(pane, cx) else { return Err("The OCR condition changed.".into()); };
+    Ok(ocr_condition_spec(search))
+}
+
+fn ocr_condition_spec(search: multi_launcher::mkmacro::MkOcrSearchCondition) -> TestSpec {
+    TestSpec { region: search.search.region.clone(), language: search.search.language.clone(),
+        search: Some(search.search) }
+}
+
 #[derive(Debug)]
 struct TestResult {
     recognized: OcrRegionDocument,
@@ -97,7 +109,7 @@ fn run_test(
 pub(super) struct OcrTestPreview {
     identity: Rc<()>,
     macro_id: u64,
-    basis: EditorDraftReceipt,
+    basis: VisualTestBasis,
     result: Result<TestResult, String>,
     image: Option<Arc<RenderImage>>,
     text: Option<Entity<TextareaState>>,
@@ -174,6 +186,94 @@ fn token_current(active: Option<&Arc<()>>, token: &Arc<()>) -> bool {
 }
 
 impl Pane {
+    pub(super) fn nested_ocr_language_controls(&self, target: super::condition::VisualTarget,
+        cx: &mut Context<Self>) -> AnyElement
+    {
+        let refresh_target = target.clone();
+        let mut form = div().id(("nested-ocr-languages", target.node_id())).flex().flex_col().gap_1()
+            .child(Button::new(("nested-ocr-refresh", target.node_id())).label("Refresh installed languages").small()
+                .disabled(!self.interactive(cx) || self.ocr_language_request.is_some())
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    if pane.interactive(cx) && condition_spec(&refresh_target, pane, cx).is_ok() {
+                        pane.refresh_ocr_languages(cx);
+                    }
+                })));
+        if self.ocr_language_request.is_some() {
+            form = form.child(Label::new("Loading installed OCR languages…").id("nested-ocr-loading"));
+        }
+        match &self.ocr_languages {
+            Some(Err(error)) => form = form.child(Label::new(error.clone()).id("nested-ocr-language-error")),
+            Some(Ok(languages)) => {
+                let generation = self.ocr_language_generation.clone();
+                for (index, language) in languages.iter().enumerate() {
+                    let tag = language.tag.clone();
+                    let generation = generation.clone();
+                    let target = target.clone();
+                    form = form.child(Button::new(("nested-ocr-language", index as u64))
+                        .label(format!("{} ({})", language.display_name, language.tag)).small()
+                        .disabled(!self.interactive(cx)).on_click(cx.listener(move |pane, _, window, cx| {
+                            if !pane.interactive(cx) || !Rc::ptr_eq(&generation, &pane.ocr_language_generation)
+                                || pane.ocr_language_request.is_some()
+                                || !pane.ocr_languages.as_ref().and_then(|r| r.as_ref().ok())
+                                    .is_some_and(|items| items.iter().any(|item| item.tag.eq_ignore_ascii_case(&tag)))
+                            { return; }
+                            // The target validates the exact leaf and its field revision before either input changes.
+                            if target.set_ocr_language(pane, &tag, window, cx) { cx.notify(); }
+                        })));
+                }
+            }
+            None => {}
+        }
+        form.into_any_element()
+    }
+
+    pub(super) fn nested_ocr_test_control(&self, target: super::condition::VisualTarget,
+        cx: &mut Context<Self>) -> AnyElement
+    {
+        let click_target = target.clone();
+        let mut form = div().id(("nested-ocr-test", target.node_id())).flex().flex_col().gap_1()
+            .child(Button::new(("nested-test-ocr", target.node_id())).label("Test OCR").small()
+                .disabled(!self.interactive(cx) || condition_spec(&target, self, cx).is_err())
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    pane.start_ocr_test(Some(click_target.clone()), window, cx);
+                })));
+        if let Some(preview) = self.ocr_test_preview.as_ref().filter(|preview| {
+            matches!(&preview.basis, VisualTestBasis::Condition(issued) if issued.same_target(&target))
+                && preview.basis.matches(self, cx)
+        }) {
+            match &preview.result {
+                Err(error) => form = form.child(Label::new(error.clone()).whitespace_normal()),
+                Ok(result) => {
+                    form = form.child(Label::new(format!("Recognized language: {}",
+                        result.recognized.document.recognized_language.as_deref().unwrap_or("unknown"))));
+                    if let Some(search) = &result.search {
+                        form = form.child(Label::new(format!("Matches: {}", search.match_count)));
+                    }
+                    let identity = preview.identity.clone();
+                    let mount = self.mount.clone();
+                    form = form.child(Button::new(("nested-ocr-geometry", target.node_id()))
+                        .label("Show OCR Geometry on Desktop").small().disabled(!self.interactive(cx))
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if mount.is_current() && mount.matches(&pane.mount) {
+                                pane.show_ocr_geometry(&identity, window, cx);
+                            }
+                        })));
+                    if let Some(message) = &preview.geometry_message {
+                        form = form.child(Label::new(message.clone()).whitespace_normal());
+                    }
+                    if let Some(image) = &preview.image {
+                        let capture = &result.recognized.capture.image;
+                        let scale = (480.0 / capture.width().max(1) as f32).min(1.0);
+                        form = form.child(gpui::img(image.clone()).w(px(capture.width() as f32 * scale))
+                            .h(px(capture.height() as f32 * scale)));
+                    }
+                    if let Some(text) = &preview.text { form = form.child(Textarea::new(text).aria_label("Recognized text")); }
+                }
+            }
+        }
+        form.into_any_element()
+    }
+
     fn show_ocr_geometry(
         &mut self,
         identity: &Rc<()>,
@@ -183,14 +283,9 @@ impl Pane {
         if !self.interactive(cx) || !self.in_host(window) || exclusive_owners() != 0 {
             return;
         }
-        let Some(editor) = &self.editor else { return };
         let Some(preview) = self.ocr_test_preview.as_ref().filter(|preview| {
             Rc::ptr_eq(&preview.identity, identity)
-                && preview.basis.matches(editor, &editor.fields, cx)
-                && editor
-                    .fields
-                    .iter()
-                    .all(|field| !field.read(cx).has_active_composition())
+                && preview.basis.matches(self, cx)
         }) else {
             return;
         };
@@ -281,10 +376,7 @@ impl Pane {
                                 .ocr_test_preview
                                 .as_ref()
                                 .is_some_and(|preview| Rc::ptr_eq(&preview.identity, &identity))
-                            && pane
-                                .editor
-                                .as_ref()
-                                .is_some_and(|editor| basis.matches(editor, &editor.fields, cx))
+                            && basis.matches(pane, cx)
                     });
                 if !current {
                     break;
@@ -337,14 +429,14 @@ impl Pane {
                                 .as_ref()
                                 .is_some_and(|editor| editor.comment.entity_id() == draft)
                         {
-                            pane.start_ocr_test(window, cx);
+                            pane.start_ocr_test(None, window, cx);
                         }
                     })),
             );
         if let Some(preview) = self
             .ocr_test_preview
             .as_ref()
-            .filter(|preview| preview.basis.matches(editor, &editor.fields, cx))
+            .filter(|preview| matches!(preview.basis, VisualTestBasis::Action(_)) && preview.basis.matches(self, cx))
         {
             match &preview.result {
                 Err(error) => form = form.child(Label::new(error.clone()).whitespace_normal()),
@@ -409,17 +501,19 @@ impl Pane {
         form.into_any_element()
     }
 
-    fn start_ocr_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.interactive(cx) || !self.in_host(window) {
+    fn start_ocr_test(&mut self, target: Option<super::condition::VisualTarget>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive(cx) || !self.in_host(window) || self.image_picker.is_some() {
             return;
         }
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let Ok(spec) = editor_spec(editor, cx) else {
+        let Ok(spec) = target.as_ref().map_or_else(|| editor_spec(editor, cx), |target| condition_spec(target, self, cx)) else {
             return;
         };
-        let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
+        let basis = target.map_or_else(
+            || VisualTestBasis::Action(EditorDraftReceipt::capture(editor, &editor.fields, cx)),
+            VisualTestBasis::Condition);
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
@@ -509,13 +603,7 @@ impl Pane {
                         .manager
                         .upgrade()
                         .is_some_and(|manager| manager.read(cx).selected == Some(macro_id))
-                    || !pane.editor.as_ref().is_some_and(|editor| {
-                        basis.matches(editor, &editor.fields, cx)
-                            && editor
-                                .fields
-                                .iter()
-                                .all(|field| !field.read(cx).has_active_composition())
-                    })
+                    || !basis.matches(pane, cx)
                 {
                     return;
                 }
@@ -569,6 +657,23 @@ mod tests {
         MkOcrReadPayload, OcrDocument, OcrLanguageInfo, OcrLine, OcrWord,
     };
     use std::sync::Mutex;
+
+    #[::core::prelude::v1::test]
+    fn nested_ocr_test_uses_exact_condition_search_without_action_outputs() {
+        use multi_launcher::mkmacro::{MkOcrSearchCondition, MkOcrMatchMode, MkOcrOccurrence};
+        let search = MkOcrSearchSpec {
+            text: "hello".into(),
+            region: SearchRegion::Monitor { index: 3 },
+            language: MkOcrLanguage::LanguageTag("en-US".into()),
+            match_mode: MkOcrMatchMode::WholeWordPhrase,
+            case_sensitive: true,
+            occurrence: MkOcrOccurrence::Nth(2),
+        };
+        let spec = ocr_condition_spec(MkOcrSearchCondition { search: search.clone() });
+        assert_eq!(spec.region, search.region);
+        assert_eq!(spec.language, search.language);
+        assert_eq!(spec.search, Some(search));
+    }
 
     #[derive(Default)]
     struct Capture {

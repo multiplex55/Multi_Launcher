@@ -73,6 +73,40 @@ pub(in crate::gpui_frontend) type Lifetime = Arc<Services>;
 pub(in crate::gpui_frontend) type RestartReservation =
     (Lifetime, Arc<PlaybackRecorderPair>, PlaybackRecorderRestartReservation);
 
+struct NoScreenshotFiles;
+
+impl multi_launcher::mkmacro::ScreenshotFileSystem for NoScreenshotFiles {
+    fn write_transactional(
+        &self,
+        _: &std::path::Path,
+        _: &[u8],
+        _: multi_launcher::mkmacro::MkFileCollisionPolicy,
+    ) -> multi_launcher::mkmacro::ExecResult<std::path::PathBuf> {
+        Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
+            multi_launcher::mkmacro::DiagnosticKind::UnsupportedOperation,
+            "Screenshot file output is unavailable for GPUI macro playback.",
+        ))
+    }
+}
+
+fn frontend_backends(lifetime: &Lifetime, store: Arc<MkMacroStore>) -> multi_launcher::mkmacro::Backends {
+    let mut backends = multi_launcher::mkmacro::executor::frontend_backends(
+        lifetime.launcher.clone(), lifetime.prompts.clone(),
+    );
+    // The visual profile has no file or clipboard output authority.
+    backends.screenshot_files = Arc::new(NoScreenshotFiles);
+    #[cfg(windows)]
+    {
+        use multi_launcher::mkmacro::{WindowsOcrBackend, WindowsScreenBackend, WindowsScreenCaptureBackend};
+        backends.screen = Arc::new(WindowsScreenBackend::production(store));
+        backends.screenshot_capture = Arc::new(WindowsScreenCaptureBackend::system());
+        backends.ocr = Arc::new(WindowsOcrBackend::new());
+    }
+    #[cfg(not(windows))]
+    let _ = store;
+    backends
+}
+
 pub(in crate::gpui_frontend) fn runtime_for_store(
     lifetime: &Lifetime,
     store: Arc<MkMacroStore>,
@@ -82,9 +116,8 @@ pub(in crate::gpui_frontend) fn runtime_for_store(
     // explicitly installed frontend consumers.
     let pair = lifetime.pair
         .get_or_init(|| {
-            let pair = PlaybackRecorderPair::new(store,
-                multi_launcher::mkmacro::executor::frontend_backends(
-                    lifetime.launcher.clone(), lifetime.prompts.clone()));
+            let backends = frontend_backends(lifetime, store.clone());
+            let pair = PlaybackRecorderPair::new(store, backends);
             if let Some(register) = lifetime.inbox.get() {
                 register(&pair);
             }
@@ -360,12 +393,7 @@ impl DebugRunMenuReceipt {
             && view.rows_valid(cx)
             && view.selected().is_some_and(|item| item.enabled)
             && self.selected.is_some_and(|id| {
-                let supported = if view.dirty(cx) {
-                    PreparedExplicitRun::classify_debug_subset_draft(&view.draft, id, subset)
-                } else {
-                    PreparedExplicitRun::required_debug_kind_for_subset(&view.draft, id, subset)
-                };
-                supported.is_ok()
+                editor_debug_subset_supported(&view.draft, id, subset, view.dirty(cx))
             })
             && view.active_run(cx).is_none()
     }
@@ -602,15 +630,83 @@ pub(super) struct NormalSubsets {
     pub(super) from: Option<MkInvocationSubset>,
 }
 
+#[derive(Clone, Copy)]
+enum EditorRunProfile {
+    Existing(ExplicitRunKind),
+    Visual,
+}
+
+impl EditorRunProfile {
+    fn kind(self) -> ExplicitRunKind {
+        match self {
+            Self::Existing(kind) => kind,
+            Self::Visual => ExplicitRunKind::NoInput,
+        }
+    }
+}
+
+fn editor_run_profile(
+    document: &MkMacroDocument,
+    id: u64,
+    debug: bool,
+    subset: &MkInvocationSubset,
+    dirty: bool,
+) -> multi_launcher::mkmacro::ExecResult<EditorRunProfile> {
+    let existing = if debug {
+        if dirty {
+            PreparedExplicitRun::classify_debug_subset_draft(document, id, subset)
+        } else {
+            PreparedExplicitRun::required_debug_kind_for_subset(document, id, subset)
+        }
+    } else {
+        PreparedExplicitRun::required_kind(document, id)
+    };
+    match existing {
+        Ok(kind) => Ok(EditorRunProfile::Existing(kind)),
+        Err(original) => PreparedExplicitRun::check_visual_draft(document, id, subset)
+            .map(|_| EditorRunProfile::Visual)
+            .map_err(|_| original),
+    }
+}
+
+pub(super) fn editor_debug_subset_supported(
+    document: &MkMacroDocument,
+    id: u64,
+    subset: &MkInvocationSubset,
+    dirty: bool,
+) -> bool {
+    editor_run_profile(document, id, true, subset, dirty).is_ok()
+}
+
+pub(super) fn editor_debug_supported(document: &MkMacroDocument, id: u64) -> bool {
+    PreparedExplicitRun::required_debug_kind(document, id).is_ok()
+        || PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok()
+}
+
+fn compile_editor_debug_subset(
+    baseline: &MkMacroAuthoringBaseline,
+    id: u64,
+    subset: &MkInvocationSubset,
+) -> multi_launcher::mkmacro::ExecResult<PreparedExplicitRun> {
+    match editor_run_profile(baseline.document(), id, true, subset, false)? {
+        EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_debug_subset(baseline, id, subset),
+        EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
+            baseline, id, true, subset, Default::default(),
+        ),
+    }
+}
+
 impl NormalSubsets {
     fn checked(document: &MkMacroDocument, id: u64, ids: &std::collections::BTreeSet<u64>, dirty: bool) -> Self {
         if dirty || id == 0 || ids.is_empty() { return Self::default(); }
         let Some(item) = document.macros.iter().find(|item| item.id == id) else { return Self::default() };
+        let local_only = item.steps.iter().all(|step| matches!(step.action,
+            MkAction::Delay(_) | MkAction::SetVariable { .. }))
+            && matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput));
+        let visual = !local_only && item.steps.iter().all(|step| !matches!(step.action, MkAction::UnsetVariable { .. }))
+            && PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok();
         if !item.enabled || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
-            || !item.steps.iter().all(|step| matches!(step.action,
-                MkAction::Delay(_) | MkAction::SetVariable { .. }))
-            || !step_fields::flat_step_rows(&item.steps)
-            || !matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput))
+            || !(local_only || visual) || !step_fields::flat_step_rows(&item.steps)
         { return Self::default(); }
         let Some(selected) = selected_step_subset(Some(item), ids) else { return Self::default() };
         let Some(&first) = ids.first() else { return Self::default() };
@@ -1102,7 +1198,7 @@ impl Manager {
                                 check_marker_subset(&document, macro_id, *step_id)
                                     .map_err(anyhow::Error::msg)?;
                             }
-                            MarkerSubsetCheck::Debug(PreparedExplicitRun::compile_debug_subset(
+                            MarkerSubsetCheck::Debug(compile_editor_debug_subset(
                                 &baseline,
                                 macro_id,
                                 &subset,
@@ -1498,18 +1594,11 @@ impl Manager {
         };
         let dirty = self.dirty(cx);
         if normal_subset && dirty { return; }
-        let kind = match if debug {
-            if dirty {
-                PreparedExplicitRun::classify_debug_subset_draft(&self.draft, id, &subset)
-            } else {
-                PreparedExplicitRun::required_debug_kind_for_subset(&self.draft, id, &subset)
-            }
-        } else {
-            PreparedExplicitRun::required_kind(&self.draft, id)
-        } {
-            Ok(kind) => kind,
+        let profile = match editor_run_profile(&self.draft, id, debug, &subset, dirty) {
+            Ok(profile) => profile,
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
         };
+        let kind = profile.kind();
         if normal_subset && kind != ExplicitRunKind::NoInput { return; }
         let parameters = &self.selected().expect("selected macro checked above").signature.parameters;
         let outputs = &self.selected().expect("selected macro checked above").signature.outputs;
@@ -1564,10 +1653,10 @@ impl Manager {
                 let mut saved = false;
                 let result = (|| -> anyhow::Result<PreparedExplicitRun> {
                     if dirty {
-                        let checked_kind = if debug {
-                            PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?
-                        } else {
-                            PreparedExplicitRun::check_draft(&draft, id)?
+                        let checked_kind = match profile {
+                            EditorRunProfile::Visual => PreparedExplicitRun::validate_visual_draft(&draft, id, &worker_subset)?,
+                            EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
+                            EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
                         anyhow::ensure!(checked_kind == kind,
                             "The macro action profile changed before Run.");
@@ -1582,9 +1671,14 @@ impl Manager {
                     let canonical_subset = remap_step_subset_positions(
                         baseline.document(), id, &subset_positions,
                     ).map_err(anyhow::Error::msg)?;
-                    let prepared = PreparedExplicitRun::compile_with_arguments(
-                        &baseline, id, debug, &canonical_subset, arguments,
-                    )?;
+                    let prepared = match profile {
+                        EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_with_arguments(
+                            &baseline, id, debug, &canonical_subset, arguments,
+                        ),
+                        EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
+                            &baseline, id, debug, &canonical_subset, arguments,
+                        ),
+                    }?;
                     anyhow::ensure!(prepared.kind() == kind, "The saved macro action profile changed before Run.");
                     runtime_for_store(&lifetime, store.clone());
                     Ok(prepared)

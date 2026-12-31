@@ -34,26 +34,72 @@ fn same_mount(source: &utility_mount::MountReceipt, current: &utility_mount::Mou
     source.is_current() && source.matches(current)
 }
 
-struct FolderBasis {
-    mount: utility_mount::MountReceipt,
-    receipt: Receipt,
-    draft: EntityId,
-    field: EntityId,
-    value: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Browse {
+    OpenFolder,
+    Program,
+    WorkingDirectory,
 }
 
-impl FolderBasis {
+struct PathEdit {
+    first: Option<String>,
+    directory: Option<String>,
+}
+
+impl Browse {
+    fn field_count(self, payload: &action_draft::Payload) -> Option<usize> {
+        match (self, payload) {
+            (Self::OpenFolder, action_draft::Payload::OpenFolder(_)) => Some(1),
+            (Self::Program | Self::WorkingDirectory, action_draft::Payload::Process { .. }) => {
+                Some(action_draft::PROCESS_FIELD_COUNT)
+            }
+            _ => None,
+        }
+    }
+
+    fn fields(self, editor: &Editor) -> Option<&[Entity<InputState>]> {
+        let count = self.field_count(&editor.payload)?;
+        if editor.payload_field_count != count { return None; }
+        editor.fields.get(..count)
+    }
+
+    fn selection(self, path: &Path, directory: &str) -> Result<PathEdit, &'static str> {
+        match self {
+            Self::OpenFolder => Ok(PathEdit { first: folder_choice(Some(path))?, directory: None }),
+            Self::WorkingDirectory => Ok(PathEdit { first: None, directory: folder_choice(Some(path))? }),
+            Self::Program => {
+                if !path.is_absolute() || path.file_name().is_none() {
+                    return Err("Select an absolute program path.");
+                }
+                // Process arguments and working directory interpolate variables.
+                // The executable itself is passed literally to Command::new.
+                let program = path.to_str().ok_or("The selected program path is not Unicode text.")?;
+                Ok(PathEdit {
+                    first: Some(program.to_owned()),
+                    directory: if directory.trim().is_empty() { folder_choice(path.parent())? } else { None },
+                })
+            }
+        }
+    }
+}
+
+struct BrowseBasis {
+    mount: utility_mount::MountReceipt,
+    receipt: Receipt,
+    target: Browse,
+    draft: EditorDraftReceipt,
+}
+
+impl BrowseBasis {
     fn current(&self, pane: &Pane, cx: &App) -> bool {
         same_mount(&self.mount, &pane.mount)
             && self.receipt == pane.receipt
             && !pane.rehosting
             && pane.editor.as_ref().is_some_and(|editor| {
-                matches!(editor.payload, action_draft::Payload::OpenFolder(_))
-                    && editor.comment.entity_id() == self.draft
-                    && editor.fields.first().is_some_and(|field| {
-                        field.entity_id() == self.field
-                            && field.read(cx).value().as_str() == self.value
-                    })
+                self.target.fields(editor).is_some_and(|fields| {
+                    !fields.iter().any(|input| input.read(cx).has_active_composition())
+                        && self.draft.matches(editor, fields, cx)
+                })
             })
     }
 }
@@ -81,7 +127,10 @@ impl Pane {
             _ => return Empty.into_any_element(),
         };
         let enabled = self.interactive(cx);
-        let value = editor.fields[0].read(cx).value();
+        let Some(field) = editor.fields.first().filter(|_| editor.payload_field_count == 1) else {
+            return Label::new("The path field is unavailable. Reopen the action.").into_any_element();
+        };
+        let value = field.read(cx).value();
         let error = valid(value.as_str())
             .err()
             .map(|error| error.safe_message(field_kind));
@@ -96,20 +145,13 @@ impl Pane {
             .child(Label::new(label).id("mkmacro-direct-open-target-label"))
             .child(
                 div().flex_1().min_w(px(120.)).max_w(px(420.)).child(
-                    Input::new(&editor.fields[0])
+                    Input::new(field)
                         .aria_label(label)
                         .disabled(!enabled),
                 ),
             );
         let row = if field_kind == DirectOpenField::FolderPath {
-            row.child(
-                Button::new("mkmacro-open-folder-browse")
-                    .label("Browse…")
-                    .disabled(!enabled)
-                    .on_click(
-                        cx.listener(|pane, _, window, cx| pane.browse_open_folder(window, cx)),
-                    ),
-            )
+            row.child(self.browse_button(Browse::OpenFolder, editor, cx))
         } else {
             row
         };
@@ -146,26 +188,33 @@ impl Pane {
             .into_any_element()
     }
 
-    fn browse_open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.in_host(window) || !self.interactive(cx) {
+    pub(super) fn browse_button(&self, target: Browse, editor: &Editor, cx: &Context<Self>) -> AnyElement {
+        let (id, label) = match target {
+            Browse::OpenFolder => ("mkmacro-open-folder-browse", "Browse for folder"),
+            Browse::Program => ("mkmacro-process-program-browse", "Browse for program"),
+            Browse::WorkingDirectory => ("mkmacro-process-directory-browse", "Browse for working directory"),
+        };
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = editor.comment.entity_id();
+        Button::new(id).label("Browse…").accessibility_label(label)
+            .disabled(!self.interactive(cx))
+            .on_click(cx.listener(move |pane, _, window, cx| {
+                let Some(editor) = pane.editor.as_ref().filter(|editor| editor.comment.entity_id() == draft) else { return };
+                let Some(fields) = target.fields(editor) else { return };
+                let basis = BrowseBasis {
+                    mount: mount.clone(), receipt, target,
+                    draft: EditorDraftReceipt::capture(editor, fields, cx),
+                };
+                pane.browse_path(basis, window, cx);
+            })).into_any_element()
+    }
+
+    fn browse_path(&mut self, basis: BrowseBasis, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_host(window) || !self.interactive(cx) || !basis.current(self, cx) {
             return;
         }
-        let Some(editor) = &self.editor else {
-            return;
-        };
-        if !matches!(editor.payload, action_draft::Payload::OpenFolder(_)) {
-            return;
-        }
-        let Some(field) = editor.fields.first() else {
-            return;
-        };
-        let basis = FolderBasis {
-            mount: self.mount.clone(),
-            receipt: self.receipt,
-            draft: editor.comment.entity_id(),
-            field: field.entity_id(),
-            value: field.read(cx).value().to_string(),
-        };
+        let target = basis.target;
         let Some(native) = checked_active_dialog_owner(window)
             .ok()
             .flatten()
@@ -173,7 +222,7 @@ impl Pane {
         else {
             if let Some(editor) = self.editor.as_mut() {
                 editor.error =
-                    Some("Activate the Action Editor before browsing for a folder.".into());
+                    Some("Activate the Action Editor before browsing.".into());
             }
             cx.notify();
             return;
@@ -208,7 +257,10 @@ impl Pane {
             {
                 return None;
             }
-            picker.pick_folder()
+            match target {
+                Browse::Program => picker.add_filter("Executable", &["exe", "bat", "cmd", "com"]).pick_file(),
+                Browse::OpenFolder | Browse::WorkingDirectory => picker.pick_folder(),
+            }
         });
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -235,28 +287,22 @@ impl Pane {
                         None => pane.picker_parent_interactive(cx),
                     };
                 pane.folder_picker = None;
-                if current {
-                    match folder_choice(selected.as_deref()) {
-                        Ok(Some(value)) => {
-                            let Some(field) = pane
-                                .editor
-                                .as_ref()
-                                .and_then(|editor| editor.fields.first())
-                                .cloned()
-                            else {
-                                return;
-                            };
-                            field.update(cx, |field, cx| field.set_value(value, window, cx));
-                            if let Some(editor) = pane.editor.as_mut() {
-                                editor.error = None;
+                if current && let Some(path) = selected.as_deref()
+                    && let Some(editor) = pane.editor.as_mut()
+                    && let Some(fields) = target.fields(editor)
+                {
+                    let directory = fields.get(action_draft::PROCESS_WORKING_DIRECTORY_FIELD)
+                        .map(|field| field.read(cx).value()).unwrap_or_default();
+                    match target.selection(path, directory.as_str()) {
+                        Ok(edit) => {
+                            for (index, value) in [(0, edit.first), (action_draft::PROCESS_WORKING_DIRECTORY_FIELD, edit.directory)] {
+                                if let (Some(field), Some(value)) = (fields.get(index), value) {
+                                    field.update(cx, |field, cx| field.set_value(value, window, cx));
+                                }
                             }
+                            editor.error = None;
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            if let Some(editor) = pane.editor.as_mut() {
-                                editor.error = Some(error.into());
-                            }
-                        }
+                        Err(error) => editor.error = Some(error.into()),
                     }
                 }
                 cx.notify();
@@ -279,7 +325,7 @@ impl Pane {
 mod tests {
     use super::super::child_interaction_allowed;
     use super::{
-        action_draft, action_edit_matches, folder_choice, same_attempt, same_mount, utility_mount,
+        Browse, action_draft, action_edit_matches, folder_choice, same_attempt, same_mount, utility_mount,
     };
     use multi_launcher::mkmacro::{MkAction, MkOpenFolderPayload, MkOpenUrlPayload};
     use std::{path::Path, sync::Arc};
@@ -378,6 +424,44 @@ mod tests {
         }
         let folder = Payload::from_action(action_draft::Kind::OpenFolder.default_action()).unwrap();
         assert!(folder.compose([""]).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_program_browse_keeps_literal_program_and_only_infers_a_blank_directory() {
+        let parent = std::env::temp_dir().join("tools ${name}");
+        let path = parent.join("tool ${literal}.exe");
+        for blank in ["", "   "] {
+            let edit = Browse::Program.selection(&path, blank).unwrap();
+            assert_eq!(edit.first.as_deref(), path.to_str());
+            assert_eq!(edit.directory, folder_choice(Some(&parent)).unwrap());
+            assert!(edit.directory.unwrap().ends_with("tools $${name}"));
+        }
+        let explicit = Browse::Program.selection(&path, "${current_folder}").unwrap();
+        assert_eq!(explicit.first.as_deref(), path.to_str());
+        assert_eq!(explicit.directory, None);
+        let directory = Browse::WorkingDirectory.selection(&parent, "old").unwrap();
+        assert_eq!(directory.first, None);
+        assert_eq!(directory.directory, folder_choice(Some(&parent)).unwrap());
+        for target in [Browse::Program, Browse::WorkingDirectory] {
+            assert!(target.selection(Path::new("relative"), "").is_err());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_browse_rejects_replacement_payloads_even_with_the_same_field_count() {
+        use action_draft::{Kind, Payload};
+        let process = Payload::from_action(Kind::Process.default_action()).unwrap();
+        let folder = Payload::from_action(Kind::OpenFolder.default_action()).unwrap();
+        let url = Payload::from_action(Kind::OpenUrl.default_action()).unwrap();
+        let launcher = Payload::from_action(Kind::LauncherCommand.default_action()).unwrap();
+        assert_eq!(Browse::OpenFolder.field_count(&folder), Some(1));
+        assert_eq!(Browse::OpenFolder.field_count(&url), None);
+        assert_eq!(Browse::OpenFolder.field_count(&launcher), None);
+        for target in [Browse::Program, Browse::WorkingDirectory] {
+            assert_eq!(target.field_count(&process), Some(3));
+            assert_eq!(target.field_count(&folder), None);
+            assert_eq!(target.field_count(&launcher), None);
+        }
     }
 
     #[test]

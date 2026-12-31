@@ -208,7 +208,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.review.is_some() || self.composing_review_text(cx) {
+        if self.review.is_some() || self.composing_editor_input(cx) {
             return;
         }
         let Some(root) = self.root.upgrade() else { return };

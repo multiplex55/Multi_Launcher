@@ -1,5 +1,6 @@
 use super::*;
 use action_draft::Payload;
+use action_draft::play_sound_supported as sound_supported;
 use multi_launcher::sound::SOUND_NAMES;
 
 fn sound_choices() -> impl Iterator<Item = &'static str> {
@@ -7,10 +8,6 @@ fn sound_choices() -> impl Iterator<Item = &'static str> {
         .iter()
         .copied()
         .filter(|name| *name != "None")
-}
-
-fn sound_supported(sound: &str) -> bool {
-    sound != "None" && SOUND_NAMES.contains(&sound)
 }
 
 fn preview_sound(
@@ -243,7 +240,15 @@ mod tests {
             );
             let draft = action_draft::Payload::from_action(original.clone()).unwrap();
             assert!(draft.values().is_empty());
-            assert_eq!(draft.compose([]), Ok(original));
+            if sound_supported(sound) {
+                assert_eq!(draft.compose([]), Ok(original));
+            } else {
+                assert!(draft.compose([]).is_err());
+                let action_draft::Payload::PlaySound(payload) = draft else {
+                    panic!("expected the Play Sound draft");
+                };
+                assert_eq!(payload.sound, sound, "loading must preserve the saved value");
+            }
         }
 
         let draft = action_draft::Payload::from_action(
@@ -280,12 +285,9 @@ mod tests {
         };
         assert!(select_sound(&mut payload.sound, "Retired.wav", "Alarm07.wav"));
         drop(cancelled);
-        assert_eq!(
-            action_draft::Payload::from_action(original.clone())
-                .unwrap()
-                .compose([]),
-            Ok(original.clone()),
-        );
+        let MkAction::PlaySound(saved) = &original else { panic!("expected saved Play Sound"); };
+        assert_eq!(saved.sound, "Retired.wav", "Cancel must preserve the saved value");
+        assert!(action_draft::Payload::from_action(original.clone()).unwrap().compose([]).is_err());
 
         let mut applied = action_draft::Payload::from_action(original.clone()).unwrap();
         let action_draft::Payload::PlaySound(payload) = &mut applied else {

@@ -21,6 +21,7 @@ use crate::activity::{
     ActivityTask,
 };
 mod summary;
+mod visual_profile;
 use anyhow::{Result, anyhow};
 use once_cell::sync::Lazy;
 #[cfg(test)]
@@ -493,6 +494,51 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    /// Check the opt-in, read-only visual profile used by the GPUI editor.
+    /// Existing explicit, hotkey, and unattended admission remains unchanged.
+    pub fn check_visual_draft(
+        document: &super::MkMacroDocument,
+        id: u64,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<ExplicitRunKind> {
+        visual_profile::check(document, id, subset).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Compile the draft before an authoring save, including structural validation.
+    pub fn validate_visual_draft(
+        document: &super::MkMacroDocument,
+        id: u64,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<ExplicitRunKind> {
+        visual_profile::compile(document, id, subset).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Prepare the exact saved program for an explicitly requested visual run.
+    pub fn compile_visual_with_arguments(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        debug: bool,
+        subset: &MkInvocationSubset,
+        arguments: MkInvocationValues,
+    ) -> ExecResult<Self> {
+        let (expected, program) = visual_profile::compile(baseline.document(), id, subset)?;
+        let prepared = super::prepare_parameters(
+            &expected.signature.parameters,
+            &expected.signature.outputs,
+            &arguments,
+        )?;
+        prepared.clone().into_variables(&expected.signature.parameters)?;
+        Ok(Self {
+            expected,
+            program,
+            baseline: baseline.clone(),
+            kind: ExplicitRunKind::NoInput,
+            mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
+            subset: subset.clone(),
+            arguments: prepared.values,
+        })
+    }
+
     pub fn required_kind(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
         Self::classify(document, id, ExplicitRunMode::Run).map(|(_, kind)| kind)
     }

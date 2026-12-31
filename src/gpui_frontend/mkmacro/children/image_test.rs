@@ -2,6 +2,45 @@ use super::*;
 use multi_launcher::mkmacro::{ImageSearchMatch, MkAction, MkImagePayload};
 use std::{sync::atomic::Ordering, time::Duration};
 
+#[derive(Clone)]
+pub(super) enum VisualTestBasis {
+    Action(EditorDraftReceipt),
+    Condition(super::condition::VisualTarget),
+}
+
+impl VisualTestBasis {
+    pub(super) fn matches(&self, pane: &Pane, cx: &App) -> bool {
+        match self {
+            Self::Action(basis) => pane.editor.as_ref().is_some_and(|editor| {
+                basis.matches(editor, &editor.fields, cx)
+                    && editor.fields.iter().all(|field| !field.read(cx).has_active_composition())
+            }),
+            Self::Condition(target) => target.test_condition(pane, cx).is_some(),
+        }
+    }
+}
+
+fn condition_image_payload(target: &super::condition::VisualTarget, pane: &Pane, cx: &App)
+    -> Result<MkImagePayload, String>
+{
+    let Some(multi_launcher::mkmacro::MkCondition::ImageSearch { search, .. }) =
+        target.test_condition(pane, cx) else { return Err("The image condition changed.".into()); };
+    image_condition_payload(search)
+}
+
+fn image_condition_payload(search: multi_launcher::mkmacro::MkImageSearchCondition)
+    -> Result<MkImagePayload, String>
+{
+    let MkAction::ImageFind(mut payload) = action_draft::Kind::ImageFind.default_action()
+        else { return Err("The image search is unavailable.".into()); };
+    payload.image = search.image;
+    payload.region = search.region;
+    payload.tolerance = search.tolerance;
+    payload.alpha = search.alpha;
+    payload.return_point = search.return_point;
+    Ok(payload)
+}
+
 fn image_test_payload(editor: &Editor, cx: &App) -> Result<MkImagePayload, String> {
     if !matches!(editor.payload, action_draft::Payload::Image { .. })
         || editor
@@ -72,6 +111,99 @@ fn classify_image_test(result: Result<Option<ImageSearchMatch>, String>) -> Imag
 }
 
 impl Pane {
+    pub(super) fn nested_region_preview_control(&self, target: super::condition::VisualTarget,
+        cx: &mut Context<Self>) -> AnyElement
+    {
+        let click_target = target.clone();
+        Button::new(("nested-preview-region", target.node_id())).label("Preview Region").small()
+            .disabled(!self.interactive(cx) || target.test_region(self, cx).is_none())
+            .on_click(cx.listener(move |pane, _, window, cx| {
+                pane.start_nested_region_preview(click_target.clone(), window, cx);
+            })).into_any_element()
+    }
+
+    fn start_nested_region_preview(&mut self, target: super::condition::VisualTarget,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        if !self.interactive(cx) || !self.in_host(window) { return; }
+        let Some(region) = target.test_region(self, cx) else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let root = root.read(cx);
+        if root.ocr_session.is_some() || root.mkmacro_region_overlay.get().is_some_and(|overlay| overlay.has_pending_selector()) {
+            self.region_capture_error = Some(crate::gpui_frontend::ocr_selection::WAIT.into());
+            cx.notify();
+            return;
+        }
+        #[cfg(windows)]
+        let bounds = {
+            use multi_launcher::mkmacro::ScreenCaptureBackend;
+            multi_launcher::mkmacro::WindowsScreenCaptureBackend::system().region_bounds(&region)
+                .map_err(|error| error.to_string())
+        };
+        #[cfg(not(windows))]
+        let bounds: Result<multi_launcher::mkmacro::ScreenRect, String> =
+            Err("Screen preview is available only on Windows.".into());
+        let bounds = match bounds {
+            Ok(bounds) => bounds,
+            Err(error) => { self.region_capture_error = Some(error); cx.notify(); return; }
+        };
+        let Some(permit) = root.restart_admission.admit() else { return; };
+        let admission = root.restart_admission.clone();
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let native = self.native_host;
+        let popout = self.popout;
+        let mount = self.mount.clone();
+        let overlay = root.mkmacro_region_overlay.get_or_init(Default::default);
+        let operation = match region {
+            multi_launcher::mkmacro::SearchRegion::Window { .. } => overlay.preview_window(bounds, false),
+            multi_launcher::mkmacro::SearchRegion::ClientArea { .. } => overlay.preview_window(bounds, true),
+            _ => overlay.preview(bounds),
+        };
+        let token = Arc::new(());
+        self.image_picker = Some(token.clone());
+        self.region_capture_error = None;
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            loop {
+                let Some(view) = weak.upgrade() else { break };
+                let current = view.update(cx, |pane, cx| {
+                    mount.is_current() && mount.matches(&pane.mount) && pane.native_host == native
+                        && image_test_token_current(pane.image_picker.as_ref(), &token)
+                        && !admission.is_fenced()
+                        && json_utility::native_host_current(&visibility, revision, native, popout)
+                        && target.test_region(pane, cx).is_some()
+                });
+                if !current || operation.poll_selection().is_some() { break; }
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+            if let Some(view) = weak.upgrade() {
+                let _ = view.update(cx, |pane, cx| {
+                    if image_test_token_current(pane.image_picker.as_ref(), &token) {
+                        pane.image_picker = None;
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn nested_visual_test_control(&self, target: super::condition::VisualTarget,
+        image: bool, cx: &mut Context<Self>) -> AnyElement
+    {
+        let action = target.clone();
+        if !image { return self.nested_ocr_test_control(target, cx); }
+        Button::new(("condition-test-image", target.node_id()))
+            .label("Test Image Search").small()
+            .disabled(!self.interactive(cx) || self.image_picker.is_some()
+                || condition_image_payload(&target, self, cx).is_err())
+            .on_click(cx.listener(move |pane, _, window, cx| {
+                pane.start_image_test(Some(action.clone()), window, cx);
+            })).into_any_element()
+    }
+
     pub(super) fn image_test_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount.clone();
         let draft = self
@@ -97,20 +229,21 @@ impl Pane {
                         .map(|editor| editor.comment.entity_id())
                         == draft
                 {
-                    pane.start_image_test(window, cx);
+                    pane.start_image_test(None, window, cx);
                 }
             }))
             .into_any_element()
     }
 
-    fn start_image_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.interactive(cx) || !self.in_host(window) {
+    fn start_image_test(&mut self, target: Option<super::condition::VisualTarget>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive(cx) || !self.in_host(window) || self.image_picker.is_some() {
             return;
         }
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
-        let payload = match image_test_payload(editor, cx) {
+        let payload = match target.as_ref().map_or_else(|| image_test_payload(editor, cx),
+            |target| condition_image_payload(target, self, cx)) {
             Ok(payload) => payload,
             Err(error) => {
                 self.region_capture_error = Some(error);
@@ -118,7 +251,9 @@ impl Pane {
                 return;
             }
         };
-        let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
+        let basis = target.map_or_else(
+            || VisualTestBasis::Action(EditorDraftReceipt::capture(editor, &editor.fields, cx)),
+            VisualTestBasis::Condition);
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
@@ -207,13 +342,7 @@ impl Pane {
                         .manager
                         .upgrade()
                         .is_some_and(|manager| manager.read(cx).selected == Some(macro_id))
-                    || !pane.editor.as_ref().is_some_and(|editor| {
-                        basis.matches(editor, &editor.fields, cx)
-                            && editor
-                                .fields
-                                .iter()
-                                .all(|field| !field.read(cx).has_active_composition())
-                    })
+                    || !basis.matches(pane, cx)
                 {
                     return;
                 }
@@ -241,16 +370,19 @@ impl Pane {
                         ImageTestResult::Error(error) => pane.region_capture_error = Some(error),
                     }
                 }
-            });
-            let _ = view.update(cx, |pane, cx| {
-                if image_test_token_current(pane.image_picker.as_ref(), &token) {
-                    pane.image_picker = None;
+                if preview.is_some() {
+                    pane.image_picker = Some(token.clone());
                     cx.notify();
                 }
             });
             if let Some(operation) = preview {
                 loop {
+                    let current = view.update(cx, |pane, cx| {
+                        image_test_token_current(pane.image_picker.as_ref(), &token)
+                            && basis.matches(pane, cx)
+                    });
                     if operation.poll_selection().is_some()
+                        || !current
                         || !mount.is_current()
                         || admission.is_fenced()
                     {
@@ -261,6 +393,12 @@ impl Pane {
                         .await;
                 }
             }
+            let _ = view.update(cx, |pane, cx| {
+                if image_test_token_current(pane.image_picker.as_ref(), &token) {
+                    pane.image_picker = None;
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -271,10 +409,28 @@ impl Pane {
 mod tests {
     use super::{
         ImageTestResult, classify_image_test, dispatch_image_test_preview,
-        image_test_receipt_current, image_test_token_current, utility_mount,
+        image_condition_payload, image_test_receipt_current, image_test_token_current, utility_mount,
     };
     use multi_launcher::mkmacro::{ImageSearchMatch, MkPoint, ScreenRect};
     use std::sync::Arc;
+
+    #[::core::prelude::v1::test]
+    fn condition_test_preserves_visual_settings_without_action_outputs() {
+        use multi_launcher::mkmacro::{AlphaPolicy, MkImageRef, MkImageSearchCondition, ReturnPoint, SearchRegion};
+        let search = MkImageSearchCondition {
+            image: MkImageRef::new("reference.png").unwrap(),
+            region: SearchRegion::Monitor { index: 2 },
+            tolerance: 37,
+            alpha: AlphaPolicy::Ignore,
+            return_point: ReturnPoint::TopLeft,
+        };
+        let payload = image_condition_payload(search.clone()).unwrap();
+        assert_eq!(payload.image, search.image);
+        assert_eq!(payload.region, search.region);
+        assert_eq!(payload.tolerance, search.tolerance);
+        assert_eq!(payload.alpha, search.alpha);
+        assert_eq!(payload.return_point, search.return_point);
+    }
 
     #[::core::prelude::v1::test]
     fn retired_image_test_cannot_complete_a_new_request() {

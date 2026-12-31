@@ -11,6 +11,14 @@ pub(super) enum Draft {
 }
 
 impl Draft {
+    pub(super) fn region(&self, values: &[&str]) -> Result<multi_launcher::mkmacro::SearchRegion, &'static str> {
+        match self {
+            Self::Image(s) => action_draft::compose_visual_region(&s.region, values),
+            Self::Ocr(s) => action_draft::compose_visual_region(&s.search.region, values),
+            Self::Pixel(_) => Err("A pixel target has no search region."),
+        }
+    }
+
     pub(super) fn from_condition(condition: MkCondition) -> Option<Self> {
         match condition {
             MkCondition::ImageSearch { search, .. } => Some(Self::Image(search)),
@@ -89,12 +97,6 @@ impl Draft {
     }
     pub(super) fn select_target(&mut self, target: ClickTarget) {
         if let Self::Pixel(p) = self {
-            if p.target() == ClickTarget::Retained {
-                *p = action_draft::pixel_draft::PixelCheckDraft::new(
-                    multi_launcher::mkmacro::MkCoordinateTarget::Screen { point: Default::default() },
-                    String::new(), 0,
-                );
-            }
             p.select_target(target);
         }
     }

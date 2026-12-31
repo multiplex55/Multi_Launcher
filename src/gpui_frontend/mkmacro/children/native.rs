@@ -223,6 +223,7 @@ impl Pane {
         source: &utility_mount::MountReceipt,
     ) -> Result<Option<u64>, String> {
         if !self.rehosting
+            || self.image_crop.is_some()
             || !source.is_current()
             || !self.mount.matches(source)
             || self.transfer.is_some()
@@ -248,6 +249,9 @@ impl Pane {
     ) -> Result<(), String> {
         if !self.replaces_current(ticket, source, destination, window) {
             return Err("The macro companion destination changed.".into());
+        }
+        if self.image_crop.is_some() || self.composing_editor_input(cx) {
+            return Err("Finish the current edit before moving the macro companion.".into());
         }
         let mut fields = Vec::new();
         for field in self.inputs() {
@@ -425,10 +429,14 @@ impl Pane {
             if matches!(
                 &delay.payload,
                 action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
-                    | action_draft::Payload::Notify(_)
+                    | action_draft::Payload::Notify(_) | action_draft::Payload::OpenFolder(_)
+                    | action_draft::Payload::OpenUrl(_)
             ) {
                 self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
             }
+            self._notify_description_observer = notify::observe_description(
+                &delay.payload, delay.text.as_ref(), cx,
+            );
             if let Some(index) = delay.payload.clipboard_observed_field() {
                 self._filter_observer = Some(cx.observe(&delay.fields[index], |_, _, cx| cx.notify()));
             }
@@ -439,6 +447,7 @@ impl Pane {
         self.observe_click_matcher(window, cx);
         self.observe_launcher_query(window, cx);
         self.observe_process_arguments(window, cx);
+        self.defer_image_initialization(window, cx);
         cx.notify();
         Ok(())
     }
@@ -607,8 +616,8 @@ impl Pane {
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.in_host(window) || !self.interactive(cx)
-            || (self.review.is_some() && (self.composing_review_text(cx)
-                || window.has_active_dialog(cx) || window.has_active_prompt()))
+            || self.image_crop.is_some() || self.composing_editor_input(cx)
+            || window.has_active_dialog(cx) || window.has_active_prompt()
         {
             return;
         }

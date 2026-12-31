@@ -71,7 +71,12 @@ fn add_macro(document: &mut MkMacroDocument) -> Option<u64> {
 }
 
 fn action_edit_matches(original: &MkAction, replacement: &MkAction) -> bool {
-    if matches!((original, replacement), (MkAction::WindowState { .. }, MkAction::WindowState { .. })) {
+    // Capturing a chord or a single key converts the existing editor in place.
+    if matches!((original, replacement),
+        (MkAction::WindowState { .. }, MkAction::WindowState { .. })
+        | (MkAction::KeyPress(_), MkAction::Hotkey(_))
+        | (MkAction::Hotkey(_), MkAction::KeyPress(_))
+    ) {
         return true;
     }
     match (
@@ -1773,7 +1778,9 @@ impl Manager {
             return;
         };
         let binding_context = match &payload {
-            action_draft::Payload::Return(_) | action_draft::Payload::CallMacro(_)
+            action_draft::Payload::MouseClick { .. } | action_draft::Payload::MouseMove(_)
+                | action_draft::Payload::MouseDrag(_) | action_draft::Payload::PixelCheck(_)
+                | action_draft::Payload::Return(_) | action_draft::Payload::CallMacro(_)
                 | action_draft::Payload::WriteClipboardText(_) =>
                 Some(children::BindingContext::capture(self, item, step, &payload)),
             _ => None,
@@ -3028,13 +3035,7 @@ impl Manager {
         let recording_review_blocks_playback = self.recording_review_block_reason().is_some();
         let active = self.active_run(cx);
         let active_state = self.active_run_state(cx);
-        let debug_supported = self.selected.is_some_and(|id| {
-            multi_launcher::mkmacro::runtime::PreparedExplicitRun::required_debug_kind(
-                &self.draft,
-                id,
-            )
-            .is_ok()
-        });
+        let debug_supported = self.selected.is_some_and(|id| playback::editor_debug_supported(&self.draft, id));
         let recording_review_available = self.has_recording_review()
             || !matches!(multi_launcher::mkmacro::runtime::recording_review_pending(), Ok(false));
         div()
@@ -3568,6 +3569,19 @@ mod tests {
         assert_eq!(direct.after_dismissal(true), Child::Catalog);
         assert_eq!(direct.after_dismissal(false), Child::None);
         assert_eq!(Child::Catalog.after_dismissal(false), Child::None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_capture_allows_only_press_and_hotkey_conversions() {
+        use multi_launcher::mkmacro::MkKey;
+        let key = MkAction::KeyPress(MkKey::Enter);
+        let chord = MkAction::Hotkey(vec![MkKey::Control, MkKey::Enter]);
+        assert!(action_edit_matches(&key, &chord));
+        assert!(action_edit_matches(&chord, &key));
+        for edge in [MkAction::KeyDown(MkKey::Enter), MkAction::KeyUp(MkKey::Enter)] {
+            assert!(!action_edit_matches(&edge, &chord));
+            assert!(!action_edit_matches(&key, &edge));
+        }
     }
 
     #[test]
