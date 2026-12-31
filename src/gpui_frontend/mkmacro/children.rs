@@ -689,6 +689,13 @@ impl Pane {
                 )
             })
             .collect();
+        if let Some(fields) = editor.search_output_fields() {
+            self.click_matcher_observers.extend(fields.iter().map(|field| {
+                cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) { cx.notify(); }
+                })
+            }));
+        }
         if matches!(editor.payload, action_draft::Payload::MouseClick { .. } | action_draft::Payload::MouseMove(_)) {
             if let Some(field) = editor.fields.get(action_draft::CLICK_PROCESS) {
                 let draft = editor.comment.entity_id();
@@ -1584,6 +1591,10 @@ impl Pane {
         };
         if !editor.has_common_fields() {
             editor.error = Some("Action fields changed. Cancel and reopen this step.".into());
+            cx.notify();
+            return;
+        }
+        if editor.search_output_error(cx).is_some() {
             cx.notify();
             return;
         }
@@ -3060,6 +3071,7 @@ impl Pane {
                     .child(field(13, "Timeout (ms, 0 = unlimited)"))
                     .child(field(14, "Poll interval (ms)"))
                     .child(choice(15, "When not found", &["Continue", "Fail"], cx))
+                    .child(self.image_auto_populate_control(cx))
                     .child(field(16, "Found variable (optional)"))
                     .child(field(17, "Point variable (optional)"))
                     .child(field(18, "X variable (optional)"))
@@ -3573,7 +3585,8 @@ impl Pane {
                 .border_color(appearance::to_hsla(appearance::current(cx).palette.control_border)));
         if let Some(editor) = &self.editor {
             let shown = shown.clone();
-            let invalid = !editor.has_common_fields() || editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx)
+            let invalid = !editor.has_common_fields() || editor.search_output_error(cx).is_some()
+                || editor.notify_title_empty(cx) || editor.clipboard_prompt_destination_invalid(cx)
                 || matches!(&editor.payload, action_draft::Payload::PlaySound(payload) if !action_draft::play_sound_supported(&payload.sound))
                 || editor.clipboard_write_diagnostic(cx).is_some_and(|(severity, _)| severity == multi_launcher::mkmacro::DiagnosticSeverity::Fatal);
             footer = footer.child(

@@ -1,11 +1,12 @@
 use super::*;
 use image::ImageDecoder;
-use std::{collections::VecDeque, fs::File, io::Read};
+use std::{cell::Cell, collections::{HashMap, VecDeque}, fs::File, io::Read, time::{Duration, Instant, SystemTime}};
 
 mod library;
 
 const PREVIEW_CACHE_SIZE: usize = 12;
 const PREVIEW_JOBS: usize = 2;
+const VALIDATE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_PREVIEW_FILE_BYTES: u64 =
     multi_launcher::mkmacro::MAX_DECODED_RGBA_BYTES + 1024 * 1024;
 
@@ -21,6 +22,10 @@ pub(in crate::gpui_frontend::mkmacro::children) struct ImageAssetPreview {
     entries: VecDeque<(MkImageRef, PreviewState)>,
     // Jobs remain charged until completion even when a refresh discards their entries.
     jobs: Vec<Rc<()>>,
+    validations: HashMap<MkImageRef, Validation>,
+    reload: Vec<MkImageRef>,
+    waiting_for_load: Cell<bool>,
+    test_reference: Option<(MkImageRef, Rc<()>)>,
     query_observer: Option<gpui::Subscription>,
     field_observer: Option<gpui::Subscription>,
     library_scroll: gpui::ScrollHandle,
@@ -31,11 +36,35 @@ impl Default for ImageAssetPreview {
         Self {
             entries: VecDeque::new(),
             jobs: Vec::new(),
+            validations: HashMap::new(),
+            reload: Vec::new(),
+            waiting_for_load: Cell::new(false),
+            test_reference: None,
             query_observer: None,
             field_observer: None,
             library_scroll: gpui::ScrollHandle::new(),
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Stamp {
+    File { len: u64, modified: Option<SystemTime> },
+    Unavailable,
+}
+
+struct Validation {
+    stamp: Stamp,
+    checked: Instant,
+    ticket: Option<Rc<()>>,
+}
+
+fn stamp(store: &multi_launcher::mkmacro::MkMacroStore, image: &MkImageRef) -> Stamp {
+    store.image_path(image).ok().and_then(|path| File::open(path).ok())
+        .and_then(|file| file.metadata().ok())
+        .map_or(Stamp::Unavailable, |metadata| Stamp::File {
+            len: metadata.len(), modified: metadata.modified().ok(),
+        })
 }
 
 enum PreviewState {
@@ -54,23 +83,29 @@ impl ImageAssetPreview {
             return false;
         }
         if self.entries.len() >= PREVIEW_CACHE_SIZE {
-            let Some(index) = self.entries.iter().position(|(_, state)| !matches!(state, PreviewState::Loading(_))) else {
+            let Some(index) = self.entries.iter().position(|(image, state)| {
+                !matches!(state, PreviewState::Loading(_))
+                    && self.test_reference.as_ref().is_none_or(|(active, _)| active != image)
+            }) else {
                 return false;
             };
-            self.entries.remove(index);
+            if let Some((evicted, _)) = self.entries.remove(index) {
+                self.validations.remove(&evicted);
+            }
         }
         self.jobs.push(ticket.clone());
+        self.reload.retain(|key| key != &image);
         self.entries.push_back((image, PreviewState::Loading(ticket)));
         true
     }
 
-    fn finish(&mut self, image: &MkImageRef, ticket: &Rc<()>, result: Result<image_025::RgbaImage, String>, current: bool) {
-        let Some(index) = self.jobs.iter().position(|job| Rc::ptr_eq(job, ticket)) else { return; };
+    fn finish(&mut self, image: &MkImageRef, ticket: &Rc<()>, result: Result<image_025::RgbaImage, String>, current: bool) -> bool {
+        let Some(index) = self.jobs.iter().position(|job| Rc::ptr_eq(job, ticket)) else { return false; };
         self.jobs.swap_remove(index);
-        if !current { return; }
-        let Some((_, state)) = self.entries.iter_mut().find(|(key, _)| key == image) else { return; };
+        if !current { return false; }
+        let Some((_, state)) = self.entries.iter_mut().find(|(key, _)| key == image) else { return false; };
         if !matches!(state, PreviewState::Loading(active) if Rc::ptr_eq(active, ticket)) {
-            return;
+            return false;
         }
         *state = match result {
             Ok(pixels) => PreviewState::Ready(Arc::new(gpui::RenderImage::new(vec![
@@ -78,10 +113,63 @@ impl ImageAssetPreview {
             ]))),
             Err(error) => PreviewState::Failed(error),
         };
+        true
     }
 
     fn forget(&mut self, image: &MkImageRef) {
         self.entries.retain(|(key, _)| key != image);
+        self.validations.remove(image);
+    }
+
+    fn retire_test_reference(&mut self, image: &MkImageRef) {
+        if self.test_reference.as_ref().is_some_and(|(reference, _)| reference == image) {
+            self.test_reference = None;
+        }
+    }
+
+    fn due(&self, image: &MkImageRef, now: Instant) -> bool {
+        self.validations.get(image).is_some_and(|validation| {
+            validation.ticket.is_none()
+                && now.checked_duration_since(validation.checked).unwrap_or_default() >= VALIDATE_INTERVAL
+        })
+    }
+
+    fn begin_validation(&mut self, image: &MkImageRef, now: Instant) -> Option<(Rc<()>, Stamp)> {
+        if self.jobs.len() >= PREVIEW_JOBS || !self.due(image, now) {
+            return None;
+        }
+        let validation = self.validations.get_mut(image)?;
+        let ticket = Rc::new(());
+        validation.ticket = Some(ticket.clone());
+        validation.checked = now;
+        self.jobs.push(ticket.clone());
+        Some((ticket, validation.stamp.clone()))
+    }
+
+    fn finish_validation(
+        &mut self, image: &MkImageRef, ticket: &Rc<()>, current: bool,
+        result: Option<(Stamp, Result<image_025::RgbaImage, String>)>,
+    ) -> bool {
+        let Some(index) = self.jobs.iter().position(|job| Rc::ptr_eq(job, ticket)) else { return false; };
+        self.jobs.swap_remove(index);
+        let Some(validation) = self.validations.get_mut(image) else { return false; };
+        if !validation.ticket.as_ref().is_some_and(|active| Rc::ptr_eq(active, ticket)) { return false; }
+        validation.ticket = None;
+        if !current { return false; }
+        validation.checked = Instant::now();
+        if let Some((stamp, result)) = result {
+            validation.stamp = stamp;
+            if let Some((_, state)) = self.entries.iter_mut().find(|(key, _)| key == image) {
+                *state = match result {
+                    Ok(pixels) => PreviewState::Ready(Arc::new(gpui::RenderImage::new(vec![
+                        image_025::Frame::new(pixels),
+                    ]))),
+                    Err(error) => PreviewState::Failed(error),
+                };
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -118,6 +206,24 @@ fn decode_reference_preview(
 }
 
 impl Pane {
+    pub(in crate::gpui_frontend::mkmacro::children) fn begin_image_test_reference(&mut self, image: &MkImageRef, cx: &mut Context<Self>) -> Rc<()> {
+        let token = Rc::new(());
+        let cache = self.image_preview.get_or_insert_with(ImageAssetPreview::default);
+        cache.test_reference = Some((image.clone(), token.clone()));
+        self.request_image_preview(image.clone(), cx);
+        token
+    }
+
+    pub(in crate::gpui_frontend::mkmacro::children) fn image_test_reference_current(&self, image: &MkImageRef, token: &Rc<()>) -> bool {
+        self.image_preview.as_ref().and_then(|cache| cache.test_reference.as_ref())
+            .is_some_and(|(reference, current)| reference == image && Rc::ptr_eq(current, token))
+    }
+
+    fn retire_changed_image_test(&mut self, image: &MkImageRef, cx: &mut Context<Self>) {
+        if let Some(cache) = self.image_preview.as_mut() { cache.retire_test_reference(image); }
+        self.retire_image_test_feedback(image, cx);
+    }
+
     pub(in crate::gpui_frontend::mkmacro::children) fn initialize_image_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previous_query = self.image_browser_query.as_ref()
             .map(|query| query.read(cx).value().to_string()).unwrap_or_default();
@@ -143,7 +249,14 @@ impl Pane {
     pub(in crate::gpui_frontend::mkmacro::children) fn invalidate_image_previews(&mut self) {
         // A managed PNG may have been replaced without changing its filename.
         self.visual_test_feedback = None;
-        self.image_preview.get_or_insert_with(ImageAssetPreview::default).entries.clear();
+        let cache = self.image_preview.get_or_insert_with(ImageAssetPreview::default);
+        for (image, _) in &cache.entries {
+            if !cache.reload.contains(image) { cache.reload.push(image.clone()); }
+        }
+        cache.reload.truncate(PREVIEW_CACHE_SIZE);
+        cache.entries.clear();
+        cache.validations.clear();
+        cache.test_reference = None;
         self.image_preview_request = Rc::new(());
     }
 
@@ -164,8 +277,17 @@ impl Pane {
 
     fn request_image_preview(&mut self, image: MkImageRef, cx: &mut Context<Self>) {
         if !image.is_valid_filename() || !self.mount.is_current() { return; }
+        if self.image_preview.as_ref().is_some_and(|cache| cache.due(&image, Instant::now())) {
+            self.validate_image_preview(image, cx);
+            return;
+        }
         let ticket = Rc::new(());
         if !self.image_preview.get_or_insert_with(ImageAssetPreview::default).begin(image.clone(), ticket.clone()) {
+            if let Some(cache) = self.image_preview.as_ref()
+                && cache.get(&image).is_none() && cache.jobs.len() >= PREVIEW_JOBS
+            {
+                cache.waiting_for_load.set(true);
+            }
             return;
         }
         let generation = self.image_preview_request.clone();
@@ -192,14 +314,21 @@ impl Pane {
                     return;
                 };
                 let worker_image = image.clone();
-                let task = cx.background_executor().spawn(async move { decode_reference_preview(&store, &worker_image) });
+                let task = cx.background_executor().spawn(async move {
+                    let stamp = stamp(&store, &worker_image);
+                    (stamp, decode_reference_preview(&store, &worker_image))
+                });
                 cx.spawn(async move |pane, cx| {
-                    let result = task.await;
+                    let (stamp, result) = task.await;
                     let _ = pane.update(cx, |pane, cx| {
                         let current = image_mount_current(&mount, &pane.mount)
                             && Rc::ptr_eq(&generation, &pane.image_preview_request);
                         if let Some(cache) = pane.image_preview.as_mut() {
-                            cache.finish(&image, &ticket, result, current);
+                            if cache.finish(&image, &ticket, result, current) {
+                                cache.validations.insert(image.clone(), Validation {
+                                    stamp, checked: Instant::now(), ticket: None,
+                                });
+                            }
                         }
                         pane.refresh_image_preview(cx);
                         cx.notify();
@@ -210,8 +339,76 @@ impl Pane {
         });
     }
 
+    fn validate_image_preview(&mut self, image: MkImageRef, cx: &mut Context<Self>) {
+        let Some((ticket, previous)) = self.image_preview.as_mut()
+            .and_then(|cache| cache.begin_validation(&image, Instant::now())) else { return; };
+        let generation = self.image_preview_request.clone();
+        let mount = self.mount.clone();
+        let weak = cx.weak_entity();
+        cx.defer(move |app| {
+            let _ = weak.update(app, |pane, cx| {
+                let current = image_mount_current(&mount, &pane.mount)
+                    && Rc::ptr_eq(&generation, &pane.image_preview_request);
+                let store = current.then(|| pane.manager.upgrade())
+                    .flatten().and_then(|manager| manager.read(cx).store.clone());
+                let Some(store) = store else {
+                    if let Some(cache) = pane.image_preview.as_mut() {
+                        cache.finish_validation(&image, &ticket, current,
+                            Some((Stamp::Unavailable, Err("The macro store is unavailable.".into()))));
+                    }
+                    cx.notify();
+                    return;
+                };
+                let worker_image = image.clone();
+                let task = cx.background_executor().spawn(async move {
+                    let current = stamp(&store, &worker_image);
+                    (current != previous).then(|| {
+                        let result = decode_reference_preview(&store, &worker_image);
+                        (current, result)
+                    })
+                });
+                cx.spawn(async move |pane, cx| {
+                    let result = task.await;
+                    let _ = pane.update(cx, |pane, cx| {
+                        let current = image_mount_current(&mount, &pane.mount)
+                            && Rc::ptr_eq(&generation, &pane.image_preview_request);
+                        let (changed, waiting) = pane.image_preview.as_mut().map_or((false, false), |cache| {
+                            let changed = cache.finish_validation(&image, &ticket, current, result);
+                            (changed, cache.waiting_for_load.replace(false))
+                        });
+                        if changed {
+                            pane.retire_changed_image_test(&image, cx);
+                        }
+                        if changed || waiting {
+                            pane.refresh_image_preview(cx);
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            });
+        });
+    }
+
     pub(in crate::gpui_frontend::mkmacro::children) fn image_reference_preview(&self, image: &MkImageRef, cx: &mut Context<Self>) -> AnyElement {
         let state = self.image_preview.as_ref().and_then(|cache| cache.get(image));
+        let needs_check = self.image_preview.as_ref().is_some_and(|cache| {
+            cache.due(image, Instant::now()) || cache.reload.contains(image)
+        });
+        if needs_check && self.mount.is_current() {
+            let owner = cx.weak_entity();
+            let mount = self.mount.clone();
+            let generation = self.image_preview_request.clone();
+            let image = image.clone();
+            cx.defer(move |app| {
+                let _ = owner.update(app, |pane, cx| {
+                    if image_mount_current(&mount, &pane.mount)
+                        && Rc::ptr_eq(&generation, &pane.image_preview_request)
+                    {
+                        pane.request_image_preview(image, cx);
+                    }
+                });
+            });
+        }
         let mut panel = div().id("mkmacro-managed-image-preview").flex().flex_col().gap_1()
             .child(Label::new(format!("Reference image · {}", image.filename())).id("reference-image-label"));
         if !image.is_valid_filename() {
@@ -247,6 +444,68 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn file_stamps_detect_replacement_deletion_and_restoration() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = multi_launcher::mkmacro::MkMacroStore::open(directory.path()).unwrap();
+        std::fs::create_dir_all(store.asset_root()).unwrap();
+        let image = MkImageRef::new("reference.png").unwrap();
+        let path = store.image_path(&image).unwrap();
+        assert!(matches!(stamp(&store, &image), Stamp::Unavailable));
+        std::fs::write(&path, b"first").unwrap();
+        let first = stamp(&store, &image);
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(stamp(&store, &image) != first);
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(stamp(&store, &image), Stamp::Unavailable));
+        std::fs::write(path, b"restored").unwrap();
+        assert!(matches!(stamp(&store, &image), Stamp::File { .. }));
+    }
+
+    #[::core::prelude::v1::test]
+    fn validation_is_throttled_and_retired_tickets_cannot_replace_new_entries() {
+        let mut cache = ImageAssetPreview::default();
+        let image = MkImageRef::new("reference.png").unwrap();
+        let initial = Rc::new(());
+        assert!(cache.begin(image.clone(), initial.clone()));
+        assert!(cache.finish(&image, &initial, Err("missing".into()), true));
+        let now = Instant::now();
+        cache.validations.insert(image.clone(), Validation {
+            stamp: Stamp::Unavailable, checked: now, ticket: None,
+        });
+        assert!(cache.begin_validation(&image, now).is_none());
+        let (old, _) = cache.begin_validation(&image, now + VALIDATE_INTERVAL).unwrap();
+        assert!(cache.begin_validation(&image, now + VALIDATE_INTERVAL).is_none());
+        cache.forget(&image);
+        let replacement = Rc::new(());
+        assert!(cache.begin(image.clone(), replacement.clone()));
+        assert!(cache.finish(&image, &replacement, Err("new".into()), true));
+        cache.finish_validation(&image, &old, true, Some((Stamp::Unavailable, Err("old".into()))));
+        assert!(matches!(cache.get(&image), Some(PreviewState::Failed(error)) if error == "new"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn unchanged_validation_does_not_retire_other_tests_or_report_a_redraw() {
+        let mut cache = ImageAssetPreview::default();
+        let image = MkImageRef::new("reference.png").unwrap();
+        let other = MkImageRef::new("other.png").unwrap();
+        let initial = Rc::new(());
+        assert!(cache.begin(image.clone(), initial.clone()));
+        assert!(cache.finish(&image, &initial, Err("missing".into()), true));
+        let now = Instant::now();
+        cache.validations.insert(image.clone(), Validation {
+            stamp: Stamp::Unavailable, checked: now, ticket: None,
+        });
+        let test = Rc::new(());
+        cache.test_reference = Some((other.clone(), test.clone()));
+        let (ticket, _) = cache.begin_validation(&image, now + VALIDATE_INTERVAL).unwrap();
+        assert!(!cache.finish_validation(&image, &ticket, true, None));
+        cache.retire_test_reference(&image);
+        assert!(cache.test_reference.as_ref().is_some_and(|(key, token)| key == &other && Rc::ptr_eq(token, &test)));
+        cache.retire_test_reference(&other);
+        assert!(cache.test_reference.is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn coordinate_previews_follow_each_image_target_only() {

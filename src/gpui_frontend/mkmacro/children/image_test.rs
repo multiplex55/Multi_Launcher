@@ -95,6 +95,14 @@ pub(super) struct VisualTestFeedback {
 }
 
 impl Pane {
+    pub(super) fn retire_image_test_feedback(&mut self, image: &MkImageRef, cx: &mut Context<Self>) {
+        if self.visual_test_feedback.as_ref().is_some_and(|feedback| {
+            feedback.receipt.basis.matches_image(self, cx, image)
+        }) {
+            self.visual_test_feedback = None;
+        }
+    }
+
     pub(super) fn set_visual_test_feedback(&mut self, receipt: VisualFeedbackReceipt, message: String, cx: &mut Context<Self>) {
         let Some(fields) = receipt.fields(self, cx) else { return; };
         let identity = Rc::new(());
@@ -432,6 +440,7 @@ impl Pane {
         let popout = self.popout;
         let host = self.host;
         let token = Arc::new(());
+        let reference_revision = self.begin_image_test_reference(&image, cx);
         self.image_picker = Some(token.clone());
         let worker_mount = mount.clone();
         let worker_admission = admission.clone();
@@ -490,6 +499,7 @@ impl Pane {
                 cx.notify();
                 if !receipt_current
                     || !image_test_generation_current(&image_generation, &pane.image_preview_request)
+                    || !pane.image_test_reference_current(&image, &reference_revision)
                     || !pane.in_host(window)
                     || pane.native_host != native
                     || admission.is_fenced()

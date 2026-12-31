@@ -20,11 +20,18 @@ impl ImageAssetPreview {
         let rows: Vec<_> = rows.collect();
         let first = ((-offset).max(0.) / 36.).floor() as usize;
         let last_page = rows.len().saturating_sub(VISIBLE_ROWS - 1);
-        rows.into_iter()
+        let visible: Vec<_> = rows.into_iter()
             .skip(first.min(last_page))
             .take(VISIBLE_ROWS)
-            .filter(|image| self.get(image).is_none())
-            .take(PREVIEW_JOBS.saturating_sub(self.jobs.len()))
+            .collect();
+        let available = PREVIEW_JOBS.saturating_sub(self.jobs.len());
+        let missing = visible.iter().filter(|image| self.get(image).is_none()).count();
+        if missing > available {
+            self.waiting_for_load.set(true);
+        }
+        visible.iter().copied().filter(|image| self.get(image).is_none())
+            .chain(visible.iter().copied().filter(|image| self.due(image, Instant::now())))
+            .take(available)
             .cloned()
             .collect()
     }
@@ -115,5 +122,18 @@ mod tests {
         }
         assert!(cache.missing_rows(rows.iter(), -360.).is_empty());
         assert_eq!(cache.missing_rows(rows.iter(), -396.), rows[18..19]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn uncached_rows_precede_due_validations() {
+        let mut cache = ImageAssetPreview::default();
+        let rows: Vec<_> = (0..3).map(|i| MkImageRef::new(format!("ref{i}.png")).unwrap()).collect();
+        let ticket = Rc::new(());
+        assert!(cache.begin(rows[0].clone(), ticket.clone()));
+        assert!(cache.finish(&rows[0], &ticket, Err("missing".into()), true));
+        cache.validations.insert(rows[0].clone(), Validation {
+            stamp: Stamp::Unavailable, checked: Instant::now() - VALIDATE_INTERVAL, ticket: None,
+        });
+        assert_eq!(cache.missing_rows(rows.iter(), 0.), rows[1..3]);
     }
 }

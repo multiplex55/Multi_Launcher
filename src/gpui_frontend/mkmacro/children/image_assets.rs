@@ -112,6 +112,33 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn search_outputs_guard_both_editors_without_touching_click_metadata() {
+        use super::action_draft::{Kind, Payload};
+        for (kind, expected) in [
+            (Kind::ImageFind, Some(17..21)),
+            (Kind::PixelFind, Some(16..20)),
+            (Kind::ImageClick, None),
+            (Kind::PixelCheck, None),
+        ] {
+            let draft = Payload::from_action(kind.default_action()).unwrap();
+            assert_eq!(super::output_range(&draft), expected);
+        }
+        assert_eq!(super::output_error(["", "", "", ""]), None);
+        assert_eq!(super::output_error([" ", " ", "\t", "y"]), None);
+        assert_eq!(super::output_error(["found", "point", "x", "y"]), None);
+        for i in 0..4 {
+            for j in 0..i {
+                let mut names = ["", "", "", ""];
+                names[i] = "alias";
+                names[j] = "alias";
+                assert_eq!(super::output_error(names), Some("Output names must be unique."));
+            }
+        }
+        assert!(super::output_error(["bad name", "", "", ""]).is_some());
+        assert!(super::output_error(["", "", " x ", ""]).is_some());
+    }
+
+    #[::core::prelude::v1::test]
     fn image_auto_populate_matches_stock_names_and_rejects_blank_found() {
         assert!(super::image_auto_populate_outputs("").is_none());
         assert!(super::image_auto_populate_outputs("  ").is_none());
@@ -299,12 +326,44 @@ fn image_auto_populate_outputs(found: &str) -> Option<[String; 4]> {
     ])
 }
 
+fn output_range(payload: &action_draft::Payload) -> Option<std::ops::Range<usize>> {
+    match payload {
+        action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. } => Some(17..21),
+        action_draft::Payload::PixelFind(_) => Some(16..20),
+        _ => None,
+    }
+}
+
+fn output_error(names: [&str; 4]) -> Option<&'static str> {
+    for (i, name) in names.iter().enumerate() {
+        if name.trim().is_empty() { continue; }
+        if let Err(reason) = multi_launcher::mkmacro::variables::validate_variable_name(name) {
+            return Some(reason);
+        }
+        if names[..i].contains(name) {
+            return Some("Output names must be unique.");
+        }
+    }
+    None
+}
+
+impl Editor {
+    pub(super) fn search_output_fields(&self) -> Option<&[Entity<InputState>]> {
+        self.fields.get(..self.payload_field_count)?.get(output_range(&self.payload)?)
+    }
+
+    // Keep legacy payloads readable. Only a newly applied edit needs admission.
+    pub(super) fn search_output_error(&self, cx: &App) -> Option<&'static str> {
+        let [found, point, x, y] = self.search_output_fields()? else { return None; };
+        let names = [found, point, x, y].map(|field| field.read(cx).value());
+        output_error(names.each_ref().map(|name| name.as_str()))
+    }
+}
+
 impl Pane {
     pub(super) fn image_auto_populate_control(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(editor) = self.editor.as_ref().filter(|editor| matches!(
-            editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }
-        )) else { return Empty.into_any_element(); };
-        let Some(fields) = editor.fields.get(17..21) else { return Empty.into_any_element(); };
+        let Some(editor) = self.editor.as_ref() else { return Empty.into_any_element(); };
+        let Some(fields) = editor.search_output_fields() else { return Empty.into_any_element(); };
         let fields = fields.to_vec();
         let available = image_auto_populate_outputs(fields[0].read(cx).value().as_str()).is_some();
         let draft = editor.comment.entity_id();
@@ -314,13 +373,11 @@ impl Pane {
             .child(Button::new("mkmacro-image-auto-populate").label("Auto Populate").small()
                 .disabled(!self.interactive(cx) || !available)
                 .on_click(cx.listener(move |pane, _, window, cx| {
-                    if !pane.interactive(cx) || !image_mount_current(&mount, &pane.mount) { return; }
+                    if !pane.interactive(cx) || !pane.in_host(window) || !image_mount_current(&mount, &pane.mount) { return; }
                     let Some(editor) = pane.editor.as_ref().filter(|editor| {
-                        editor.comment.entity_id() == draft && matches!(
-                            editor.payload, action_draft::Payload::Image { kind: action_draft::Kind::ImageFind, .. }
-                        )
+                        editor.comment.entity_id() == draft
                     }) else { return; };
-                    if !editor.fields.get(17..21).is_some_and(|current| {
+                    if !editor.search_output_fields().is_some_and(|current| {
                         current == fields.as_slice() && current.iter().all(|field| !field.read(cx).has_active_composition())
                     }) { return; }
                     let Some(outputs) = image_auto_populate_outputs(fields[0].read(cx).value().as_str()) else { return; };
@@ -329,7 +386,10 @@ impl Pane {
                     }
                     cx.notify();
                 })))
-            .child(Label::new("Optional named outputs; compatibility variables such as last_image_found remain available.")
+            .when_some(editor.search_output_error(cx), |form, error| {
+                form.child(Label::new(error).id("search-output-error").whitespace_normal())
+            })
+            .child(Label::new("Optional named outputs. Compatibility variables remain available.")
                 .id("image-outputs-description"))
             .into_any_element()
     }
