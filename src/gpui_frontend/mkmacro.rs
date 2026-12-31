@@ -1483,7 +1483,12 @@ impl Manager {
             }
             return;
         }
-        if !self.rows_valid(cx) {
+        let valid = if marker.is_some() {
+            self.rows_valid(cx)
+        } else {
+            self.authoring_rows_valid(cx)
+        };
+        if !valid {
             if let Some(request) = marker.as_ref() {
                 self.fail_marker_preflight(
                     request,
@@ -2996,7 +3001,7 @@ impl Manager {
                     .occlude()
                     .child(Label::new("Unsaved MkMacro changes").id("mkmacro-unsaved-title"))
                     .child(
-                        Label::new(if self.rows_valid(cx) {
+                        Label::new(if self.authoring_rows_valid(cx) {
                             "Save changes to this macro document before closing?"
                         } else {
                             "Discard changes, or cancel and correct the invalid step settings."
@@ -3010,7 +3015,7 @@ impl Manager {
                             .child(self.button(
                                 "mkmacro-close-save",
                                 "Save",
-                                !self.rows_valid(cx),
+                                !self.authoring_rows_valid(cx),
                                 cx,
                                 |view, window, cx| view.save(true, None, window, cx),
                             ))
@@ -3064,7 +3069,7 @@ impl Manager {
     }
 
     fn save_enabled(&self, cx: &App) -> bool {
-        self.authoring_unblocked(cx) && self.baseline.is_some() && self.dirty(cx) && self.rows_valid(cx)
+        self.authoring_unblocked(cx) && self.baseline.is_some() && self.dirty(cx) && self.authoring_rows_valid(cx)
     }
 
     #[inline(never)]

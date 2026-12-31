@@ -73,6 +73,13 @@ pub(super) enum Receipt {
 }
 
 impl Receipt {
+    fn stored_common(self, common: step_fields::Common) -> Option<step_fields::Common> {
+        matches!(
+            self,
+            Self::Manager { origin: Child::Editor { step: Some(_), .. }, .. }
+        ).then_some(common)
+    }
+
     pub(super) fn matches(self, selected: Option<u64>, active: Child) -> bool {
         matches!(self, Self::Manager { macro_id, origin }
             if selected == Some(macro_id) && origin == active)
@@ -246,6 +253,7 @@ impl Editor {
 }
 
 pub(in crate::gpui_frontend) struct Pane {
+    stored_common: Option<step_fields::Common>,
     manager: WeakEntity<Manager>,
     review: Option<review::Link>,
     root: WeakEntity<RootWindow>,
@@ -444,6 +452,7 @@ impl Pane {
             _launcher_query_observer: None,
             _process_arguments_observer: None,
             editor: None,
+            stored_common: None,
             pixel_color: None,
             position_picker: None,
             region_pick: None,
@@ -576,6 +585,7 @@ impl Pane {
             pane._filter_observer = Some(cx.observe(&filter, |_, _, cx| cx.notify()));
             pane.filter = Some(filter);
         }
+        pane.stored_common = receipt.stored_common(common);
         pane.editor = Some(Editor {
             binding_context,
             catalog_source,
@@ -1645,7 +1655,8 @@ impl Pane {
             payload
         });
         let result = action.and_then(|payload| {
-            step_fields::Common::parse(
+            step_fields::Common::parse_for_authoring(
+                self.stored_common,
                 values[repeat_index].as_str(),
                 values[repeat_index + 1].as_str(),
             )
@@ -3627,6 +3638,20 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_existing_manager_steps_keep_original_out_of_range_fields() {
+        use super::{Child, Receipt, step_fields::Common};
+        let common = Common { repeat: 1_000_001, delay: 86_400_001 };
+        let receipt = |step| Receipt::Manager {
+            macro_id: 41,
+            origin: Child::Editor { editor: 3, step },
+        };
+        let existing = receipt(Some(51)).stored_common(common);
+        assert!(Common::parse_for_authoring(existing, "1000001", "86400001") == Ok(common));
+        let new = receipt(None).stored_common(common);
+        assert!(Common::parse_for_authoring(new, "1000001", "86400001").is_err());
+    }
+
     #[::core::prelude::v1::test]
     fn coordinate_image_target_requires_available_results() {
         use super::{action_draft::ClickTarget, coordinate_target_available};

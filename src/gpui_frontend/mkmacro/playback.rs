@@ -672,8 +672,52 @@ struct NormalRunSource {
     store: Arc<MkMacroStore>,
     document: Arc<MkMacroDocument>,
     selected: std::collections::BTreeSet<u64>,
+    anchor: Option<u64>,
+    primary: Option<u64>,
     revision: Arc<()>,
     selection: Arc<()>,
+}
+
+impl NormalRunSource {
+    fn matches_draft(&self, view: &Manager, id: u64) -> bool {
+        view.host == self.host && view.field_host == self.field_host
+            && view.selected == Some(id)
+            && view.step_selection.ids == self.selected
+            && view.step_selection.anchor == self.anchor
+            && view.step_selection.primary == self.primary
+            && Arc::ptr_eq(&view.step_selection_epoch, &self.selection)
+            && Arc::ptr_eq(view.draft.revision(), &self.revision)
+            && view.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &self.store))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NormalSelectionPositions {
+    selected: Vec<usize>,
+    anchor: Option<usize>,
+    primary: Option<usize>,
+}
+
+impl NormalSelectionPositions {
+    fn capture(item: &MkMacro, ids: &std::collections::BTreeSet<u64>, anchor: Option<u64>, primary: Option<u64>) -> Option<Self> {
+        let mut positions = std::collections::HashMap::with_capacity(item.steps.len());
+        for (index, step) in item.steps.iter().enumerate() {
+            if positions.insert(step.id, index).is_some() { return None; }
+        }
+        let position = |id| positions.get(&id).copied();
+        let selected = ids.iter().map(|id| position(*id)).collect::<Option<Vec<_>>>()?;
+        let anchor = match anchor { Some(id) => Some(position(id)?), None => None };
+        let primary = match primary { Some(id) => Some(position(id)?), None => None };
+        Some(Self { selected, anchor, primary })
+    }
+
+    fn remap(&self, item: &MkMacro) -> Option<(std::collections::BTreeSet<u64>, Option<u64>, Option<u64>)> {
+        let id = |position: usize| item.steps.get(position).map(|step| step.id);
+        let selected = self.selected.iter().map(|position| id(*position)).collect::<Option<_>>()?;
+        let anchor = match self.anchor { Some(position) => Some(id(position)?), None => None };
+        let primary = match self.primary { Some(position) => Some(id(position)?), None => None };
+        Some((selected, anchor, primary))
+    }
 }
 
 // A whole-macro request may save a dirty draft before the worker completes.
@@ -845,8 +889,9 @@ fn compile_editor_debug_subset(
 
 impl NormalSubsets {
     fn checked(document: &MkMacroDocument, id: u64, ids: &std::collections::BTreeSet<u64>, dirty: bool) -> Self {
-        if dirty || id == 0 || ids.is_empty() { return Self::default(); }
+        if id == 0 || ids.is_empty() { return Self::default(); }
         let Some(item) = document.macros.iter().find(|item| item.id == id) else { return Self::default() };
+        if dirty && !Self::dirty_local(document, id) { return Self::default(); }
         let local_only = item.steps.iter().all(|step| matches!(step.action,
             MkAction::Delay(_) | MkAction::SetVariable { .. }))
             && matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput));
@@ -863,6 +908,16 @@ impl NormalSubsets {
             from: toolbar_from_subset(ids).filter(|_| item.steps.iter()
                 .skip_while(|step| step.id != first).any(|step| step.enabled)),
         }
+    }
+
+    fn dirty_local(document: &MkMacroDocument, id: u64) -> bool {
+        let Some(item) = document.macros.iter().find(|item| item.id == id) else { return false };
+        item.enabled && item.signature.parameters.is_empty() && item.signature.outputs.is_empty()
+            && step_fields::flat_step_rows(&item.steps)
+            && item.steps.iter().all(|step| matches!(step.action,
+                MkAction::Delay(_) | MkAction::SetVariable { .. } | MkAction::UnsetVariable { .. }))
+            && (matches!(PreparedExplicitRun::required_kind(document, id), Ok(ExplicitRunKind::NoInput))
+                || PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok())
     }
 
     fn contains(&self, subset: &MkInvocationSubset) -> bool {
@@ -1789,6 +1844,27 @@ impl Manager {
         if root.read(cx).mkmacro_playback.active_id().is_some() {
             return;
         }
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let issuing_selection = normal_subset.then(|| (
+            self.step_selection.ids.clone(), self.step_selection.anchor, self.step_selection.primary,
+            self.step_selection_epoch.clone(), self.host, self.field_host,
+        ));
+        if !self.settle_playback_values(window, cx) {
+            return;
+        }
+        self.sync_description_draft(cx);
+        if let Some((ids, anchor, primary, epoch, host, field_host)) = &issuing_selection {
+            if self.selected != Some(id) || self.step_selection.ids != *ids
+                || self.step_selection.anchor != *anchor || self.step_selection.primary != *primary
+                || !Arc::ptr_eq(&self.step_selection_epoch, epoch)
+                || self.host != *host || self.field_host != *field_host
+                || !self.live(&self.mount, window) || !window.is_window_active()
+                || window.has_active_prompt() || window.has_active_dialog(cx) || cx.has_active_drag()
+            { return; }
+        }
+        if normal_subset && !self.normal_subsets(cx).contains(&subset) { return; }
         let normal_source = if normal_subset {
             let Some(baseline) = &self.baseline else { return };
             Some(NormalRunSource {
@@ -1797,23 +1873,24 @@ impl Manager {
                 store: store.clone(),
                 document: baseline.document().clone(),
                 selected: self.step_selection.ids.clone(),
+                anchor: self.step_selection.anchor,
+                primary: self.step_selection.primary,
                 revision: self.draft.revision().clone(),
                 selection: self.step_selection_epoch.clone(),
             })
         } else { None };
-        let Some(permit) = self.admission.admit() else {
-            return;
-        };
-        if !self.settle_playback_values(window, cx) {
-            return;
-        }
-        self.sync_description_draft(cx);
+        let selection_positions = if normal_subset {
+            let Some(item) = self.selected() else { return };
+            let Some(positions) = NormalSelectionPositions::capture(item, &self.step_selection.ids,
+                self.step_selection.anchor, self.step_selection.primary) else { return };
+            Some(positions)
+        } else { None };
         let subset_positions = match capture_step_subset_positions(&self.draft, id, &subset) {
             Ok(positions) => positions,
             Err(reason) => { self.status = Some(reason); cx.notify(); return; }
         };
         let dirty = self.dirty(cx);
-        if normal_subset && dirty { return; }
+        if normal_subset && dirty && !NormalSubsets::dirty_local(&self.draft, id) { return; }
         let profile = match editor_run_profile(&self.draft, id, debug, &subset, dirty) {
             Ok(profile) => profile,
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
@@ -1879,11 +1956,23 @@ impl Manager {
         self.pending = Some(operation.clone());
         let worker_keyboard = keyboard.clone();
         let worker_subset = subset.clone();
+        let worker_positions = subset_positions.clone();
+        let worker_mount = mount.clone();
         cx.spawn(async move |view, cx| {
+            let mut normal_source = normal_source;
+            let mut subset = subset;
             let (baseline, saved, prepared) = cx.background_executor().spawn(async move {
                 let mut baseline = baseline;
                 let mut saved = false;
                 let result = (|| -> anyhow::Result<PreparedExplicitRun> {
+                    if normal_subset {
+                        anyhow::ensure!(store.authoring_baseline_is_current(&baseline)?,
+                            "The saved macro document changed before Run. Review it and try again.");
+                        if dirty {
+                            anyhow::ensure!(NormalSubsets::dirty_local(&draft, id),
+                                "Only flat local variable and delay actions can be saved for a partial Run.");
+                        }
+                    }
                     if matches!(profile, EditorRunProfile::EditorPointer | EditorRunProfile::EditorHotkey) {
                         anyhow::ensure!(!debug && worker_subset == MkInvocationSubset::Whole,
                             "These input actions require a whole-macro Run from the editor.");
@@ -1911,14 +2000,26 @@ impl Manager {
                         Some(screenshot_files::prepare(source, id)?)
                     } else { None };
                     if dirty {
+                        if normal_subset {
+                            anyhow::ensure!(store.authoring_baseline_is_current(&baseline)? && worker_mount.is_current(),
+                                "The macro editor or saved document changed before Save.");
+                        }
                         anyhow::ensure!(worker_keyboard.as_ref().is_none_or(|keyboard| keyboard.current()
                             && current_foreground_identity() == Some(keyboard.native.identity)),
                             "The macro input target changed before Save.");
                         baseline = store.save_authoring(&baseline, draft)?;
                         saved = true;
                     }
+                    if normal_subset {
+                        anyhow::ensure!(store.authoring_baseline_is_current(&baseline)?,
+                            "{}", run_source_changed_message(saved));
+                        if dirty {
+                            anyhow::ensure!(NormalSubsets::dirty_local(baseline.document(), id),
+                                "The saved macro no longer has an eligible local action profile.");
+                        }
+                    }
                     let canonical_subset = remap_step_subset_positions(
-                        baseline.document(), id, &subset_positions,
+                        baseline.document(), id, &worker_positions,
                     ).map_err(anyhow::Error::msg)?;
                     let prepared = match profile {
                         EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_with_arguments(
@@ -1985,11 +2086,34 @@ impl Manager {
                 let draft_current = whole_source.as_ref().is_none_or(|source| source.draft.current(view));
                 let same_store = whole_source.as_ref().is_none_or(|source| {
                     view.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &source.draft.store))
+                }) && normal_source.as_ref().is_none_or(|source| {
+                    view.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &source.store))
                 });
                 if saved && same_store {
                     // Publish the canonical saved draft only if the issuing draft
                     // is still present. Preserve any newer edits on a stale request.
-                    if whole_source.as_ref().is_none_or(|source| source.draft.same_draft(view.draft.revision(), view.store.as_ref())) {
+                    if let Some(source) = normal_source.as_mut() {
+                        if source.matches_draft(view, id) {
+                            let canonical = baseline.document();
+                            let remapped = canonical.macros.iter().find(|item| item.id == id)
+                                .and_then(|item| selection_positions.as_ref()?.remap(item))
+                                .zip(remap_step_subset_positions(canonical, id, &subset_positions).ok());
+                            if let Some(((selected, anchor, primary), remapped_subset)) = remapped {
+                                view.draft.replace_preserving_step_instances(canonical.as_ref().clone());
+                                view.step_selection.ids = selected.clone();
+                                view.step_selection.anchor = anchor;
+                                view.step_selection.primary = primary;
+                                view.step_selection_epoch = Arc::new(());
+                                source.selected = selected;
+                                source.anchor = anchor;
+                                source.primary = primary;
+                                source.selection = view.step_selection_epoch.clone();
+                                source.revision = view.draft.revision().clone();
+                                source.document = canonical.clone();
+                                subset = remapped_subset;
+                            }
+                        }
+                    } else if whole_source.as_ref().is_none_or(|source| source.draft.same_draft(view.draft.revision(), view.store.as_ref())) {
                         view.draft.replace(baseline.document().as_ref().clone());
                     }
                     view.observed = Some(baseline.document().clone());
@@ -2062,14 +2186,17 @@ impl Manager {
                             && manager.field_host == source.field_host
                             && window.is_window_active()
                             && manager.selected == Some(id)
-                            && manager.step_selection.ids == source.selected
-                            && Arc::ptr_eq(&manager.step_selection_epoch, &source.selection)
-                            && Arc::ptr_eq(manager.draft.revision(), &source.revision)
-                            && manager.store.as_ref().is_some_and(|store| Arc::ptr_eq(store, &source.store))
+                            && source.matches_draft(manager, id)
                             && manager.baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline.document(), &source.document))
-                            && manager.normal_subsets(app).contains(&subset)
+                            && !manager.dirty(app) && manager.normal_subsets(app).contains(&subset)
                     }).unwrap_or(false);
-                    if !current { return; }
+                    if !current {
+                        let _ = view.update(cx, |view, cx| {
+                            view.status = Some(run_source_changed_message(saved).into());
+                            cx.notify();
+                        });
+                        return;
+                    }
                 }
                 if let Some(keyboard) = &keyboard {
                     let can_hand_back = keyboard.host.update(cx, |_, window, app| {
@@ -2800,12 +2927,14 @@ mod marker_preflight_tests {
         assert!(!result.contains(&MkInvocationSubset::Selected(vec![50])));
         assert!(!result.contains(&MkInvocationSubset::From(100)));
         for rejected in [
-            NormalSubsets::checked(&document, id, &ids, true),
             NormalSubsets::checked(&document, id, &[999, 50].into(), false),
             NormalSubsets::checked(&document, id, &Default::default(), false),
         ] {
             assert!(rejected.selected.is_none() && rejected.from.is_none());
         }
+        let dirty = NormalSubsets::checked(&document, id, &ids, true);
+        assert_eq!(dirty.selected, result.selected);
+        assert_eq!(dirty.from, result.from);
         document.macros[0].steps[2].enabled = false;
         let disabled = NormalSubsets::checked(&document, id, &[200].into(), false);
         assert!(disabled.selected.is_none() && disabled.from.is_none());
@@ -2820,7 +2949,7 @@ mod marker_preflight_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn mkmacro_normal_subsets_allow_mixed_local_steps_only_on_clean_flat_macros() {
+    fn mkmacro_normal_subsets_allow_dirty_local_steps_only_on_flat_macros() {
         use multi_launcher::mkmacro::{MkMacroOutput, MkSignatureId, MkValue, MkValueType};
         let mut document = MkMacroDocument::default();
         let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
@@ -2835,7 +2964,9 @@ mod marker_preflight_tests {
         assert_eq!(accepted.selected, Some(MkInvocationSubset::Selected(vec![41, 8])));
         assert_eq!(accepted.from, Some(MkInvocationSubset::From(8)));
         let refused = |result: NormalSubsets| assert!(result.selected.is_none() && result.from.is_none());
-        refused(NormalSubsets::checked(&document, id, &ids, true));
+        let dirty = NormalSubsets::checked(&document, id, &ids, true);
+        assert_eq!(dirty.selected, accepted.selected);
+        assert_eq!(dirty.from, accepted.from);
         let disabled = NormalSubsets::checked(&document, id, &[30].into(), false);
         assert!(disabled.selected.is_none());
         assert_eq!(disabled.from, Some(MkInvocationSubset::From(30)));
@@ -2843,7 +2974,9 @@ mod marker_preflight_tests {
         let unset = NormalSubsets::checked(&document, id, &[41, 2].into(), false);
         assert_eq!(unset.selected, Some(MkInvocationSubset::Selected(vec![41, 2])));
         assert_eq!(unset.from, Some(MkInvocationSubset::From(2)));
-        refused(NormalSubsets::checked(&document, id, &[41, 2].into(), true));
+        let dirty = NormalSubsets::checked(&document, id, &[41, 2].into(), true);
+        assert_eq!(dirty.selected, unset.selected);
+        assert_eq!(dirty.from, unset.from);
         document.macros[0].steps[3].enabled = false;
         refused(NormalSubsets::checked(&document, id, &[2].into(), false));
         document.macros[0].steps[3].enabled = true;
@@ -2862,7 +2995,39 @@ mod marker_preflight_tests {
         ] {
             document.macros[0].steps[2].action = action;
             refused(NormalSubsets::checked(&document, id, &ids, false));
+            refused(NormalSubsets::checked(&document, id, &ids, true));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_dirty_partial_run_rejects_otherwise_supported_nonlocal_actions() {
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = vec![step(1, MkAction::Delay(Default::default()))];
+        assert!(NormalSubsets::checked(&document, id, &[1].into(), true).selected.is_some());
+        // A disabled nonlocal row is still outside the dirty partial-run profile.
+        document.macros[0].steps.push(step(2, MkAction::Text(multi_launcher::mkmacro::MkTextPayload {
+            text: "external".into(), mode: multi_launcher::mkmacro::MkTextMode::Type,
+        })));
+        document.macros[0].steps[1].enabled = false;
+        let refused = NormalSubsets::checked(&document, id, &[1].into(), true);
+        assert!(refused.selected.is_none() && refused.from.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_partial_save_remaps_all_selection_roles_and_request_by_position() {
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = [41, 8, 30].map(|id| step(id, MkAction::Delay(Default::default()))).to_vec();
+        let positions = NormalSelectionPositions::capture(&document.macros[0], &[41, 30].into(), Some(8), Some(30)).unwrap();
+        let request = capture_step_subset_positions(&document, id, &MkInvocationSubset::Selected(vec![41, 30])).unwrap();
+        assert!(NormalSelectionPositions::capture(&document.macros[0], &[41].into(), Some(999), None).is_none());
+        for (step, new_id) in document.macros[0].steps.iter_mut().zip([101, 102, 103]) {
+            step.id = new_id;
+        }
+        assert_eq!(positions.remap(&document.macros[0]), Some(([101, 103].into(), Some(102), Some(103))));
+        assert_eq!(remap_step_subset_positions(&document, id, &request).unwrap(),
+            MkInvocationSubset::Selected(vec![101, 103]));
     }
 
     #[::core::prelude::v1::test]

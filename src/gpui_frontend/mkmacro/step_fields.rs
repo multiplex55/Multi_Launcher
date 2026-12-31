@@ -146,6 +146,29 @@ impl Common {
         })
     }
 
+    // Persisted values may predate the editor limits. Preserve only the exact
+    // original field text. Edits to either field still use the current limits.
+    fn authoring_value(self, index: usize, text: &str) -> Result<u64, &'static str> {
+        Self::value(index, text).or_else(|error| {
+            let stored = [u64::from(self.repeat), self.delay][index];
+            (text == stored.to_string()).then_some(stored).ok_or(error)
+        })
+    }
+
+    pub(super) fn parse_for_authoring(
+        stored: Option<Self>,
+        repeat: &str,
+        delay: &str,
+    ) -> Result<Self, &'static str> {
+        let Some(stored) = stored else {
+            return Self::parse(repeat, delay);
+        };
+        Ok(Self {
+            repeat: stored.authoring_value(0, repeat)? as u32,
+            delay: stored.authoring_value(1, delay)?,
+        })
+    }
+
     fn value(index: usize, text: &str) -> Result<u64, &'static str> {
         let value = text.trim().parse::<u64>().ok();
         if index == 0 {
@@ -680,8 +703,7 @@ fn select_row(
 }
 
 fn invalid_edit(index: usize, text: &str, canonical: Common) -> bool {
-    let stored = [u64::from(canonical.repeat), canonical.delay][index];
-    Common::value(index, text).is_err() && text != stored.to_string()
+    canonical.authoring_value(index, text).is_err()
 }
 
 fn exact_step(
@@ -1852,7 +1874,12 @@ Normal Run and macro hotkeys ignore breakpoints."
                     return;
                 }
                 let input = field.read(cx).value();
-                let value = match Common::value(index, input.as_str()) {
+                let Some(current) = view.selected().and_then(|item| {
+                    item.steps.iter().find(|step| step.id == key.1)
+                }).map(Common::read) else {
+                    return;
+                };
+                let value = match current.authoring_value(index, input.as_str()) {
                     Ok(value) => value,
                     Err(error) => {
                         if let Some(row) = view.step_rows.get_mut(&key) {
@@ -1863,11 +1890,6 @@ Normal Run and macro hotkeys ignore breakpoints."
                         cx.notify();
                         return;
                     }
-                };
-                let Some(current) = view.selected().and_then(|item| {
-                    item.steps.iter().find(|step| step.id == key.1)
-                }).map(Common::read) else {
-                    return;
                 };
                 let updated = if index == 0 {
                     Common { repeat: value as u32, ..current }
@@ -1883,7 +1905,7 @@ Normal Run and macro hotkeys ignore breakpoints."
                     row.canonical = updated;
                     row.invalid_edits[index] = false;
                 }
-                if view.rows_valid(cx)
+                if view.authoring_rows_valid(cx)
                     && matches!(
                         view.status.as_deref(),
                         Some(
@@ -1925,11 +1947,20 @@ Normal Run and macro hotkeys ignore breakpoints."
     }
 
     pub(super) fn rows_valid(&self, cx: &App) -> bool {
+        self.validate_rows(cx, false)
+    }
+
+    pub(super) fn authoring_rows_valid(&self, cx: &App) -> bool {
+        self.validate_rows(cx, true)
+    }
+
+    fn validate_rows(&self, cx: &App, preserve_stored: bool) -> bool {
         self.step_rows
             .iter()
             .filter(|((owner, _), _)| Some(*owner) == self.selected)
             .all(|(_, row)| {
-                Common::parse(
+                Common::parse_for_authoring(
+                    preserve_stored.then_some(row.canonical),
                     row.fields[0].read(cx).value().as_str(),
                     row.fields[1].read(cx).value().as_str(),
                 )
@@ -2949,6 +2980,48 @@ mod tests {
         ] {
             assert!(Common::parse(repeat, delay).is_err());
         }
+    }
+
+    #[test]
+    fn untouched_legacy_values_survive_duplicate_and_annotation_edits_but_not_playback() {
+        let mut original = row(51);
+        original.enabled = false;
+        original.breakpoint = true;
+        original.repeat = 1_000_001;
+        original.delay_after_ms = 86_400_001;
+        let mut steps = vec![original.clone()];
+        super::duplicate_selection(&mut steps, &[51].into()).unwrap();
+        let copy = &mut steps[1];
+        let stored = Common::read(copy);
+        let common = Common::parse_for_authoring(Some(stored), "1000001", "86400001").unwrap();
+        common.apply(copy);
+        copy.metadata.label = "Edited annotation".into();
+        assert_ne!(original.id, copy.id);
+        original.id = copy.id;
+        original.metadata.label = copy.metadata.label.clone();
+        assert_eq!(copy, &original);
+        assert!(Common::parse("1000001", "86400001").is_err());
+        assert!(Common::parse_for_authoring(None, "1000001", "86400001").is_err());
+    }
+
+    #[test]
+    fn authoring_validates_each_changed_number_independently() {
+        let stored = Common { repeat: 1_000_001, delay: 86_400_001 };
+        let parse = |repeat, delay| Common::parse_for_authoring(Some(stored), repeat, delay);
+        assert!(parse("3", "86400001") == Ok(Common { repeat: 3, ..stored }));
+        assert!(parse("1000001", "15") == Ok(Common { delay: 15, ..stored }));
+        for (repeat, delay) in [
+            ("1000002", "86400001"),
+            ("1000001", "86400002"),
+            ("01000001", "86400001"),
+            ("1000001", "86400001 "),
+            ("", "86400001"),
+            ("1000001", "bad"),
+        ] {
+            assert!(parse(repeat, delay).is_err());
+        }
+        assert!(!super::invalid_edit(0, "1000001", stored));
+        assert!(!super::invalid_edit(1, "86400001", stored));
     }
 
     #[test]
