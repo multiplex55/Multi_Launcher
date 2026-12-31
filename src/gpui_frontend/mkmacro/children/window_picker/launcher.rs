@@ -655,6 +655,7 @@ mod tests {
             fields,
             text: None,
             clipboard_literal_initial: None,
+            visual_title_edit: None,
             comment,
             settings,
             error: None,

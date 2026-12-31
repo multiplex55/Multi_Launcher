@@ -394,15 +394,47 @@ fn observe_matcher(
     })
 }
 
+fn visual_matcher_peer(target: Option<ClickTarget>, region: &str, index: usize) -> Option<usize> {
+    let (title, regex) = match target {
+        Some(ClickTarget::MatchedWindow) => (4, 5),
+        Some(_) => return None,
+        None if matches!(region, "Window" | "Client Area") => (7, 8),
+        None => return None,
+    };
+    match index {
+        i if i == title => Some(regex),
+        i if i == regex => Some(title),
+        _ => None,
+    }
+}
+
 fn observe_visual(
-    fields: &[Entity<InputState>], revision: &Rc<std::cell::Cell<u64>>,
+    id: u64, fields: &[Entity<InputState>], revision: &Rc<std::cell::Cell<u64>>,
     window: &mut Window, cx: &mut Context<Pane>,
 ) -> Vec<Subscription> {
-    fields.iter().map(|field| {
+    fields.iter().enumerate().map(|(index, field)| {
         let revision = revision.clone();
-        cx.subscribe_in(field, window, move |_, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(field, window, move |pane, source, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 revision.set(revision.get().wrapping_add(1));
+                if pane.in_host(window) && pane.interactive(cx)
+                    && !source.read(cx).value().is_empty()
+                    && let Some(NodeKind::Visual { draft, fields, revision: current, .. }) = pane
+                        .editor.as_ref().and_then(|editor| editor.condition.as_ref())
+                        .and_then(|tree| tree.root.find(id)).map(|node| &node.kind)
+                    && Rc::ptr_eq(&revision, current)
+                    && fields.get(index).is_some_and(|field| field.entity_id() == source.entity_id())
+                {
+                    let region = if draft.is_pixel() { String::new() } else {
+                        fields.get(4).map_or_else(String::new, |field| field.read(cx).value().to_string())
+                    };
+                    if let Some(other) = visual_matcher_peer(draft.target(), &region, index)
+                        && let Some(peer) = fields.get(other)
+                        && !peer.read(cx).value().is_empty()
+                    {
+                        peer.update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                }
                 cx.notify();
             }
         })
@@ -453,17 +485,17 @@ impl Node {
                     MkCondition::ImageSearch { found, .. } | MkCondition::OcrTextSearch { found, .. } => *found,
                     _ => true,
                 };
-                Self::visual_kind(condition, found, window, cx)
+                Self::visual_kind(id, condition, found, window, cx)
             }
         };
         Self { id, kind }
     }
 
-    fn visual_kind(condition: MkCondition, found: bool, window: &mut Window, cx: &mut Context<Pane>) -> NodeKind {
+    fn visual_kind(id: u64, condition: MkCondition, found: bool, window: &mut Window, cx: &mut Context<Pane>) -> NodeKind {
         let Some(draft) = visual::Draft::from_condition(condition) else { unreachable!("visual condition required") };
         let fields: Vec<_> = draft.values().into_iter().map(|value| input(value, window, cx)).collect();
         let revision = Rc::new(std::cell::Cell::new(0_u64));
-        let observers = observe_visual(&fields, &revision, window, cx);
+        let observers = observe_visual(id, &fields, &revision, window, cx);
         NodeKind::Visual { draft, fields, found, revision, _observers: observers }
     }
 
@@ -581,7 +613,7 @@ impl Node {
                 *field = adopted;
             }
             revision.set(revision.get().wrapping_add(1));
-            *_observers = observe_visual(fields, revision, window, cx);
+            *_observers = observe_visual(self.id, fields, revision, window, cx);
         }
         for child in self.children_mut() {
             child.adopt_inputs(inputs, window, cx);
@@ -2100,6 +2132,105 @@ fn mkmacro_window_condition_title_edit_supersedes_empty_regex_and_clear_normaliz
             ..Default::default()
         }
     );
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn nested_visual_matcher_last_nonempty_edit_wins_without_changing_legacy_values() {
+    use multi_launcher::mkmacro::{
+        MkCoordinateTarget, MkImageRef, MkImageSearchCondition, MkOcrSearchCondition,
+        MkOcrSearchSpec, SearchRegion,
+    };
+    let legacy = MkWindowMatcher {
+        process: Some("fixture.exe".into()), title: Some("Old title".into()),
+        title_regex: Some("^Old regex$".into()), class: Some("Fixture".into()),
+    };
+    let conditions = [
+        MkCondition::ImageSearch {
+            search: MkImageSearchCondition { image: MkImageRef::new("fixture.png").unwrap(),
+                region: SearchRegion::Window { matcher: legacy.clone() }, tolerance: 0,
+                alpha: Default::default(), return_point: Default::default() }, found: true,
+        },
+        MkCondition::OcrTextSearch {
+            search: MkOcrSearchCondition { search: MkOcrSearchSpec {
+                text: "fixture".into(), region: SearchRegion::ClientArea { matcher: legacy.clone() },
+                ..Default::default()
+            } }, found: false,
+        },
+        MkCondition::PixelResult {
+            target: MkCoordinateTarget::WindowClient { matcher: legacy.clone(), point: Default::default() },
+            color: "#123456".into(), tolerance: 0,
+        },
+    ];
+    let matcher_of = |condition| match condition {
+        MkCondition::ImageSearch { search: MkImageSearchCondition { region: SearchRegion::Window { matcher }, .. }, .. }
+        | MkCondition::OcrTextSearch { search: MkOcrSearchCondition {
+            search: MkOcrSearchSpec { region: SearchRegion::ClientArea { matcher }, .. },
+        }, .. }
+        | MkCondition::PixelResult { target: MkCoordinateTarget::WindowClient { matcher, .. }, .. } => matcher,
+        _ => panic!("expected a window matcher"),
+    };
+    for condition in conditions {
+        let found = matches!(&condition, MkCondition::ImageSearch { found: true, .. });
+        let draft = visual::Draft::from_condition(condition).unwrap();
+        let mut fields = draft.values();
+        let pixel = draft.is_pixel();
+        let (title, regex) = if pixel { (4, 5) } else { (7, 8) };
+        let compose = |fields: &[String]| {
+            draft.compose(&fields.iter().map(String::as_str).collect::<Vec<_>>(), found).unwrap()
+        };
+        assert_eq!(matcher_of(compose(&fields)), legacy);
+        for (index, value, expected_title, expected_regex) in [
+            (title, "New title", Some("New title"), None),
+            (regex, "^New regex$", None, Some("^New regex$")),
+            (title, "Final title", Some("Final title"), None),
+        ] {
+            fields[index] = value.into();
+            if !fields[index].is_empty()
+                && let Some(peer) = visual_matcher_peer(
+                    pixel.then_some(ClickTarget::MatchedWindow),
+                    if pixel { "" } else { "Window" }, index,
+                )
+            {
+                fields[peer].clear();
+            }
+            let matcher = matcher_of(compose(&fields));
+            assert_eq!(matcher.title.as_deref(), expected_title);
+            assert_eq!(matcher.title_regex.as_deref(), expected_regex);
+            assert_eq!(matcher.process, legacy.process);
+            assert_eq!(matcher.class, legacy.class);
+        }
+    }
+    assert_eq!(visual_matcher_peer(Some(ClickTarget::Screen), "", 4), None);
+    assert_eq!(visual_matcher_peer(None, "Rectangle", 7), None);
+    assert_eq!(visual_matcher_peer(None, "Client Area", 8), Some(7));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn window_predicate_title_and_regex_follow_the_last_nonempty_edit() {
+    for predicate in [WindowPredicate::Exists, WindowPredicate::Active] {
+        let original = MkWindowMatcher {
+            process: Some("fixture.exe".into()), title: Some("Original".into()),
+            title_regex: Some("^Legacy$".into()), ..Default::default()
+        };
+        let (mut fields, mut empty) = matcher_values(original.clone());
+        assert_eq!(compose_matcher(fields.clone(), empty), original);
+        for (index, value, title, regex) in [
+            (1, "Title", Some("Title"), None),
+            (2, "^Regex$", None, Some("^Regex$")),
+            (1, "Last", Some("Last"), None),
+        ] {
+            fields[index] = value.into();
+            if let Some(peer) = empty.edited(index, !fields[index].is_empty()) {
+                fields[peer].clear();
+            }
+            let matcher = compose_matcher(fields.clone(), empty);
+            assert_eq!(matcher.title.as_deref(), title);
+            assert_eq!(matcher.title_regex.as_deref(), regex);
+            assert!(validate_leaf(predicate.condition(matcher)).is_ok());
+        }
+    }
 }
 
 #[cfg(test)]

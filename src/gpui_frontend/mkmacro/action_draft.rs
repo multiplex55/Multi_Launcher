@@ -1235,23 +1235,7 @@ impl CoordinateDraft {
             ClickTarget::ActiveWindow => MkCoordinateTarget::ActiveWindow { point: point()? },
             ClickTarget::MatchedWindow => {
                 let (_, original) = self.original_fields();
-                let optional = |index: usize, old: Option<String>| {
-                    if fields[index] == old.as_deref().unwrap_or_default() {
-                        old
-                    } else {
-                        (!fields[index].is_empty()).then(|| fields[index].to_owned())
-                    }
-                };
-                let matcher = MkWindowMatcher {
-                    process: optional(CLICK_PROCESS, original.process),
-                    title: optional(CLICK_TITLE, original.title),
-                    title_regex: optional(CLICK_REGEX, original.title_regex),
-                    class: optional(CLICK_CLASS, original.class),
-                };
-                validate_window_matcher(&matcher).map_err(|error| match error.code {
-                    "invalid_regex" => "Enter a valid window title regex.",
-                    _ => "Enter at least one nonblank window criterion.",
-                })?;
+                let matcher = compose_window_matcher(&original, &fields[CLICK_PROCESS..=CLICK_CLASS])?;
                 MkCoordinateTarget::WindowClient {
                     matcher,
                     point: point()?,
@@ -3075,6 +3059,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn coordinate_title_edit_retires_an_empty_legacy_regex() {
+        use super::{CoordinateDraft, CLICK_TITLE};
+        use multi_launcher::mkmacro::{MkCoordinateTarget, MkWindowMatcher};
+        let target = MkCoordinateTarget::WindowClient {
+            matcher: MkWindowMatcher {
+                title: Some("Original".into()),
+                title_regex: Some(String::new()),
+                ..Default::default()
+            },
+            point: Default::default(),
+        };
+        let draft = CoordinateDraft::new(&target);
+        let mut values = draft.values("1".into());
+        let compose = |values: &[String]| {
+            draft.compose_target(&values.iter().map(String::as_str).collect::<Vec<_>>(), "fields").unwrap()
+        };
+        assert_eq!(compose(&values), target);
+        values[CLICK_TITLE] = "Replacement".into();
+        let MkCoordinateTarget::WindowClient { matcher, .. } = compose(&values) else {
+            panic!("lost matched window")
+        };
+        assert_eq!(matcher.title.as_deref(), Some("Replacement"));
+        assert_eq!(matcher.title_regex, None);
     }
 
     #[test]

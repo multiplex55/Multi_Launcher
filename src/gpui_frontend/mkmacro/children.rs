@@ -174,6 +174,7 @@ struct Editor {
     related: activation::Queue,
     condition: Option<condition::Tree>,
     fields: Vec<Entity<InputState>>,
+    visual_title_edit: Option<usize>,
     text: Option<Entity<TextareaState>>,
     clipboard_literal_initial: Option<String>,
     comment: Entity<TextareaState>,
@@ -580,6 +581,7 @@ impl Pane {
             related: activation::Queue::default(),
             condition,
             fields,
+            visual_title_edit: None,
             text,
             clipboard_literal_initial,
             comment,
@@ -700,6 +702,43 @@ impl Pane {
                                 input.set_value("", window, cx);
                             }
                         });
+                        cx.notify();
+                    },
+                ));
+            }
+        }
+        if window_picker::has_visual_matcher(&editor.payload, editor.payload_field_count)
+            && editor.has_common_fields()
+        {
+            let draft = editor.comment.entity_id();
+            let mount = self.mount.clone();
+            for index in [7, 8] {
+                let mount = mount.clone();
+                self.click_matcher_observers.push(cx.subscribe_in(
+                    &editor.fields[index],
+                    window,
+                    move |pane, source, event: &InputEvent, window, cx| {
+                        if !matches!(event, InputEvent::Change)
+                            || !mount.is_current() || !mount.matches(&pane.mount)
+                            || !pane.in_host(window) || !pane.interactive(cx)
+                        {
+                            return;
+                        }
+                        let Some(editor) = pane.editor.as_mut().filter(|editor| {
+                            editor.comment.entity_id() == draft && editor.has_common_fields()
+                        }) else { return; };
+                        let Some(mode) = editor.fields.get(4) else { return; };
+                        let Some(other) = window_picker::visual_title_peer(
+                            &editor.payload, editor.payload_field_count,
+                            mode.read(cx).value().as_str(), index,
+                        ) else { return; };
+                        if editor.fields[index].entity_id() != source.entity_id() { return; }
+                        editor.visual_title_edit = Some(index);
+                        if !source.read(cx).value().is_empty()
+                            && !editor.fields[other].read(cx).value().is_empty()
+                        {
+                            editor.fields[other].update(cx, |input, cx| input.set_value("", window, cx));
+                        }
                         cx.notify();
                     },
                 ));
@@ -1522,11 +1561,14 @@ impl Pane {
             cx.notify();
             return;
         }
-        let values = editor
+        let mut values = editor
             .fields
             .iter()
             .map(|field| field.read(cx).value())
             .collect::<Vec<_>>();
+        let visual_title = editor.visual_title_edit.and_then(|edited| {
+            window_picker::prepare_visual_title(&editor.payload, editor.payload_field_count, &mut values, edited)
+        });
         let label_index = editor.payload_field_count;
         let repeat_index = label_index + 1;
         let payload_values = || values[..label_index].iter().map(|value| value.as_str()).collect::<Vec<_>>();
@@ -1559,6 +1601,12 @@ impl Pane {
         } else {
             editor.payload.compose(payload_values()).map_err(str::to_owned)
         };
+        let action = action.map(|mut payload| {
+            if let Some((title, regex)) = visual_title {
+                window_picker::finish_visual_title(&mut payload, title, regex);
+            }
+            payload
+        });
         let result = action.and_then(|payload| {
             step_fields::Common::parse(
                 values[repeat_index].as_str(),

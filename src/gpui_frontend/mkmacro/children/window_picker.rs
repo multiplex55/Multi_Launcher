@@ -1,7 +1,7 @@
 use super::*;
 use utility_host::{MacroChildKind, MacroGeometry};
 use multi_launcher::mkmacro::{
-    MkWindowMatcher, validation::validate_window_matcher, windows::WindowCandidate,
+    MkAction, MkWindowMatcher, SearchRegion, validation::validate_window_matcher, windows::WindowCandidate,
 };
 
 mod launcher;
@@ -58,15 +58,62 @@ fn window_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload
     payload.window_picker_shape() == Some((kind, count))
 }
 
+fn visual_kind(payload: &action_draft::Payload) -> Option<action_draft::Kind> {
+    match payload {
+        action_draft::Payload::Image { kind, .. } | action_draft::Payload::Ocr { kind, .. } => Some(*kind),
+        action_draft::Payload::Screenshot(_) => Some(action_draft::Kind::CaptureScreenshot),
+        action_draft::Payload::PixelFind(_) => Some(action_draft::Kind::PixelFind),
+        action_draft::Payload::VisualWait(_) => Some(action_draft::Kind::WaitForVisualChange),
+        _ => None,
+    }
+}
+
 fn visual_slot_matches(kind: action_draft::Kind, payload: &action_draft::Payload, client_area: bool, mode: &str) -> bool {
-    let actual = match payload {
-        action_draft::Payload::Image { kind, .. } | action_draft::Payload::Ocr { kind, .. } => *kind,
-        action_draft::Payload::Screenshot(_) => action_draft::Kind::CaptureScreenshot,
-        action_draft::Payload::PixelFind(_) => action_draft::Kind::PixelFind,
-        action_draft::Payload::VisualWait(_) => action_draft::Kind::WaitForVisualChange,
-        _ => return false,
+    visual_kind(payload) == Some(kind) && mode == if client_area { "Client Area" } else { "Window" }
+}
+
+pub(super) fn has_visual_matcher(payload: &action_draft::Payload, count: usize) -> bool {
+    visual_kind(payload).is_some() && count >= 10
+}
+
+pub(super) fn visual_title_peer(
+    payload: &action_draft::Payload, count: usize, mode: &str, index: usize,
+) -> Option<usize> {
+    if !has_visual_matcher(payload, count) || !matches!(mode, "Window" | "Client Area") {
+        return None;
+    }
+    match index { 7 => Some(8), 8 => Some(7), _ => None }
+}
+
+// Preserve untouched legacy matchers, including empty optional criteria. Once
+// either title field is edited, its visible values determine the saved mode.
+pub(super) fn prepare_visual_title(
+    payload: &action_draft::Payload, count: usize, values: &mut [SharedString], edited: usize,
+) -> Option<(Option<String>, Option<String>)> {
+    let (mode, _) = visual_matcher_fields(values, count)?;
+    let peer = visual_title_peer(payload, count, mode.as_str(), edited)?;
+    if !values[edited].is_empty() && !values[peer].is_empty() {
+        values[peer] = "".into();
+    }
+    let optional = |value: &SharedString| (!value.is_empty()).then(|| value.to_string());
+    Some((optional(&values[7]), optional(&values[8])))
+}
+
+pub(super) fn finish_visual_title(action: &mut MkAction, title: Option<String>, regex: Option<String>) {
+    let region = match action {
+        MkAction::ImageFind(p) | MkAction::ImageClick(p) => &mut p.region,
+        MkAction::OcrFindText(p) => &mut p.search.region,
+        MkAction::OcrClickText(p) => &mut p.search.region,
+        MkAction::OcrReadText(p) => &mut p.region,
+        MkAction::FindPixel(p) => &mut p.region,
+        MkAction::CaptureScreenshot(p) => &mut p.region,
+        MkAction::WaitForVisualChange(p) => &mut p.region,
+        _ => return,
     };
-    actual == kind && mode == if client_area { "Client Area" } else { "Window" }
+    if let SearchRegion::Window { matcher } | SearchRegion::ClientArea { matcher } = region {
+        matcher.title = title;
+        matcher.title_regex = regex;
+    }
 }
 
 // Metadata fields follow the action fields in the same vector. A short or
@@ -153,7 +200,61 @@ impl Slot {
 
 #[cfg(test)]
 mod window_slot_tests {
-    use super::{action_draft::{Kind, Payload}, visual_slot_matches, window_slot_matches};
+    use super::{
+        action_draft::{Kind, Payload}, finish_visual_title, has_visual_matcher,
+        prepare_visual_title, visual_slot_matches, visual_title_peer, window_slot_matches,
+        MkAction, MkWindowMatcher, SearchRegion, SharedString,
+    };
+
+    #[::core::prelude::v1::test]
+    fn visual_title_peer_covers_only_window_regions_of_visual_actions() {
+        for kind in [Kind::CaptureScreenshot, Kind::WaitForVisualChange, Kind::ImageFind,
+            Kind::ImageClick, Kind::OcrFind, Kind::OcrClick, Kind::OcrRead, Kind::PixelFind]
+        {
+            let payload = Payload::from_action(kind.default_action()).unwrap();
+            let count = payload.values().len();
+            assert!(has_visual_matcher(&payload, count));
+            for mode in ["Window", "Client Area"] {
+                assert_eq!(visual_title_peer(&payload, count, mode, 7), Some(8));
+                assert_eq!(visual_title_peer(&payload, count, mode, 8), Some(7));
+                assert_eq!(visual_title_peer(&payload, count, mode, 6), None);
+                assert_eq!(visual_title_peer(&payload, 9, mode, 7), None);
+            }
+            assert_eq!(visual_title_peer(&payload, count, "Desktop", 7), None);
+        }
+        let pixel = Payload::from_action(Kind::PixelCheck.default_action()).unwrap();
+        assert!(!has_visual_matcher(&pixel, pixel.values().len()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn visual_title_edits_select_the_last_mode_and_preserve_untouched_legacy_values() {
+        let mut original = Kind::CaptureScreenshot.default_action();
+        let MkAction::CaptureScreenshot(screenshot) = &mut original else { unreachable!() };
+        screenshot.region = SearchRegion::Window { matcher: MkWindowMatcher {
+            title: Some("Original".into()), title_regex: Some(String::new()),
+            process: Some("fixture.exe".into()), class: None,
+        }};
+        let draft = Payload::from_action(original.clone()).unwrap();
+        let fields = draft.values();
+        assert_eq!(draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()), Ok(original));
+
+        for (last, title, regex, expected_title, expected_regex) in [
+            (8, "Edited", "^New$", None, Some("^New$")),
+            (7, "Original", "^New$", Some("Original"), None),
+        ] {
+            let mut values: Vec<SharedString> = fields.iter().cloned().map(Into::into).collect();
+            values[7] = title.into();
+            values[8] = regex.into();
+            let (title, regex) = prepare_visual_title(&draft, fields.len(), &mut values, last).unwrap();
+            let mut result = draft.compose(values.iter().map(|v| v.as_str()).collect::<Vec<_>>()).unwrap();
+            finish_visual_title(&mut result, title, regex);
+            let MkAction::CaptureScreenshot(screenshot) = result else { panic!("Expected screenshot") };
+            let SearchRegion::Window { matcher } = screenshot.region else { panic!("Expected window") };
+            assert_eq!(matcher.title.as_deref(), expected_title);
+            assert_eq!(matcher.title_regex.as_deref(), expected_regex);
+            assert_eq!(matcher.process.as_deref(), Some("fixture.exe"));
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn visual_picker_rejects_short_or_replaced_payload_before_reading_mode() {
@@ -861,10 +962,15 @@ impl Picker {
                         if let Some(Selection::Window(matcher)) = selection
                             && !matches!(view.read(cx).destination.slot, Slot::Launcher(_))
                         {
-                            if let Slot::Condition(target) = &view.read(cx).destination.slot
-                                && let Some(editor) = pane.editor.as_mut()
-                            {
-                                target.replace_criteria(editor);
+                            if let Some(editor) = pane.editor.as_mut() {
+                                match &view.read(cx).destination.slot {
+                                    Slot::Condition(target) => target.replace_criteria(editor),
+                                    Slot::Visual(..) => {
+                                        // Picker replacement uses set_value, which does not emit Change.
+                                        editor.visual_title_edit = Some(if matcher.title_regex.is_some() { 8 } else { 7 });
+                                    }
+                                    _ => {}
+                                }
                             }
                             for (field, value) in fields.into_iter().zip([
                                 matcher.process,
