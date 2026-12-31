@@ -166,6 +166,9 @@ impl Pane {
         self.popout = value;
     }
     pub(in crate::gpui_frontend) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        if value {
+            self.numeric_drag = None;
+        }
         self.rehosting = value;
         cx.notify();
     }
@@ -433,6 +436,7 @@ impl Pane {
                 self._filter_observer = Some(cx.observe(&delay.fields[index], |_, _, cx| cx.notify()));
             }
         }
+        self.numeric_drag = None;
         self.field_host = window.window_handle().window_id();
         self.transfer = None;
         self.rebind_pixel_color(window, cx);

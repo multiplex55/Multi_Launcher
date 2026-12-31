@@ -104,12 +104,25 @@ fn update_delay(
     };
     payload.mode = mode;
     match mode {
-        MkDelayMode::Fixed => payload.fixed_ms = parse(values[0])?,
+        MkDelayMode::Fixed => {
+            payload.fixed_ms = parse(values[0])?;
+            // Both modes share a draft. Keep a complete inactive range, but
+            // never replace the saved pair with a partial or reversed edit.
+            if let (Ok(min), Ok(max)) = (parse(values[1]), parse(values[2]))
+                && min <= max
+            {
+                payload.minimum_ms = min;
+                payload.maximum_ms = max;
+            }
+        }
         MkDelayMode::RandomRange => {
             payload.minimum_ms = parse(values[1])?;
             payload.maximum_ms = parse(values[2])?;
             if payload.minimum_ms > payload.maximum_ms {
                 return Err("Minimum cannot exceed maximum.");
+            }
+            if let Ok(fixed) = parse(values[0]) {
+                payload.fixed_ms = fixed;
             }
         }
     }
@@ -3757,6 +3770,23 @@ mod tests {
         let mut forged = row;
         forged.action = "mkmacro:run:1".into();
         assert!(!current_provider("mkmacro", &forged, None, None));
+    }
+
+    #[test]
+    fn delay_mode_switch_keeps_valid_edits_and_rejects_partial_inactive_ranges() {
+        let random = update_delay(
+            MkDelayPayload::default(),
+            MkDelayMode::RandomRange,
+            ["148", "35", "75"],
+        )
+        .unwrap();
+        assert_eq!(random.fixed_ms, 148);
+        let fixed = update_delay(random, MkDelayMode::Fixed, ["90", "50", "75"]).unwrap();
+        assert_eq!((fixed.fixed_ms, fixed.minimum_ms, fixed.maximum_ms), (90, 50, 75));
+        for values in [["90", "12", ""], ["90", "99", "30"], ["90", "0", "86400001"]] {
+            let kept = update_delay(fixed.clone(), MkDelayMode::Fixed, values).unwrap();
+            assert_eq!(kept, fixed);
+        }
     }
 
     #[test]

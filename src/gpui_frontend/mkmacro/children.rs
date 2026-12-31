@@ -27,6 +27,7 @@ mod clipboard_write;
 mod mouse_targets;
 pub(super) use binding_form::BindingContext;
 mod repeat_form;
+mod numeric_fields;
 mod position_picker;
 mod region;
 pub(super) mod activation;
@@ -266,6 +267,7 @@ pub(in crate::gpui_frontend) struct Pane {
     key_capture: Option<EntityId>,
     mouse_button_menu_epoch: Rc<std::cell::Cell<u64>>,
     repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
+    numeric_drag: Option<numeric_fields::NumericDrag>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
     notification_preview: Option<Rc<()>>,
@@ -429,6 +431,7 @@ impl Pane {
             key_capture: None,
             mouse_button_menu_epoch: Default::default(),
             repeat_form_menu_epoch: Default::default(),
+            numeric_drag: None,
             triggers: std::array::from_fn(|_| cx.focus_handle()),
             catalog_trigger: action_draft::Kind::Delay,
             notification_preview: None,
@@ -3330,7 +3333,7 @@ impl Pane {
         }
         let disabled = !self.interactive(cx);
         let compact = self.compact_block_form();
-        let field = |index: usize, label: &'static str, cx: &App| {
+        let field = |index: usize, label: &'static str, cx: &mut Context<Self>| {
             let digits = delay.fields[index].read(cx).value().as_str().chars().take(11).count();
             div()
                 .id(("mkmacro-delay-field", index as u64))
@@ -3340,12 +3343,16 @@ impl Pane {
                 .child(Label::new(label).id("mkmacro-delay-label")
                     .when(compact, |label| label.text_size(px(13.))))
                 .child(
-                    div().w(px(if compact { 40. + 8. * digits.saturating_sub(3) as f32 } else { 100. })).child(
-                        Input::new(&delay.fields[index])
-                            .aria_label(label)
-                            .disabled(disabled)
-                            .when(compact, |input| Styled::h(input.small().text_size(px(13.)), px(28.))),
-                    ),
+                    if let Some(field) = numeric_fields::Field::for_index(delay, index) {
+                        self.numeric_field(field, label, compact, disabled, cx)
+                    } else {
+                        div().w(px(if compact { 40. + 8. * digits.saturating_sub(3) as f32 } else { 100. })).child(
+                            Input::new(&delay.fields[index])
+                                .aria_label(label)
+                                .disabled(disabled)
+                                .when(compact, |input| Styled::h(input.small().text_size(px(13.)), px(28.))),
+                        ).into_any_element()
+                    },
                 )
         };
         let fields = if let action_draft::Payload::Delay {
@@ -3373,6 +3380,7 @@ impl Pane {
                             .selected(*current_mode == mode)
                             .tab_stop(true)
                             .on_click(cx.listener(move |pane, _, _, cx| {
+                                pane.numeric_drag = None;
                                 if let Some(editor) = pane.editor.as_mut()
                                     && let action_draft::Payload::Delay { mode: current, .. } =
                                         &mut editor.payload
@@ -3469,12 +3477,9 @@ impl Pane {
                 } else if matches!(delay.payload, action_draft::Payload::DesktopDirect(_)) {
                     div().id("mkmacro-desktop-direct").into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::Repeat(_)) {
-                    let digits = delay.fields[0].read(cx).value().as_str().chars().take(7).count();
                     div().id("mkmacro-repeat-count").flex().items_center().gap_1()
                         .child(Label::new("Repeat count").id("mkmacro-repeat-count-label").text_size(px(13.)))
-                        .child(div().w(px(40. + 8. * digits.saturating_sub(3) as f32))
-                            .child(Styled::h(Input::new(&delay.fields[0]).small().text_size(px(13.))
-                                .aria_label("Repeat count").disabled(disabled), px(28.))))
+                        .child(self.numeric_field(numeric_fields::Field::BlockRepeat, "Repeat count", true, disabled, cx))
                         .into_any_element()
                 } else if matches!(delay.payload, action_draft::Payload::MouseButton { .. }) {
                     self.mouse_button_fields(cx)
