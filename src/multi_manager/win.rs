@@ -435,7 +435,7 @@ pub fn move_window_to_rect(hwnd: usize, rect: MmRect) -> Result<(), MmWindowErro
 }
 
 #[cfg(windows)]
-pub(super) fn move_window_to_rect_guarded(hwnd: usize, rect: MmRect, current: &dyn Fn() -> bool) -> Result<(), MmWindowError> {
+pub(crate) fn move_window_to_rect_guarded(hwnd: usize, rect: MmRect, current: &dyn Fn() -> bool) -> Result<(), MmWindowError> {
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
         SetWindowPos, ShowWindowAsync,

@@ -232,6 +232,147 @@ impl WindowBackend for Win32WindowBackend {
         set_state_handle(self.one(m)?.handle, state)
     }
 }
+
+/// Window effects admitted by the explicit editor profile. Resolve once and
+/// recheck that same handle before each effect.
+#[derive(Default)]
+pub struct EditorWindowBackend;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditorWindowIdentity {
+    candidate: WindowCandidate,
+    process_id: u32,
+    thread_id: u32,
+}
+
+fn editor_window_identity_current(
+    issued: &EditorWindowIdentity,
+    current: &EditorWindowIdentity,
+    own_process: u32,
+    matcher: &MkWindowMatcher,
+) -> ExecResult {
+    if issued.process_id == 0 || issued.thread_id == 0 || issued.process_id == own_process
+        || issued != current || current.process_id == own_process
+        || current.candidate.process_path.is_empty() || current.candidate.executable.is_empty()
+        || current.candidate.class_name.is_empty() || current.candidate.title.is_empty()
+        || !candidate_matches(matcher, &current.candidate)?
+    {
+        return Err(ExecutionDiagnostic::new(
+            DiagnosticKind::InvalidTarget,
+            "The external window identity changed before the window action.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn editor_window_identity(hwnd: usize) -> ExecResult<EditorWindowIdentity> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::GetWindowThreadProcessId,
+    };
+    let native_ids = || {
+        let mut process_id = 0;
+        // HWND is an opaque OS handle. The API validates it and writes only to
+        // the local PID; checking both IDs around the snapshot detects reuse.
+        let thread_id = unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut process_id)) };
+        (process_id, thread_id)
+    };
+    let ids = native_ids();
+    let snapshot = crate::multi_manager::win::query_hwnd_identity(hwnd);
+    if !snapshot.is_window || ids.0 == 0 || ids.1 == 0 || ids != native_ids() {
+        return Err(ExecutionDiagnostic::new(
+            DiagnosticKind::InvalidTarget, "The window is no longer available.",
+        ));
+    }
+    Ok(EditorWindowIdentity {
+        candidate: WindowCandidate {
+            handle: hwnd,
+            title: snapshot.live_title,
+            executable: snapshot.executable,
+            process_path: snapshot.process_path,
+            class_name: snapshot.class_name,
+        },
+        process_id: ids.0,
+        thread_id: ids.1,
+    })
+}
+
+#[cfg(not(windows))]
+fn editor_window_identity(_: usize) -> ExecResult<EditorWindowIdentity> {
+    Err(ExecutionDiagnostic::new(
+        DiagnosticKind::UnsupportedOperation, "Window changes require Windows.",
+    ))
+}
+
+impl EditorWindowBackend {
+    fn resolve(&self, matcher: &MkWindowMatcher) -> ExecResult<EditorWindowIdentity> {
+        super::runtime::PreparedExplicitRun::check_editor_window_matcher(matcher)?;
+        let candidate = Win32WindowBackend.candidates().and_then(|candidates| {
+            resolve_window(matcher, &candidates, AmbiguityPolicy::Error)
+        })?;
+        let identity = editor_window_identity(candidate.handle)?;
+        if candidate != identity.candidate {
+            return Err(ExecutionDiagnostic::new(
+                DiagnosticKind::InvalidTarget, "The selected window changed during resolution.",
+            ));
+        }
+        editor_window_identity_current(&identity, &identity, std::process::id(), matcher)?;
+        Ok(identity)
+    }
+
+    fn recheck(&self, identity: &EditorWindowIdentity, matcher: &MkWindowMatcher) -> ExecResult {
+        let current = editor_window_identity(identity.candidate.handle)?;
+        editor_window_identity_current(identity, &current, std::process::id(), matcher)
+    }
+}
+
+impl WindowBackend for EditorWindowBackend {
+    fn exists(&self, matcher: &MkWindowMatcher) -> ExecResult<bool> {
+        Win32WindowBackend.exists(matcher)
+    }
+
+    fn is_active(&self, matcher: &MkWindowMatcher) -> ExecResult<bool> {
+        Win32WindowBackend.is_active(matcher)
+    }
+
+    fn activate(&self, payload: &MkWindowPayload) -> ExecResult {
+        let identity = self.resolve(&payload.matcher)?;
+        self.recheck(&identity, &payload.matcher)?;
+        activate_handle(identity.candidate.handle)
+    }
+
+    fn close(&self, matcher: &MkWindowMatcher) -> ExecResult {
+        let identity = self.resolve(matcher)?;
+        self.recheck(&identity, matcher)?;
+        close_handle(identity.candidate.handle)
+    }
+
+    fn move_resize(&self, payload: &MkWindowMoveResizePayload) -> ExecResult {
+        let identity = self.resolve(&payload.matcher)?;
+        let handle = identity.candidate.handle;
+        let current = crate::multi_manager::win::window_rect(handle).ok_or_else(|| {
+            ExecutionDiagnostic::new(DiagnosticKind::Backend, "Failed to read the window rectangle.")
+        })?;
+        let rect = merge_window_geometry(current, payload)?;
+        self.recheck(&identity, &payload.matcher)?;
+        #[cfg(windows)]
+        let moved = crate::multi_manager::win::move_window_to_rect_guarded(
+            handle, rect, &|| self.recheck(&identity, &payload.matcher).is_ok(),
+        );
+        #[cfg(not(windows))]
+        let moved = crate::multi_manager::win::move_window_to_rect(handle, rect);
+        moved.map_err(|error| {
+            ExecutionDiagnostic::new(DiagnosticKind::Backend, format!("Failed to move/resize window: {error}"))
+        })
+    }
+
+    fn set_state(&self, matcher: &MkWindowMatcher, state: MkWindowState) -> ExecResult {
+        let identity = self.resolve(matcher)?;
+        self.recheck(&identity, matcher)?;
+        set_state_handle(identity.candidate.handle, state)
+    }
+}
 #[cfg(not(windows))]
 fn set_state_handle(_: usize, _: MkWindowState) -> ExecResult {
     Err(ExecutionDiagnostic::new(
@@ -325,6 +466,50 @@ fn close_handle(h: usize) -> ExecResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_identity_rejects_reused_or_changed_handles() {
+        let matcher = MkWindowMatcher {
+            process: Some("fixture.exe".into()), title: Some("Fixture".into()), ..Default::default()
+        };
+        let issued = EditorWindowIdentity {
+            candidate: WindowCandidate {
+                handle: 123, title: "Fixture document".into(), executable: "fixture.exe".into(),
+                process_path: r"C:\Apps\fixture.exe".into(), class_name: "FixtureClass".into(),
+            },
+            process_id: 42, thread_id: 53,
+        };
+        assert!(editor_window_identity_current(&issued, &issued, 1, &matcher).is_ok());
+        assert!(editor_window_identity_current(&issued, &issued, 42, &matcher).is_err());
+        let mut changes = Vec::new();
+        let mut changed = issued.clone();
+        changed.process_id += 1;
+        changes.push(changed);
+        let mut changed = issued.clone();
+        changed.thread_id += 1;
+        changes.push(changed);
+        let mut changed = issued.clone();
+        changed.candidate.handle += 1;
+        changes.push(changed);
+        let mut changed = issued.clone();
+        changed.candidate.title.push_str(" changed");
+        changes.push(changed);
+        let mut changed = issued.clone();
+        changed.candidate.process_path = r"C:\Other\fixture.exe".into();
+        changes.push(changed);
+        let mut changed = issued.clone();
+        changed.candidate.executable = "other.exe".into();
+        changes.push(changed);
+        let mut changed = issued.clone();
+        changed.candidate.class_name = "OtherClass".into();
+        changes.push(changed);
+        for changed in changes {
+            assert!(editor_window_identity_current(&issued, &changed, 1, &matcher).is_err());
+        }
+        let unrelated = MkWindowMatcher { title: Some("Other".into()), ..matcher };
+        assert!(editor_window_identity_current(&issued, &issued, 1, &unrelated).is_err());
+    }
+
     fn c(t: &str, e: &str) -> WindowCandidate {
         WindowCandidate {
             handle: 1,

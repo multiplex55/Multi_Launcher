@@ -743,6 +743,10 @@ pub(super) struct VisualTarget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum VisualPickerKind { Region, Window, Point, Color }
 
+fn condition_target_available(target: ClickTarget, has_images: bool) -> bool {
+    target != ClickTarget::Image || has_images
+}
+
 fn visual_picker_field_range(
     kind: VisualPickerKind, pixel_target: Option<ClickTarget>, region_mode: &str,
 ) -> Option<std::ops::Range<usize>> {
@@ -953,8 +957,9 @@ impl Pane {
             for choice in ClickTarget::STANDARD {
                 let route = route.clone();
                 let field = fields[0].entity_id();
+                let available = condition_target_available(choice, !self.image_assets.is_empty());
                 choices = choices.child(Button::new(("condition-pixel-target", choice as u64))
-                    .label(choice.label()).small().disabled(!enabled || choice == target)
+                    .label(choice.label()).small().disabled(!enabled || choice == target || !available)
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.edit_condition(&route, Edit::VisualTarget { field, expected: target, selected: choice }, window, cx);
                     })));
@@ -986,20 +991,45 @@ impl Pane {
                 panel = panel.child(Label::new(if current.is_empty() {
                     "No reference image selected".to_owned()
                 } else { current.clone() }).id("condition-coordinate-image-current"));
+                if !current.is_empty() {
+                    let reference = MkImageRef::from_filename(current.clone());
+                    if !self.image_assets.contains(&reference) {
+                        panel = panel.child(Label::new(format!("Missing reference image · {current}"))
+                            .id("condition-coordinate-image-missing"));
+                    }
+                    panel = panel.child(self.image_reference_preview(&reference, cx));
+                }
+                panel = panel.child(Label::new("Uses the selected image-search result without running a new search.")
+                    .id("condition-coordinate-image-description").text_size(px(13.)));
                 for (index, image) in self.image_assets.iter().enumerate() {
                     let route = route.clone();
                     let image = image.clone();
                     let field = fields[3].entity_id();
                     let expected = current.clone();
+                    let mount = self.mount.clone();
+                    let generation = self.image_refresh.clone();
                     panel = panel.child(Button::new(("condition-coordinate-image", index as u64))
                         .label(image.filename().to_owned()).small().selected(current == image.filename())
                         .disabled(!enabled).on_click(cx.listener(move |pane, _, window, cx| {
-                            if !pane.image_assets.contains(&image) { return; }
+                            if !visual_image_offer_current(&mount, &pane.mount, &generation, &pane.image_refresh)
+                                || !pane.image_assets.contains(&image) { return; }
                             pane.edit_condition(&route, Edit::VisualReference {
                                 field, target, expected: expected.clone(), value: image.filename().to_owned(),
                             }, window, cx);
                         })));
                 }
+            }
+            if target == ClickTarget::Image || self.image_assets.is_empty() {
+                let route = route.clone();
+                panel = panel.child(Button::new(("condition-coordinate-image-refresh", route.node))
+                    .label("Refresh reference images").small().disabled(!enabled)
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if route.current(pane, window, cx) { pane.refresh_image_assets(cx); }
+                    })));
+            }
+            if self.image_assets.is_empty() {
+                panel = panel.child(Label::new("No image results are available in this context.")
+                    .id("condition-coordinate-image-unavailable").text_size(px(13.)));
             }
             if matches!(target, ClickTarget::Image | ClickTarget::Pixel) {
                 panel = panel.child(Label::new("Offset").id("condition-coordinate-offset"))
@@ -1257,6 +1287,7 @@ impl Pane {
             Edit::VisualTarget { field, expected, selected } => {
                 let NodeKind::Visual { fields, draft, revision, .. } = &mut node.kind else { return; };
                 if fields[0].entity_id() != field || draft.target() != Some(expected) || selected == expected
+                    || !condition_target_available(selected, !self.image_assets.is_empty())
                     || fields.iter().any(|field| field.read(cx).has_active_composition()) { return; }
                 draft.select_target(selected);
                 for (index, value) in selected.initial_fields() {
@@ -2086,6 +2117,30 @@ fn mkmacro_window_condition_normalizes_empty_fields_and_rejects_invalid_criteria
             assert!(validate_leaf(predicate.condition(matcher)).is_err());
         }
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn pixel_condition_image_target_requires_a_library_without_discarding_existing_values() {
+    assert!(!condition_target_available(ClickTarget::Image, false));
+    assert!(condition_target_available(ClickTarget::Image, true));
+    for target in ClickTarget::STANDARD {
+        if target != ClickTarget::Image {
+            assert!(condition_target_available(target, false));
+        }
+    }
+    let draft = visual::Draft::from_condition(MkCondition::PixelResult {
+        target: MkCoordinateTarget::Image {
+            image: MkImageRef::from_filename("missing.png"),
+            offset: MkPoint::default(),
+        },
+        color: "#000000".into(),
+        tolerance: 0,
+    }).unwrap();
+    assert!(draft.is_pixel());
+    assert!(draft.target() == Some(ClickTarget::Image));
+    assert_eq!(draft.values()[3], "missing.png");
+    assert!(!condition_target_available(ClickTarget::Image, false));
 }
 
 #[cfg(test)]

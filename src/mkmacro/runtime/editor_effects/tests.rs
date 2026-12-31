@@ -1,8 +1,9 @@
 use super::*;
 use crate::mkmacro::{
-    MkCallMacroPayload, MkCondition, MkDelayPayload, MkKey, MkMacroStore, MkNotifyPayload,
-    MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkProcessPayload, MkStep, MkValue,
-    executor::fake::FakeBackend,
+    MkCallMacroPayload, MkCondition, MkDelayPayload, MkErrorPolicy, MkInvocationSubset, MkKey, MkMacroStore,
+    MkNotifyPayload, MkOpenFolderPayload, MkOpenUrlPayload, MkPlaySoundPayload, MkProcessPayload,
+    MkStep, MkValue, MkWindowMoveResizePayload, MkWindowPayload, MkWindowState,
+    executor::fake::{FakeBackend, WindowCall},
     runtime::{ExplicitRunKind, MacroRuntime, PreparedExplicitRun, RuntimeState},
 };
 use std::{
@@ -72,6 +73,128 @@ fn process(path: &Path, wait: bool) -> MkAction {
         working_directory: None,
         wait,
     })
+}
+
+fn window_matcher() -> MkWindowMatcher {
+    MkWindowMatcher {
+        process: Some("fixture.exe".into()),
+        title: Some("Fixture".into()),
+        ..Default::default()
+    }
+}
+
+fn window_actions(matcher: &MkWindowMatcher) -> Vec<MkAction> {
+    vec![
+        MkAction::WindowActivate(MkWindowPayload { matcher: matcher.clone(), wait: None }),
+        MkAction::WindowClose(matcher.clone()),
+        MkAction::WindowMoveResize(MkWindowMoveResizePayload {
+            matcher: matcher.clone(), x: Some(1), y: Some(2), width: Some(300), height: Some(200),
+        }),
+        MkAction::WindowState { matcher: matcher.clone(), state: MkWindowState::Restore },
+    ]
+}
+
+#[test]
+fn editor_windows_require_specific_targets_enabled_steps_and_stop_on_error() {
+    let matcher = window_matcher();
+    assert!(PreparedExplicitRun::check_editor_window_matcher(&matcher).is_ok());
+    let regex = MkWindowMatcher {
+        title: None, title_regex: Some("(?i)^Fixture.*$".into()), ..matcher.clone()
+    };
+    assert!(PreparedExplicitRun::check_editor_window_matcher(&regex).is_ok());
+    for invalid in [
+        MkWindowMatcher::default(),
+        MkWindowMatcher { process: None, ..matcher.clone() },
+        MkWindowMatcher { process: Some("*.exe".into()), ..matcher.clone() },
+        MkWindowMatcher { process: Some("${process}.exe".into()), ..matcher.clone() },
+        MkWindowMatcher { title: Some("  ".into()), ..matcher.clone() },
+        MkWindowMatcher { class: Some(String::new()), ..matcher.clone() },
+        MkWindowMatcher { title_regex: Some("^Fixture".into()), ..matcher.clone() },
+        MkWindowMatcher { title: None, title_regex: Some(".*".into()), ..matcher.clone() },
+        MkWindowMatcher { title: None, title_regex: Some("^.*$".into()), ..matcher.clone() },
+        MkWindowMatcher { title: None, title_regex: Some("^Fixture|.*".into()), ..matcher.clone() },
+        MkWindowMatcher { title: None, title_regex: Some("^Fixture[".into()), ..matcher.clone() },
+    ] {
+        assert!(PreparedExplicitRun::check_editor_window_matcher(&invalid).is_err(), "{invalid:?}");
+    }
+    for action in window_actions(&matcher) {
+        let valid = step(1, action.clone());
+        assert!(check(&document(vec![valid.clone()]), 1).is_ok());
+        let mut disabled = valid.clone();
+        disabled.enabled = false;
+        assert!(check(&document(vec![disabled]), 1).is_err());
+        let mut continuing = valid;
+        continuing.on_error = MkErrorPolicy::Continue;
+        assert!(check(&document(vec![continuing]), 1).is_err());
+        let document = document(vec![step(1, action)]);
+        assert!(PreparedExplicitRun::required_kind(&document, 1).is_err());
+        assert!(PreparedExplicitRun::required_debug_kind_for_subset(
+            &document, 1, &MkInvocationSubset::Selected(vec![1]),
+        ).is_err());
+    }
+}
+
+#[test]
+fn editor_window_authority_is_per_run_and_stops_on_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let matcher = window_matcher();
+    let actions = window_actions(&matcher);
+    let document = document(actions.iter().cloned().enumerate()
+        .map(|(index, action)| {
+            let mut step = step(index as u64 + 1, action);
+            step.breakpoint = index == 0;
+            step
+        }).collect());
+    let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+    store.save(document).unwrap();
+    let baseline = store.authoring_baseline().unwrap();
+    let default_backend = Arc::new(FakeBackend::default());
+    let runtime = Arc::new(MacroRuntime::new(Arc::new(store), default_backend.clone().backends()));
+    assert!(PreparedExplicitRun::compile_editor_effects_with_arguments(
+        &baseline, 1, false, Default::default(),
+    ).is_err());
+
+    let first = Arc::new(FakeBackend::default());
+    let prepare = |backend: Arc<FakeBackend>| PreparedExplicitRun::compile_editor_effects_with_windows(
+        &baseline, 1, false, Default::default(), backend,
+    ).unwrap();
+    let run = runtime.start_explicit(prepare(first.clone()), None, || true).unwrap();
+    assert_eq!(run.0.wait_completion(Duration::from_secs(10)).unwrap().state, RuntimeState::Completed);
+    let expected = [
+        WindowCall::Activate(MkWindowPayload { matcher: matcher.clone(), wait: None }),
+        WindowCall::Close(matcher.clone()),
+        match &actions[2] { MkAction::WindowMoveResize(payload) => WindowCall::MoveResize(payload.clone()), _ => unreachable!() },
+        WindowCall::SetState(matcher, MkWindowState::Restore),
+    ];
+    assert_eq!(*first.window_calls.lock().unwrap(), expected);
+    assert!(default_backend.window_calls.lock().unwrap().is_empty());
+
+    let second = Arc::new(FakeBackend::default());
+    second.fail("window_close", ExecutionDiagnostic::new(DiagnosticKind::Backend, "fixture failure"));
+    let run = runtime.start_explicit(prepare(second.clone()), None, || true).unwrap();
+    assert_eq!(run.0.wait_completion(Duration::from_secs(10)).unwrap().state, RuntimeState::Failed);
+    assert_eq!(*second.window_calls.lock().unwrap(), expected[..2]);
+    assert_eq!(*first.window_calls.lock().unwrap(), expected);
+    assert!(default_backend.window_calls.lock().unwrap().is_empty());
+
+    let stopped = Arc::new(FakeBackend::default());
+    let prepared = PreparedExplicitRun::compile_editor_effects_with_windows(
+        &baseline, 1, true, Default::default(), stopped.clone(),
+    ).unwrap();
+    let run = runtime.start_explicit(prepared, None, || true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = runtime.snapshot();
+        if snapshot.run_id == run.id() && snapshot.state == RuntimeState::Paused {
+            break;
+        }
+        assert!(Instant::now() < deadline, "debug did not pause: {snapshot:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(run.stop());
+    assert_eq!(run.0.wait_completion(Duration::from_secs(10)).unwrap().state, RuntimeState::Stopped);
+    assert!(stopped.window_calls.lock().unwrap().is_empty());
+    assert!(default_backend.window_calls.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -762,7 +762,9 @@ fn editor_run_profile(
                     .map_err(|error| {
                         let has_effect = document.macros.iter().find(|item| item.id == id).is_some_and(|item|
                             item.steps.iter().any(|step| matches!(step.action, MkAction::Notify(_) | MkAction::PlaySound(_)
-                                | MkAction::OpenFolder(_) | MkAction::OpenUrl(_) | MkAction::Process(_))));
+                                | MkAction::OpenFolder(_) | MkAction::OpenUrl(_) | MkAction::Process(_)
+                                | MkAction::WindowActivate(_) | MkAction::WindowClose(_)
+                                | MkAction::WindowMoveResize(_) | MkAction::WindowState { .. })));
                         if has_effect { error } else { original }
                     });
             }
@@ -1817,9 +1819,18 @@ impl Manager {
                         EditorRunProfile::EditorEffects => {
                             anyhow::ensure!(canonical_subset == MkInvocationSubset::Whole,
                                 "Effectful actions require a whole-macro editor run.");
-                            PreparedExplicitRun::compile_editor_effects_with_arguments(
+                            #[cfg(windows)]
+                            let prepared = PreparedExplicitRun::compile_editor_effects_with_windows(
                                 &baseline, id, debug, arguments,
-                            )
+                                Arc::new(visual_windows::EditorWindows::new(Arc::new(
+                                    multi_launcher::mkmacro::EditorWindowBackend,
+                                ))),
+                            );
+                            #[cfg(not(windows))]
+                            let prepared = PreparedExplicitRun::compile_editor_effects_with_arguments(
+                                &baseline, id, debug, arguments,
+                            );
+                            prepared
                         }
                     }?;
                     anyhow::ensure!(prepared.kind() == kind, "The saved macro action profile changed before Run.");
@@ -2117,6 +2128,31 @@ mod marker_preflight_tests {
             on_error: Default::default(),
             action,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn window_changes_require_whole_editor_runs_and_specific_targets() {
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        let matcher = multi_launcher::mkmacro::MkWindowMatcher {
+            process: Some("fixture.exe".into()),
+            title: Some("Window fixture".into()),
+            ..Default::default()
+        };
+        document.macros[0].steps = vec![step(7, MkAction::WindowClose(matcher))];
+        for debug in [false, true] {
+            for dirty in [false, true] {
+                assert!(matches!(
+                    editor_run_profile(&document, id, debug, &MkInvocationSubset::Whole, dirty),
+                    Ok(EditorRunProfile::EditorEffects)
+                ));
+                for subset in [MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7])] {
+                    assert!(editor_run_profile(&document, id, debug, &subset, dirty).is_err());
+                }
+            }
+        }
+        document.macros[0].steps[0].action = MkAction::WindowClose(Default::default());
+        assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
     }
 
     #[::core::prelude::v1::test]

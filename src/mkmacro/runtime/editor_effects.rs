@@ -1,8 +1,8 @@
 //! Whole-macro effects explicitly started from the GPUI editor.
 //! Other admission paths retain their existing capability profiles.
 use crate::mkmacro::{
-    DiagnosticKind, ExecResult, ExecutionDiagnostic, MkAction, MkCompiledProgram, MkInvocation,
-    MkMacro, MkMacroDocument,
+    DiagnosticKind, ExecResult, ExecutionDiagnostic, MkAction, MkCompiledProgram, MkErrorPolicy,
+    MkInvocation, MkMacro, MkMacroDocument, MkStep, MkWindowMatcher,
 };
 use std::{
     fs::File,
@@ -80,7 +80,6 @@ fn process_path_syntax(program: &str) -> bool {
 
 /// Accept only ordinary drive-rooted paths. Windows path normalization can
 /// otherwise introduce device names, alternate streams, or short-name aliases.
-#[cfg(any(windows, test))]
 fn windows_path_is_unambiguous(program: &str) -> bool {
     let bytes = program.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic()
@@ -100,6 +99,63 @@ fn windows_path_is_unambiguous(program: &str) -> bool {
         !reserved && !port.is_some_and(|suffix| matches!(suffix,
             "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
     })
+}
+
+fn window_matcher_syntax(matcher: &MkWindowMatcher) -> ExecResult {
+    let invalid_matcher = || invalid(
+        "Window changes require a literal executable name or path and one specific title or anchored title expression.",
+    );
+    let Some(process) = matcher.process.as_deref() else { return Err(invalid_matcher()) };
+    let name = process.rsplit(['/', '\\']).next().unwrap_or_default();
+    let process_is_path = process.contains(['/', '\\']);
+    if process.is_empty() || process.trim() != process || process.contains("${")
+        || process.chars().any(|c| c.is_control() || "*?\"<>|".contains(c))
+        || !name.to_ascii_lowercase().ends_with(".exe") || name.len() <= 4
+        || (process_is_path && !windows_path_is_unambiguous(process))
+        || (!process_is_path && (process.contains(':') || process.contains('~')))
+    {
+        return Err(invalid_matcher());
+    }
+    let literal = |text: &str| {
+        !text.trim().is_empty() && text.trim() == text && !text.contains("${")
+            && !text.chars().any(char::is_control)
+    };
+    if matcher.class.as_deref().is_some_and(|class| !literal(class)) {
+        return Err(invalid_matcher());
+    }
+    match (matcher.title.as_deref(), matcher.title_regex.as_deref()) {
+        (Some(title), None) if literal(title) => Ok(()),
+        (None, Some(pattern)) if literal(pattern) => {
+            // Require an anchored, mandatory literal prefix. This rules out
+            // catch-all expressions and alternatives that bypass the anchor.
+            let pattern = pattern.strip_prefix("(?i)").unwrap_or(pattern);
+            let Some(rest) = pattern.strip_prefix('^') else { return Err(invalid_matcher()) };
+            let mut chars = rest.chars();
+            let first = chars.next();
+            if first.is_some_and(char::is_alphanumeric)
+                && !matches!(chars.next(), Some('?' | '*' | '{'))
+                && !rest.contains('|')
+            {
+                Ok(())
+            } else {
+                Err(invalid_matcher())
+            }
+        }
+        _ => Err(invalid_matcher()),
+    }
+}
+
+/// Validate a mutation target at the worker or backend boundary. Regex parsing
+/// is kept out of the editor's inexpensive capability check.
+pub(super) fn validate_window_matcher(matcher: &MkWindowMatcher) -> ExecResult {
+    window_matcher_syntax(matcher)?;
+    if let Some(pattern) = &matcher.title_regex {
+        regex::Regex::new(pattern).map_err(|error| {
+            ExecutionDiagnostic::new(DiagnosticKind::InvalidRegex,
+                format!("Invalid window title expression: {error}"))
+        })?;
+    }
+    Ok(())
 }
 
 /// The handles keep the validated file and its path components in place until
@@ -273,8 +329,21 @@ fn validate_process_file(program: &str) -> ExecResult<LockedExecutable> {
     Ok(LockedExecutable { _file: file, _ancestors: ancestors })
 }
 
+fn window_mutation(action: &MkAction) -> Option<&MkWindowMatcher> {
+    match action {
+        MkAction::WindowActivate(payload) => Some(&payload.matcher),
+        MkAction::WindowClose(matcher) | MkAction::WindowState { matcher, .. } => Some(matcher),
+        MkAction::WindowMoveResize(payload) => Some(&payload.matcher),
+        _ => None,
+    }
+}
+
+pub(super) fn needs_window_backend(item: &MkMacro) -> bool {
+    item.steps.iter().any(|step| window_mutation(&step.action).is_some())
+}
+
 fn step_is_effect(action: &MkAction) -> bool {
-    matches!(
+    window_mutation(action).is_some() || matches!(
         action,
         MkAction::Notify(_)
             | MkAction::PlaySound(_)
@@ -284,11 +353,18 @@ fn step_is_effect(action: &MkAction) -> bool {
     )
 }
 
-fn check_step(action: &MkAction, enabled: bool) -> ExecResult {
-    if step_is_effect(action) && !enabled {
+fn check_step(step: &MkStep) -> ExecResult {
+    let action = &step.action;
+    if step_is_effect(action) && !step.enabled {
         return Err(invalid(
             "Disabled effects are unavailable in this editor run profile.",
         ));
+    }
+    if let Some(matcher) = window_mutation(action) {
+        if !matches!(step.on_error, MkErrorPolicy::Stop) {
+            return Err(invalid("Window changes require Stop on error."));
+        }
+        return window_matcher_syntax(matcher);
     }
     match action {
         MkAction::Process(process) if process.wait => Err(invalid(
@@ -335,7 +411,7 @@ pub(super) fn check(document: &MkMacroDocument, id: u64) -> ExecResult {
     }
     let mut has_effect = false;
     for step in &root.steps {
-        check_step(&step.action, step.enabled)
+        check_step(step)
             .map_err(|error| error.context("step_id", step.id.to_string()))?;
         has_effect |= step_is_effect(&step.action);
     }
@@ -364,8 +440,12 @@ pub(super) fn compile(
     let mut paths = std::collections::HashSet::new();
     for instruction in plan.instructions.iter() {
         let step = &instruction.step;
-        check_step(&step.action, step.enabled)
+        check_step(step)
             .map_err(|error| error.context("step_id", step.id.to_string()))?;
+        if let Some(matcher) = window_mutation(&step.action) {
+            validate_window_matcher(matcher)
+                .map_err(|error| error.context("step_id", step.id.to_string()))?;
+        }
         if let MkAction::Process(process) = &step.action
             && paths.insert(process.program.clone())
         {

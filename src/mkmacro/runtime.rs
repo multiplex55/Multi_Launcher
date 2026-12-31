@@ -489,6 +489,7 @@ pub struct PreparedExplicitRun {
     program: super::MkCompiledProgram,
     baseline: super::MkMacroAuthoringBaseline,
     process_pins: editor_effects::ProcessPins,
+    window_backend: Option<Arc<dyn super::WindowBackend>>,
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
     subset: MkInvocationSubset,
@@ -496,6 +497,12 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    /// Validate a specific editor-only window mutation target. Call this at
+    /// the mutation boundary, where the frontend can also protect its own host.
+    pub fn check_editor_window_matcher(matcher: &super::MkWindowMatcher) -> ExecResult {
+        editor_effects::validate_window_matcher(matcher)
+    }
+
     /// Check the editor-only effect profile without touching the filesystem.
     pub fn check_editor_effects_draft(
         document: &super::MkMacroDocument,
@@ -519,13 +526,41 @@ impl PreparedExplicitRun {
         debug: bool,
         arguments: MkInvocationValues,
     ) -> ExecResult<Self> {
+        Self::compile_editor_effects_with_window_backend(baseline, id, debug, arguments, None)
+    }
+
+    /// Prepare a whole-editor run with explicit authority for window changes.
+    /// The supplied backend must protect the application's own windows.
+    pub fn compile_editor_effects_with_windows(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        debug: bool,
+        arguments: MkInvocationValues,
+        windows: Arc<dyn super::WindowBackend>,
+    ) -> ExecResult<Self> {
+        Self::compile_editor_effects_with_window_backend(baseline, id, debug, arguments, Some(windows))
+    }
+
+    fn compile_editor_effects_with_window_backend(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        debug: bool,
+        arguments: MkInvocationValues,
+        windows: Option<Arc<dyn super::WindowBackend>>,
+    ) -> ExecResult<Self> {
         let (expected, program, process_pins) = editor_effects::compile(baseline.document(), id)?;
+        let window_backend = if editor_effects::needs_window_backend(&expected) {
+            Some(windows.ok_or_else(|| ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "Window changes require an explicit editor window backend."))?)
+        } else {
+            None
+        };
         let prepared = super::prepare_parameters(
             &expected.signature.parameters, &expected.signature.outputs, &arguments,
         )?;
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
-            expected, program, baseline: baseline.clone(), process_pins, kind: ExplicitRunKind::NoInput,
+            expected, program, baseline: baseline.clone(), process_pins, window_backend, kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
         })
@@ -570,6 +605,7 @@ impl PreparedExplicitRun {
             program,
             baseline: baseline.clone(),
             process_pins: Default::default(),
+            window_backend: None,
             kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: subset.clone(),
@@ -835,7 +871,7 @@ impl PreparedExplicitRun {
         };
         invocation.subset = subset.clone();
         let program = super::invocation::compile_invocation_program(document, &invocation)?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), kind, mode, subset, arguments: prepared.values })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, kind, mode, subset, arguments: prepared.values })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -929,24 +965,33 @@ struct OwnedRunStartGate {
     lock: Mutex<()>,
     wake: Condvar,
     process_pins: Mutex<Option<editor_effects::ProcessPins>>,
+    window_backend: Mutex<Option<Arc<dyn super::WindowBackend>>>,
 }
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
-        Self::with_process_pins(Default::default())
+        Self::with_editor_resources(Default::default(), None)
     }
 
-    fn with_process_pins(process_pins: editor_effects::ProcessPins) -> Arc<Self> {
+    fn with_editor_resources(
+        process_pins: editor_effects::ProcessPins,
+        window_backend: Option<Arc<dyn super::WindowBackend>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(OWNED_RUN_PENDING),
             lock: Mutex::new(()),
             wake: Condvar::new(),
             process_pins: Mutex::new(Some(process_pins)),
+            window_backend: Mutex::new(window_backend),
         })
     }
 
     fn take_process_pins(&self) -> Option<editor_effects::ProcessPins> {
         self.process_pins.lock().unwrap().take()
+    }
+
+    fn take_window_backend(&self) -> Option<Arc<dyn super::WindowBackend>> {
+        self.window_backend.lock().unwrap().take()
     }
 
     fn transition(&self, next: u8) -> bool {
@@ -1130,7 +1175,7 @@ impl MacroRuntime {
         let keyboard_current = current.clone();
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
-        let start_gate = OwnedRunStartGate::with_process_pins(prepared.process_pins);
+        let start_gate = OwnedRunStartGate::with_editor_resources(prepared.process_pins, prepared.window_backend);
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
                 macro_id: prepared.expected.id,
@@ -2593,6 +2638,7 @@ fn run_one(
     // The worker owns these handles for the entire invocation, including Debug
     // pauses and delays. A retained UI run handle must not keep them open later.
     let process_pins = owned_start_gate.as_ref().and_then(|gate| gate.take_process_pins());
+    let window_backend = owned_start_gate.as_ref().and_then(|gate| gate.take_window_backend());
     let activity = shared
         .admission
         .lock()
@@ -2749,7 +2795,7 @@ fn run_one(
             update_active_summary(shared, run_id, |summary| {
                 summary.mark_execution_started();
             });
-            let run_backends = if let Some(ExplicitKeyboardRun { target, current }) = keyboard {
+            let mut run_backends = if let Some(ExplicitKeyboardRun { target, current }) = keyboard {
                 let mut checked = Backends::unsupported();
                 checked.input = Arc::new(super::input::CheckedKeyboardInput::system(
                     Arc::new(move || current() && target.is_current()), shared.control.clone(),
@@ -2758,6 +2804,9 @@ fn run_one(
             } else {
                 backends.clone()
             };
+            if let Some(windows) = window_backend.as_ref() {
+                run_backends.window = windows.clone();
+            }
             let executor = Executor::new(run_backends, shared.control.clone());
             let options = match mode {
                 RuntimeRunMode::Normal => ExecutionOptions::normal(),
