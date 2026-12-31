@@ -726,6 +726,7 @@ enum EditorRunProfile {
     EditorEffects,
     EditorClipboard,
     EditorScreenshot,
+    EditorPointer,
 }
 
 impl EditorRunProfile {
@@ -733,6 +734,7 @@ impl EditorRunProfile {
         match self {
             Self::Existing(kind) => kind,
             Self::Visual | Self::EditorEffects | Self::EditorClipboard | Self::EditorScreenshot => ExplicitRunKind::NoInput,
+            Self::EditorPointer => ExplicitRunKind::Keyboard,
         }
     }
 }
@@ -760,6 +762,15 @@ fn editor_run_profile(
                 return Ok(EditorRunProfile::Visual);
             }
             if *subset == MkInvocationSubset::Whole {
+                if !debug && document.macros.iter().find(|item| item.id == id).is_some_and(|item|
+                    item.steps.iter().any(|step| step.enabled && matches!(step.action,
+                        MkAction::MouseMove(_) | MkAction::MouseClick(_) | MkAction::ClickWithinRegion(_)
+                        | MkAction::MouseDrag(_) | MkAction::MouseDown(_) | MkAction::MouseUp(_)
+                        | MkAction::MouseScroll { .. })))
+                {
+                    return PreparedExplicitRun::check_editor_pointer_draft(document, id)
+                        .map(|_| EditorRunProfile::EditorPointer);
+                }
                 if document.macros.iter().find(|item| item.id == id).is_some_and(|item|
                     item.steps.iter().any(|step| step.enabled && matches!(step.action, MkAction::CaptureScreenshot(_))))
                 {
@@ -816,7 +827,7 @@ fn compile_editor_debug_subset(
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
             baseline, id, true, subset, Default::default(),
         ),
-        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
+        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot | EditorRunProfile::EditorPointer => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
             multi_launcher::mkmacro::DiagnosticKind::InvalidSelection,
             "Effectful actions require a whole-macro editor run.",
         )),
@@ -1778,13 +1789,17 @@ impl Manager {
             ) {
                 Ok(receipt) => receipt,
                 Err(error) => {
-                    self.status = Some(error.to_string());
+                    self.status = Some(if matches!(profile, EditorRunProfile::EditorPointer) {
+                        format!("Open the launcher from the intended external text field before running pointer actions. {error}")
+                    } else { error.to_string() });
                     cx.notify();
                     return;
                 }
             };
             if !receipt.host_current(self, window) {
-                self.status = Some("The macro keyboard target changed before Run.".into());
+                self.status = Some(if matches!(profile, EditorRunProfile::EditorPointer) {
+                    "The pointer target changed. Open the launcher from the intended external field and run again.".into()
+                } else { "The macro keyboard target changed before Run.".into() });
                 cx.notify();
                 return;
             }
@@ -1808,12 +1823,17 @@ impl Manager {
                 let mut baseline = baseline;
                 let mut saved = false;
                 let result = (|| -> anyhow::Result<PreparedExplicitRun> {
+                    if matches!(profile, EditorRunProfile::EditorPointer) {
+                        anyhow::ensure!(!debug && worker_subset == MkInvocationSubset::Whole,
+                            "Pointer actions require a whole-macro Run from the editor.");
+                    }
                     if dirty {
                         let checked_kind = match profile {
                             EditorRunProfile::Visual => PreparedExplicitRun::validate_visual_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::EditorEffects => PreparedExplicitRun::validate_editor_effects_draft(&draft, id)?,
                             EditorRunProfile::EditorClipboard => PreparedExplicitRun::validate_editor_clipboard_draft(&draft, id)?,
                             EditorRunProfile::EditorScreenshot => PreparedExplicitRun::validate_editor_screenshot_draft(&draft, id)?,
+                            EditorRunProfile::EditorPointer => PreparedExplicitRun::validate_editor_pointer_draft(&draft, id)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
@@ -1862,6 +1882,11 @@ impl Manager {
                             PreparedExplicitRun::compile_editor_screenshot_with_backend(
                                 &baseline, id, debug, arguments, files,
                             )
+                        }
+                        EditorRunProfile::EditorPointer => {
+                            anyhow::ensure!(!debug && canonical_subset == MkInvocationSubset::Whole,
+                                "Pointer actions require a whole-macro Run from the editor.");
+                            PreparedExplicitRun::from_editor_pointer_saved(&baseline, id)
                         }
                         EditorRunProfile::EditorEffects => {
                             anyhow::ensure!(canonical_subset == MkInvocationSubset::Whole,
@@ -1986,7 +2011,9 @@ impl Manager {
                     }).unwrap_or(false);
                     if !can_hand_back || !keyboard.hand_back() {
                         let _ = view.update(cx, |view, cx| {
-                            view.status = Some("The original macro keyboard target changed.".into());
+                            view.status = Some(if matches!(profile, EditorRunProfile::EditorPointer) {
+                                "The pointer target changed. Open the launcher from the intended external field and run again.".into()
+                            } else { "The original macro keyboard target changed.".into() });
                             cx.notify();
                         });
                         return;
@@ -2244,6 +2271,56 @@ mod marker_preflight_tests {
             assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
             document.macros[0].steps.pop();
         }
+        document.macros[0].steps[0].enabled = false;
+        assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn pointer_actions_require_one_checked_whole_editor_run() {
+        use multi_launcher::mkmacro::{
+            MkClickWithinRegionPayload, MkCoordinateTarget, MkMouseButton, MkMouseMovePayload,
+            MkMousePayload, MkPoint, ScreenRect,
+        };
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        let screen = || MkCoordinateTarget::Screen { point: MkPoint { x: 10, y: 20 } };
+        for action in [
+            MkAction::MouseMove(MkMouseMovePayload { target: screen(), duration_ms: 0 }),
+            MkAction::MouseClick(MkMousePayload { target: screen(), button: MkMouseButton::Left, clicks: 1 }),
+            MkAction::ClickWithinRegion(MkClickWithinRegionPayload {
+                rect: ScreenRect::new(10, 20, 20, 20), button: MkMouseButton::Left,
+                clicks: 1, edge_padding_px: 0,
+            }),
+        ] {
+            document.macros[0].steps = vec![step(7, action)];
+            for dirty in [false, true] {
+                let profile = editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, dirty).unwrap();
+                assert!(matches!(profile, EditorRunProfile::EditorPointer));
+                assert_eq!(profile.kind(), ExplicitRunKind::Keyboard);
+                assert!(editor_run_profile(&document, id, true, &MkInvocationSubset::Whole, dirty).is_err());
+                for subset in [MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7])] {
+                    assert!(editor_run_profile(&document, id, false, &subset, dirty).is_err());
+                }
+            }
+            let subsets = NormalSubsets::checked(&document, id, &[7].into(), false);
+            assert!(subsets.selected.is_none() && subsets.from.is_none());
+            assert!(!editor_debug_supported(&document, id));
+        }
+        for action in [
+            MkAction::MouseMove(MkMouseMovePayload { target: screen(), duration_ms: 1 }),
+            MkAction::MouseMove(MkMouseMovePayload { target: MkCoordinateTarget::CurrentPosition, duration_ms: 0 }),
+            MkAction::MouseClick(MkMousePayload { target: screen(), button: MkMouseButton::Right, clicks: 1 }),
+            MkAction::MouseClick(MkMousePayload { target: screen(), button: MkMouseButton::Left, clicks: 2 }),
+        ] {
+            document.macros[0].steps = vec![step(7, action)];
+            assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+        }
+        document.macros[0].steps = vec![
+            step(7, MkAction::MouseMove(MkMouseMovePayload { target: screen(), duration_ms: 0 })),
+            step(8, MkAction::Delay(Default::default())),
+        ];
+        assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, true).is_err());
+        document.macros[0].steps.pop();
         document.macros[0].steps[0].enabled = false;
         assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
     }

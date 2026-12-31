@@ -197,6 +197,9 @@ pub(crate) fn checked_tap_key(key: &MkKey) -> Option<u16> {
 
 pub(crate) type KeyboardRunGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
+mod checked_pointer;
+pub(crate) use checked_pointer::CheckedPointerInput;
+
 pub(crate) struct CheckedKeyboardInput<S = SystemInputSink> {
     backend: Win32InputBackend<S>,
     current: KeyboardRunGuard,

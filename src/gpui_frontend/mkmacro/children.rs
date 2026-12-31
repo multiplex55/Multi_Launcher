@@ -317,6 +317,10 @@ enum CoordinateSelector {
     Drag(action_draft::DragEndpoint),
 }
 
+fn coordinate_target_available(target: action_draft::ClickTarget, has_images: bool) -> bool {
+    target != action_draft::ClickTarget::Image || has_images
+}
+
 enum Action {
     Open(action_draft::Kind, CatalogOffer, utility_mount::MountReceipt),
     OpenVisualWait(action_draft::VisualWaitPreset, CatalogOffer, utility_mount::MountReceipt),
@@ -677,6 +681,20 @@ impl Pane {
                 )
             })
             .collect();
+        if matches!(editor.payload, action_draft::Payload::MouseClick { .. } | action_draft::Payload::MouseMove(_)) {
+            if let Some(field) = editor.fields.get(action_draft::CLICK_PROCESS) {
+                let draft = editor.comment.entity_id();
+                self.click_matcher_observers.push(cx.observe(field, move |pane, source, cx| {
+                    if pane.editor.as_ref().is_some_and(|editor| {
+                        editor.comment.entity_id() == draft
+                            && editor.fields.get(action_draft::CLICK_PROCESS)
+                                .is_some_and(|field| field.entity_id() == source.entity_id())
+                    }) {
+                        cx.notify();
+                    }
+                }));
+            }
+        }
         if editor.payload.window_picker_shape().is_some() {
             for (index, other) in [(1, 2), (2, 1)] {
                 self.click_matcher_observers.push(cx.subscribe_in(
@@ -2463,6 +2481,8 @@ impl Pane {
                 ("mkmacro-drag-destination-target", ClickTarget::STANDARD.as_slice()),
         };
         let mount = self.mount.clone();
+        let receipt = self.receipt;
+        let draft = self.editor.as_ref().map(|editor| editor.comment.entity_id());
         div()
             .flex()
             .flex_wrap()
@@ -2470,13 +2490,17 @@ impl Pane {
             .children(targets.into_iter().enumerate().map(|(index, choice)| {
                 let choice = *choice;
                 let mount = mount.clone();
+                let available = enabled && coordinate_target_available(choice, !self.image_assets.is_empty());
                 Button::new((id, index))
                 .label(choice.label())
                 .xsmall()
                 .selected(target == choice)
-                .disabled(!enabled)
-                .tab_stop(enabled)
+                .disabled(!available)
+                .tab_stop(available)
                 .on_click(cx.listener(move |pane, _, window, cx| {
+                    if !coordinate_target_available(choice, !pane.image_assets.is_empty()) {
+                        return;
+                    }
                     let start = match selector {
                         CoordinateSelector::Drag(endpoint) => endpoint.fields_start(),
                         _ => 0,
@@ -2485,6 +2509,8 @@ impl Pane {
                         .then(|| pane.image_assets.first().map(|image| image.filename().to_owned()))
                         .flatten();
                     if mount.is_current() && mount.matches(&pane.mount)
+                        && pane.receipt == receipt
+                        && pane.editor.as_ref().map(|editor| editor.comment.entity_id()) == draft
                         && pane.in_host(window) && pane.interactive(cx)
                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                         && let Some(editor) = pane.editor.as_mut()
@@ -3562,6 +3588,20 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn coordinate_image_target_requires_available_results() {
+        use super::{action_draft::ClickTarget, coordinate_target_available};
+
+        assert!(!coordinate_target_available(ClickTarget::Image, false));
+        assert!(coordinate_target_available(ClickTarget::Image, true));
+        for target in ClickTarget::ALL {
+            if target != ClickTarget::Image {
+                assert!(coordinate_target_available(target, false));
+                assert!(coordinate_target_available(target, true));
+            }
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn mkmacro_catalog_offer_rejects_other_macro_revision_selection_or_manager_mount() {
         use super::{Arc, CatalogOffer, utility_mount::MountOwner};

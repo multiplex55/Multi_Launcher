@@ -256,6 +256,11 @@ pub trait InputBackend: Send + Sync {
     fn paired_step_down(&self, _key: &MkKey) -> Option<ExecResult<u16>> {
         None
     }
+    /// Checked backends can revalidate the destination and submit both events
+    /// together. A rejected pair must never fall back to separate button events.
+    fn paired_mouse_click(&self, _point: MkPoint, _button: MkMouseButton) -> Option<ExecResult> {
+        None
+    }
     fn button_down(&self, button: MkMouseButton) -> ExecResult;
     fn button_up(&self, button: MkMouseButton) -> ExecResult;
     fn move_mouse(&self, point: MkPoint) -> ExecResult;
@@ -3996,6 +4001,32 @@ mod tests {
     }
 
     #[test]
+    fn rejected_paired_mouse_click_never_falls_back_to_split_events() {
+        let fake = Arc::new(FakeBackend::default());
+        *fake.pair_clicks.lock().unwrap() = true;
+        fake.fail(
+            "pair:100,200:Left",
+            ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "target lost"),
+        );
+        let control = Arc::new(RunControl::default());
+        control.reset();
+        let executor = Executor::new(fake.clone().backends(), control);
+        let mut guard = InputCleanupGuard::new(fake.clone());
+        let error = executor
+            .action(
+                1,
+                &click_within_action(super::super::ScreenRect::new(100, 200, 1, 1), 1, 0),
+                &MkPlayback::default(),
+                &mut RuntimeVariables::new(),
+                &mut guard,
+            )
+            .unwrap_err();
+        drop(guard);
+        assert_eq!(error.kind, DiagnosticKind::InvalidTarget);
+        assert_eq!(fake.events(), vec!["move:100,200", "pair:100,200:Left"]);
+    }
+
+    #[test]
     fn click_within_region_does_not_apply_playback_random_offset() {
         let fake = Arc::new(FakeBackend::default());
         let control = Arc::new(RunControl::default());
@@ -5343,7 +5374,7 @@ impl Executor {
         set_point(v, "last_point", point);
         self.backends.input.move_mouse(point)?;
         set_point(v, "mouse", point);
-        self.click_buttons(button, clicks, g)
+        self.click_buttons(point, button, clicks, g)
     }
     fn click_at_current_position(
         &self,
@@ -5355,15 +5386,20 @@ impl Executor {
     ) -> ExecResult {
         set_point(v, "last_point", point);
         set_point(v, "mouse", point);
-        self.click_buttons(button, clicks, g)
+        self.click_buttons(point, button, clicks, g)
     }
     fn click_buttons(
         &self,
+        point: MkPoint,
         button: MkMouseButton,
         clicks: u32,
         g: &mut InputCleanupGuard,
     ) -> ExecResult {
         for _ in 0..clicks {
+            if let Some(result) = self.backends.input.paired_mouse_click(point, button.clone()) {
+                result?;
+                continue;
+            }
             g.down_button(button.clone())?;
             g.up_button(button.clone())?;
         }
@@ -7591,6 +7627,7 @@ pub mod fake {
         SetState(MkWindowMatcher, MkWindowState),
     }
     pub struct FakeBackend {
+        pub pair_clicks: Mutex<bool>,
         pub notifications: Mutex<Vec<ResolvedNotification>>,
         pub sounds: Mutex<Vec<String>>,
         pub events: Mutex<Vec<String>>,
@@ -7620,6 +7657,7 @@ pub mod fake {
     impl Default for FakeBackend {
         fn default() -> Self {
             Self {
+                pair_clicks: Mutex::new(false),
                 notifications: Mutex::new(Vec::new()),
                 sounds: Mutex::new(Vec::new()),
                 events: Mutex::new(Vec::new()),
@@ -7759,6 +7797,10 @@ pub mod fake {
         }
     }
     impl InputBackend for FakeBackend {
+        fn paired_mouse_click(&self, point: MkPoint, button: MkMouseButton) -> Option<ExecResult> {
+            let paired = *self.pair_clicks.lock().unwrap();
+            paired.then(|| self.event(format!("pair:{},{}:{button:?}", point.x, point.y)))
+        }
         fn key_down(&self, k: &MkKey) -> ExecResult {
             self.event(format!("key_down:{k:?}"))
         }

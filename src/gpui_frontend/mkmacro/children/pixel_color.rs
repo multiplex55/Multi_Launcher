@@ -29,6 +29,13 @@ fn binding_current(expected: EntityId, active: Option<EntityId>) -> bool {
     active == Some(expected)
 }
 
+fn color_presentation(value: &str, show_error: bool) -> (Option<[u8; 3]>, Option<String>) {
+    match parse_rgb(value) {
+        Ok(color) => (Some(color), None),
+        Err(error) => (None, show_error.then(|| error.to_string())),
+    }
+}
+
 fn field_is_current(pane: &Pane, field: EntityId) -> bool {
     let active = pane.editor.as_ref().and_then(|editor| {
         let index = color_field_index(&editor.payload)?;
@@ -84,21 +91,38 @@ impl Pane {
         let Some(control) = &self.pixel_color else { return Empty.into_any_element(); };
         let Some(editor) = &self.editor else { return Empty.into_any_element(); };
         let Some(index) = color_field_index(&editor.payload) else { return Empty.into_any_element(); };
-        let color = parse_rgb(editor.fields[index].read(cx).value().as_str()).ok();
-        div().flex().items_center().gap_2()
-            .when(enabled, |row| row.child(
-                ColorPicker::new(&control.state).label("Edit RGB color").accessibility_label("Edit RGB color").small()
-            ))
-            .when_some(color, |row, [r, g, b]| row.child(
-                div().id("pixel-color-swatch").size(px(20.)).bg(rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)))
-            ))
+        let (color, error) = color_presentation(
+            editor.fields[index].read(cx).value().as_str(),
+            matches!(editor.payload, action_draft::Payload::PixelCheck(_)),
+        );
+        div().flex().flex_col().gap_1()
+            .child(div().flex().items_center().gap_2()
+                .when(enabled, |row| row.child(
+                    ColorPicker::new(&control.state).label("Edit RGB color").accessibility_label("Edit RGB color").small()
+                ))
+                .when_some(color, |row, [r, g, b]| row.child(
+                    div().id("pixel-color-swatch").size(px(20.)).bg(rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)))
+                )))
+            .children(error.map(|error| Label::new(error).id("pixel-color-validation")
+                .text_sm().text_color(appearance::to_hsla(appearance::current(cx).palette.error))))
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{binding_current, EntityId};
+    use super::{binding_current, color_presentation, EntityId};
+
+    #[::core::prelude::v1::test]
+    fn pixel_check_reports_invalid_rgb_without_changing_find_feedback() {
+        assert_eq!(color_presentation("#00a1FF", true), (Some([0, 161, 255]), None));
+        let (color, error) = color_presentation("#GG0000", true);
+        assert_eq!(color, None);
+        assert!(error.unwrap().contains("expected hexadecimal #RRGGBB"));
+        assert_eq!(color_presentation("#GG0000", false), (None, None));
+        assert_eq!(color_presentation("", true).0, None);
+        assert!(color_presentation("", true).1.is_some());
+    }
 
     #[::core::prelude::v1::test]
     fn transferred_color_field_rejects_source_callbacks() {

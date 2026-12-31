@@ -41,6 +41,107 @@ impl ExternalKeyboardTarget {
     pub fn is_current(self) -> bool {
         observe_keyboard_target(self.hwnd, self.process, self.thread) == Some(self)
     }
+
+    /// Check a physical screen point against this exact writable Edit control.
+    /// This is an observation only. Call immediately before a checked pointer action.
+    pub fn allows_pointer_at(&self, x: i32, y: i32) -> bool {
+        #[cfg(windows)]
+        { pointer_allowed(*self, x, y) }
+        #[cfg(not(windows))]
+        { let _ = (x, y); false }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysicalClientBounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(any(windows, test))]
+fn pointer_matches(
+    target: ExternalKeyboardTarget,
+    current: Option<ExternalKeyboardTarget>,
+    hit: usize,
+    bounds: Option<PhysicalClientBounds>,
+    idle: bool,
+    x: i32,
+    y: i32,
+) -> bool {
+    current == Some(target) && target.focus != target.hwnd && hit == target.focus
+        && idle && bounds.is_some_and(|b| x >= b.left && x < b.right && y >= b.top && y < b.bottom)
+}
+
+#[cfg(windows)]
+fn pointer_allowed(target: ExternalKeyboardTarget, x: i32, y: i32) -> bool {
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::{GetClientRect, WindowFromPoint},
+        },
+    };
+
+    struct PhysicalDpi(DPI_AWARENESS_CONTEXT);
+    impl Drop for PhysicalDpi {
+        fn drop(&mut self) {
+            // SAFETY: the previous context belongs to this synchronous call's thread.
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+
+    // Keep point, hit testing and client-to-screen conversion in physical pixels.
+    // If the thread cannot enter this context, the coordinate comparison is unsafe.
+    let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if previous.0.is_null() { return false; }
+    let _dpi = PhysicalDpi(previous);
+    let observe = || observe_keyboard_target(target.hwnd, target.process, target.thread);
+    if observe() != Some(target) || !pointer_interaction_idle(target) { return false; }
+
+    let focus = HWND(target.focus as *mut _);
+    let mut client = RECT::default();
+    // SAFETY: the revalidated HWND is used only for synchronous geometry queries,
+    // and each output points to a live local value.
+    if unsafe { GetClientRect(focus, &mut client) }.is_err() { return false; }
+    let mut origin = POINT { x: client.left, y: client.top };
+    let mut end = POINT { x: client.right, y: client.bottom };
+    if !unsafe { ClientToScreen(focus, &mut origin) }.as_bool()
+        || !unsafe { ClientToScreen(focus, &mut end) }.as_bool()
+    { return false; }
+    let bounds = PhysicalClientBounds { left: origin.x, top: origin.y, right: end.x, bottom: end.y };
+
+    // Recheck focus and identity after the geometry query. An overlapping window
+    // or a new capture/menu state must also prevent delivery.
+    let current = observe();
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) }.0 as usize;
+    pointer_matches(target, current, hit, Some(bounds), pointer_interaction_idle(target), x, y)
+}
+
+#[cfg(windows)]
+fn pointer_interaction_idle(target: ExternalKeyboardTarget) -> bool {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
+            VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+        },
+        WindowsAndMessaging::{
+            GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO,
+            GetGUIThreadInfo,
+        },
+    };
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: info has the required size and lives through the synchronous query.
+    if unsafe { GetGUIThreadInfo(target.thread, &mut info) }.is_err() { return false; }
+    let busy_modes = GUI_INMENUMODE.0 | GUI_INMOVESIZE.0 | GUI_POPUPMENUMODE.0 | GUI_SYSTEMMENUMODE.0;
+    info.hwndActive.0 as usize == target.hwnd && info.hwndFocus.0 as usize == target.focus
+        && info.hwndCapture.0.is_null() && info.hwndMenuOwner.0.is_null() && info.hwndMoveSize.0.is_null()
+        && info.flags.0 & busy_modes == 0
+        && [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .into_iter().all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0)
 }
 
 #[cfg(windows)]
@@ -288,6 +389,31 @@ mod tests {
         assert!(!origin.matches_identity(8, 11, 13));
         assert!(!origin.matches_identity(7, 12, 13));
         assert!(!origin.matches_identity(7, 11, 14));
+    }
+
+    #[test]
+    fn pointer_requires_exact_focused_child_physical_client_and_idle_input() {
+        let target = ExternalKeyboardTarget { hwnd: 7, process: 11, thread: 13, focus: 17 };
+        let bounds = Some(PhysicalClientBounds { left: -20, top: 30, right: 10, bottom: 50 });
+        assert!(pointer_matches(target, Some(target), 17, bounds, true, -20, 30));
+        assert!(pointer_matches(target, Some(target), 17, bounds, true, 9, 49));
+        for (x, y) in [(-21, 30), (10, 30), (-20, 29), (-20, 50)] {
+            assert!(!pointer_matches(target, Some(target), 17, bounds, true, x, y));
+        }
+        assert!(!pointer_matches(target, None, 17, bounds, true, 0, 40));
+        for changed in [
+            ExternalKeyboardTarget { hwnd: 8, ..target },
+            ExternalKeyboardTarget { process: 12, ..target },
+            ExternalKeyboardTarget { thread: 14, ..target },
+            ExternalKeyboardTarget { focus: 18, ..target },
+        ] {
+            assert!(!pointer_matches(target, Some(changed), 17, bounds, true, 0, 40));
+        }
+        assert!(!pointer_matches(target, Some(target), 7, bounds, true, 0, 40));
+        assert!(!pointer_matches(target, Some(target), 17, None, true, 0, 40));
+        assert!(!pointer_matches(target, Some(target), 17, bounds, false, 0, 40));
+        let root_edit = ExternalKeyboardTarget { focus: 7, ..target };
+        assert!(!pointer_matches(root_edit, Some(root_edit), 7, bounds, true, 0, 40));
     }
 
     struct FakeBackend {
