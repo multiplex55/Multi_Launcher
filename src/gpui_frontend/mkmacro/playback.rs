@@ -772,12 +772,14 @@ enum EditorRunProfile {
     EditorScreenshot,
     EditorPointer,
     EditorHotkey,
+    EditorPrompt(ExplicitRunKind),
 }
 
 impl EditorRunProfile {
     fn kind(self) -> ExplicitRunKind {
         match self {
             Self::Existing(kind) => kind,
+            Self::EditorPrompt(kind) => kind,
             Self::Visual | Self::EditorEffects | Self::EditorClipboard | Self::EditorScreenshot => ExplicitRunKind::NoInput,
             Self::EditorPointer | Self::EditorHotkey => ExplicitRunKind::Keyboard,
         }
@@ -807,6 +809,9 @@ fn editor_run_profile(
                 return Ok(EditorRunProfile::Visual);
             }
             if *subset == MkInvocationSubset::Whole {
+                if !debug && let Ok(kind) = PreparedExplicitRun::check_editor_prompt_draft(document, id) {
+                    return Ok(EditorRunProfile::EditorPrompt(kind));
+                }
                 if !debug && document.macros.iter().find(|item| item.id == id).is_some_and(|item|
                     item.steps.iter().any(|step| step.enabled && matches!(step.action, MkAction::Hotkey(_))))
                 {
@@ -879,7 +884,7 @@ fn compile_editor_debug_subset(
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
             baseline, id, true, subset, Default::default(),
         ),
-        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot
+        EditorRunProfile::EditorPrompt(_) | EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot
         | EditorRunProfile::EditorPointer | EditorRunProfile::EditorHotkey => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
             multi_launcher::mkmacro::DiagnosticKind::InvalidSelection,
             "Effectful actions require a whole-macro editor run.",
@@ -1985,6 +1990,7 @@ impl Manager {
                             EditorRunProfile::EditorScreenshot => PreparedExplicitRun::validate_editor_screenshot_draft(&draft, id)?,
                             EditorRunProfile::EditorPointer => PreparedExplicitRun::validate_editor_pointer_draft(&draft, id)?,
                             EditorRunProfile::EditorHotkey => PreparedExplicitRun::validate_editor_hotkey_draft(&draft, id)?,
+                            EditorRunProfile::EditorPrompt(_) => PreparedExplicitRun::validate_editor_prompt_draft(&draft, id)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
@@ -2022,6 +2028,11 @@ impl Manager {
                         baseline.document(), id, &worker_positions,
                     ).map_err(anyhow::Error::msg)?;
                     let prepared = match profile {
+                        EditorRunProfile::EditorPrompt(_) => {
+                            anyhow::ensure!(!debug && canonical_subset == MkInvocationSubset::Whole,
+                                "Interactive prompts require a whole-macro Run from the editor.");
+                            PreparedExplicitRun::from_editor_prompt_saved(&baseline, id, arguments)
+                        }
                         EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_with_arguments(
                             &baseline, id, debug, &canonical_subset, arguments,
                         ),
@@ -2471,6 +2482,31 @@ mod marker_preflight_tests {
             on_error: Default::default(),
             action,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn prompt_and_unset_require_a_whole_editor_run_without_clipboard_access() {
+        use multi_launcher::mkmacro::MkPromptInputPayload;
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].steps = vec![
+            step(7, MkAction::PromptInput(MkPromptInputPayload {
+                variable: "answer".into(), copy_to_clipboard: false, ..Default::default()
+            })),
+            step(8, MkAction::UnsetVariable { name: "answer".into() }),
+        ];
+        for dirty in [false, true] {
+            let profile = editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, dirty).unwrap();
+            assert!(matches!(profile, EditorRunProfile::EditorPrompt(_)));
+            assert_eq!(profile.kind(), ExplicitRunKind::Prompt);
+            assert!(editor_run_profile(&document, id, true, &MkInvocationSubset::Whole, dirty).is_err());
+            for subset in [MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7, 8])] {
+                assert!(editor_run_profile(&document, id, false, &subset, dirty).is_err());
+            }
+        }
+        let MkAction::PromptInput(prompt) = &mut document.macros[0].steps[0].action else { unreachable!() };
+        prompt.copy_to_clipboard = true;
+        assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
     }
 
     #[::core::prelude::v1::test]

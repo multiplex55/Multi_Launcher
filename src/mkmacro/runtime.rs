@@ -26,6 +26,7 @@ mod editor_effects;
 mod editor_screenshot;
 mod editor_pointer;
 mod editor_hotkey;
+mod editor_prompt;
 
 /// Publication authority for one explicitly reviewed editor screenshot run.
 pub trait EditorScreenshotFiles: Send + Sync {
@@ -498,7 +499,7 @@ impl PreparedRecordingPreview {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EditorInput { Pointer, Hotkey }
+enum EditorInput { Pointer, Hotkey, Prompt }
 
 /// Frozen, validated whole macro from the editor's acknowledged save.
 pub struct PreparedExplicitRun {
@@ -517,6 +518,31 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    /// Additional whole-editor profile for prompt steps interleaved with local waits.
+    pub fn check_editor_prompt_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_prompt::check(document, id).map(|(_, kind)| kind)
+    }
+
+    pub fn validate_editor_prompt_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_prompt::compile(document, id).map(|(_, _, kind)| kind)
+    }
+
+    pub fn from_editor_prompt_saved(
+        baseline: &super::MkMacroAuthoringBaseline, id: u64, arguments: MkInvocationValues,
+    ) -> ExecResult<Self> {
+        let (expected, program, kind) = editor_prompt::compile(baseline.document(), id)?;
+        let prepared = super::prepare_parameters(
+            &expected.signature.parameters, &expected.signature.outputs, &arguments,
+        )?;
+        prepared.clone().into_variables(&expected.signature.parameters)?;
+        Ok(Self {
+            expected, program, baseline: baseline.clone(), process_pins: Default::default(),
+            window_backend: None, clipboard_backend: None, screenshot_files: None,
+            editor_input: Some(EditorInput::Prompt), kind, mode: ExplicitRunMode::Run,
+            subset: MkInvocationSubset::Whole, arguments: prepared.values,
+        })
+    }
+
     pub fn check_editor_hotkey_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
         editor_hotkey::check(document, id).map(|_| ExplicitRunKind::Keyboard)
     }
