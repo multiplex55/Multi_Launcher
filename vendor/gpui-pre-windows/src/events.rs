@@ -134,6 +134,13 @@ impl Drop for DrawWindowGuard<'_> {
     }
 }
 
+fn consumed_caption_pan(button: MouseButton, hit: u32, result: &DispatchEventResult) -> bool {
+    button == MouseButton::Middle
+        && hit == HTCAPTION
+        && result.default_prevented
+        && !result.propagate
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -1161,10 +1168,31 @@ impl WindowsWindowInner {
                 click_count,
                 first_mouse: false,
             });
-            let handled = !func(input).propagate;
+            let result = func(input);
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            // Nonclient moves omit button state. Only an explicitly claimed middle
+            // pan should switch to the normal client move and button-up path.
+            if consumed_caption_pan(button, wparam.0 as u32, &result)
+                && self.visibility() == WindowVisibility::Visible
+            {
+                // SAFETY: We are in the owning HWND's message handler. The input
+                // callback may have closed or deactivated it, or acquired capture.
+                // Recheck ownership after restoring the callback and never steal it.
+                unsafe {
+                    if GetForegroundWindow() == handle
+                        && IsWindowEnabled(handle).as_bool()
+                        && GetCapture().0.is_null()
+                    {
+                        // SetCapture returns the previous owner, not a success flag.
+                        let _ = SetCapture(handle);
+                        if GetCapture() != handle {
+                            log::warn!("Failed to capture the middle-button caption pan");
+                        }
+                    }
+                }
+            }
+            if !result.propagate {
                 return Some(0);
             }
         } else {
@@ -1913,6 +1941,35 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod caption_pan_tests {
+    use super::{
+        DispatchEventResult, HTCAPTION, HTCLOSE, HTMAXBUTTON, MouseButton, consumed_caption_pan,
+    };
+
+    #[test]
+    fn only_explicitly_consumed_middle_caption_presses_request_capture() {
+        let accepted = DispatchEventResult {
+            propagate: false,
+            default_prevented: true,
+        };
+        assert!(consumed_caption_pan(MouseButton::Middle, HTCAPTION, &accepted));
+        for button in [MouseButton::Left, MouseButton::Right] {
+            assert!(!consumed_caption_pan(button, HTCAPTION, &accepted));
+        }
+        for hit in [HTCLOSE, HTMAXBUTTON] {
+            assert!(!consumed_caption_pan(MouseButton::Middle, hit, &accepted));
+        }
+        for (propagate, default_prevented) in [(true, true), (true, false), (false, false)] {
+            let result = DispatchEventResult {
+                propagate,
+                default_prevented,
+            };
+            assert!(!consumed_caption_pan(MouseButton::Middle, HTCAPTION, &result));
+        }
     }
 }
 

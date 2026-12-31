@@ -142,6 +142,12 @@ fn builtin_authoring_allowed(startup_safe: bool, uncertain: bool, pending: Optio
     startup_safe && !uncertain && pending.is_none()
 }
 
+fn configured_plugin_directories_notice(startup_safe: bool) -> Option<&'static str> {
+    (!startup_safe).then_some(
+        "Built-in plugin editing is unavailable because plugin directories were configured at startup. External plugins may share built-in names. Relaunch without plugin directories to edit.",
+    )
+}
+
 fn builtin_authoring_current(root: &RootWindow) -> bool {
     builtin_authoring_allowed(root.plugin_membership_startup_safe, root.plugin_membership_uncertain, root.plugin_membership_pending)
 }
@@ -783,7 +789,12 @@ impl PluginEditorView {
         let owner_id = cx.entity_id();
         let session = self.session;
         let start = root.update(cx, |root, cx| {
-            if !root.plugin_membership_startup_safe || root.plugin_membership_uncertain { return Err("Plugin membership requires a clean startup without plugin directories; close and relaunch to reconcile.".to_owned()); }
+            if let Some(notice) = configured_plugin_directories_notice(root.plugin_membership_startup_safe) {
+                return Err(notice.to_owned());
+            }
+            if root.plugin_membership_uncertain {
+                return Err("Plugin membership is uncertain. Close and manually relaunch to reconcile.".to_owned());
+            }
             if self.effect_host(root, window, cx, owner_id, false).is_none() {
                 return Err("Plugin Editor window is no longer current.".into());
             }
@@ -820,7 +831,8 @@ impl PluginEditorView {
                     view.pending_kind = None;
                     match result {
                         Ok(Ok(snapshot)) if snapshot.enabled == root.enabled_plugins && snapshot.plugin_dirs.as_ref().is_none_or(Vec::is_empty) => { view.membership = Some(Arc::new(snapshot)); view.status = None; }
-                        Ok(Ok(_)) => view.status = Some("Plugin membership differs from the running launcher or plugin directories are configured; close and relaunch.".into()),
+                        Ok(Ok(snapshot)) if snapshot.plugin_dirs.as_ref().is_some_and(|dirs| !dirs.is_empty()) => view.status = Some("Plugin directories are configured in saved settings. Close and relaunch to reconcile plugin editing.".into()),
+                        Ok(Ok(_)) => view.status = Some("Plugin membership differs from the running launcher; close and relaunch.".into()),
                         Ok(Err(error)) => view.status = Some(format!("Could not read plugin membership: {error}")),
                         Err(error) => view.status = Some(format!("Plugin membership reader ended: {error}")),
                     }
@@ -1779,9 +1791,10 @@ impl Render for PluginEditorView {
         let query = self.filter.read(cx).value().to_lowercase();
         let session = self.session;
         let rendered_request = self.request;
-        let (rows, authoring) = self.root.upgrade().map(|root| {
+        let (rows, authoring, directories_notice) = self.root.upgrade().map(|root| {
             let root = root.read(cx);
-            (editor_rows(root, &query), builtin_authoring_current(root))
+            (editor_rows(root, &query), builtin_authoring_current(root),
+                configured_plugin_directories_notice(root.plugin_membership_startup_safe))
         }).unwrap_or_default();
         self.reveal_rows = Default::default();
         let publisher = self.prepare_jump(&rows, cx);
@@ -2005,6 +2018,9 @@ impl Render for PluginEditorView {
                     })), cx))
                 .when_some(self.status.clone(), |row, status| {
                     row.child(Label::new(status).w_full().min_w_0().whitespace_normal())
+                })
+                .when_some(directories_notice.filter(|notice| self.status.as_deref() != Some(*notice)), |row, notice| {
+                    row.child(Label::new(notice).w_full().min_w_0().whitespace_normal())
                 }))
             .children(publisher)
             .into_any_element()
@@ -2371,6 +2387,17 @@ mod tests {
         assert!(!builtin_authoring_allowed(false, false, None));
         assert!(!builtin_authoring_allowed(true, true, None));
         assert!(!builtin_authoring_allowed(true, false, Some(PluginMembershipTarget::Calculator)));
+    }
+
+    #[test]
+    fn configured_plugin_directories_explain_disabled_editing() {
+        use super::{builtin_authoring_allowed, configured_plugin_directories_notice};
+        assert!(configured_plugin_directories_notice(true).is_none());
+        assert!(!builtin_authoring_allowed(false, false, None));
+        let notice = configured_plugin_directories_notice(false).unwrap();
+        assert!(notice.contains("plugin directories"));
+        assert!(notice.contains("External plugins may share built-in names"));
+        assert!(notice.contains("Relaunch"));
     }
 
     #[test]
@@ -3377,20 +3404,26 @@ mod tests {
                         .map(|(_, row)| row.action.as_str()).collect();
                     assert_eq!(actual, if sibling == pending { &[] } else { expected }, "{query}");
                 }
-                for (plugin, cached) in [(SettingsPanel, "settings:dialog"), (Keys, "query:keys "), (Random, "query:password")] {
+                for (plugin, cached) in [
+                    (SettingsPanel, "settings:dialog"), (Keys, "query:keys "),
+                    (Random, "query:password"), (Random, "query:rand dice"),
+                    (Random, "query:rand number "), (Random, "query:rand pw "),
+                ] {
                     assert_eq!(cache.iter().any(|row| row.action == cached), pending != plugin, "{cached}");
                 }
                 assert_eq!(members.contains("custom"), canonical.is_some());
             }
         }
-        // The direct Data actions use their checked live route, and Random's
-        // installed provider exposes only the password opener to Search.
+        // Data uses its live route. Random advertises all four stock query presets.
         let only_data = HashSet::from(["data".to_owned()]);
         assert!(providers.cached_commands(Some(&only_data)).is_empty());
         let only_random = HashSet::from(["random".to_owned()]);
         let cache = providers.cached_commands(Some(&only_random));
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache[0].action, "query:password");
+        assert_eq!(
+            cache.iter().map(|row| row.action.as_str()).collect::<Vec<_>>(),
+            ["query:password", "query:rand dice", "query:rand number ", "query:rand pw "],
+        );
+        assert!(cache.iter().all(|row| row.args.is_none()));
         // An explicit profile can already omit Settings. Editing Data leaves it omitted.
         let no_settings = HashSet::from(["data", "keys", "random", "custom"].map(str::to_owned));
         let members = effective_membership(Some(&no_settings), Some(Data.into())).unwrap();

@@ -1,5 +1,6 @@
 //! The Recent Commands card replays the exact selected saved History entry.
 use super::*;
+use super::pinned_commands::dialogs::{Request, Route};
 use multi_launcher::history::HistoryEntry;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -41,7 +42,22 @@ pub(super) type History = Arc<VecDeque<HistoryEntry>>;
 #[derive(Clone)]
 pub(super) struct JumpRow {
     origin: ReplayOrigin,
-    receipt: Arc<history_search::Receipt>,
+    target: Target,
+}
+
+#[derive(Clone)]
+enum Target {
+    Saved(Arc<history_search::Receipt>),
+    Dialog { history: History, index: usize, route: Route },
+}
+
+fn dialog_at(history: &VecDeque<HistoryEntry>, index: usize, count: usize) -> Option<Route> {
+    if index >= count { return None; }
+    Route::classify(&history.get(index)?.action)
+}
+
+fn recorded_query(route: Route, entry: &HistoryEntry) -> Option<&str> {
+    route.search_label(&entry.action).map(|_| entry.query.as_str())
 }
 
 fn current_history_row(
@@ -64,16 +80,15 @@ impl JumpRow {
         let Card::Recent(count) = &self.origin.card else { return false; };
         !root.external_launch.operation_pending()
             && root.dashboard_recent_command_origin_current(&self.origin, window, cx)
-            && multi_launcher::history::with_history(|history| {
-                current_history_row(
-                    &self.receipt,
-                    history,
-                    *count,
-                    root.search_catalog.canonical_revision,
-                    &root.search_catalog.verified_folders,
-                )
-            })
-            .unwrap_or(false)
+            && match &self.target {
+                Target::Saved(receipt) => multi_launcher::history::with_history(|history| {
+                    current_history_row(receipt, history, *count, root.search_catalog.canonical_revision,
+                        &root.search_catalog.verified_folders)
+                }).unwrap_or(false),
+                Target::Dialog { history, index, route } => route.enabled(root)
+                    && dialog_at(history, *index, *count) == Some(*route)
+                    && multi_launcher::history::with_history(|live| live == history.as_ref()).unwrap_or(false),
+            }
     }
 }
 
@@ -173,17 +188,17 @@ impl RootWindow {
                 }));
             if let Some(draft) = jump.as_ref()
                 && !self.external_launch.operation_pending()
-                && let Some(receipt) = history_search::Receipt::from_snapshot(
-                    history.clone(),
-                    index,
-                    self.search_catalog.canonical_saved.clone(),
-                    self.search_catalog.canonical_revision,
-                    &self.search_catalog.verified_folders,
-                )
+                && let Some(target) = dialog_at(history, index, config.count)
+                    .filter(|route| route.enabled(self))
+                    .map(|route| Target::Dialog { history: history.clone(), index, route })
+                    .or_else(|| history_search::Receipt::from_snapshot(
+                        history.clone(), index, self.search_catalog.canonical_saved.clone(),
+                        self.search_catalog.canonical_revision, &self.search_catalog.verified_folders,
+                    ).map(|receipt| Target::Saved(Arc::new(receipt))))
             {
                 let row = JumpRow {
                     origin: origin.clone(),
-                    receipt: Arc::new(receipt),
+                    target,
                 };
                 card = card.child(self.dashboard_ui.pinned_commands.wrap_recent_command(
                     button,
@@ -241,6 +256,12 @@ impl RootWindow {
             cx.notify();
             return;
         }
+        if let Card::Recent(count) = &origin.card
+            && let Some(route) = dialog_at(&painted, index, *count)
+        {
+            self.open_recent_dialog(origin, painted, index, route, window, cx);
+            return;
+        }
         let Some(receipt) = history_search::Receipt::from_snapshot(
             painted,
             index,
@@ -255,6 +276,55 @@ impl RootWindow {
             return;
         };
         self.replay_dashboard_history(origin, Arc::new(receipt), window, cx);
+    }
+
+    fn open_recent_dialog(
+        &mut self, origin: ReplayOrigin, history: History, index: usize,
+        route: Route, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !route.enabled(self) || window.has_active_prompt() { return; }
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let host = window.window_handle();
+        let request = Request::begin(self, cx);
+        let focused = Arc::new(AtomicBool::new(true));
+        let live = focused.clone();
+        let subscription = cx.on_blur(&focus, window, move |_, _, _| live.store(false, Ordering::Release));
+        let target = JumpRow { origin: origin.clone(), target: Target::Dialog { history: history.clone(), index, route } };
+        let expected = history.clone();
+        let source = origin.clone();
+        let work = cx.background_executor().spawn(async move {
+            let Some(entry) = expected.get(index) else { return false; };
+            multi_launcher::history::checked_history_snapshot_matches(
+                multi_launcher::history::HISTORY_FILE, &expected, index, entry, || source.layout_current(),
+            ).unwrap_or(false)
+        });
+        cx.spawn(async move |root, cx| {
+            let _subscription = subscription;
+            let verified = work.await;
+            let Some(root) = root.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                let _permit = permit;
+                if !focused.load(Ordering::Acquire) || !focus.is_focused(window)
+                    || window.has_active_dialog(cx) || !target.current(root, window, cx) { return; }
+                let Some(query) = request.current_query(root, window, cx) else { return; };
+                if !verified {
+                    root.launcher_search_error = Some("Could not verify recent commands. Choose the current row again.".into());
+                    cx.notify();
+                    return;
+                }
+                let Some(entry) = history.get(index) else { return; };
+                // Recent Commands restores the recorded query, even when the button label differs.
+                if let Some(recorded) = recorded_query(route, entry).filter(|recorded| *recorded != query) {
+                    if !root.publish_dashboard_dialog_label(query, recorded, origin.revision, window, cx)
+                        || !Arc::ptr_eq(&origin.source, &root.dashboard_source)
+                        || !origin.layout_current() || !route.enabled(root)
+                        || !multi_launcher::history::with_history(|live| live == history.as_ref()).unwrap_or(false)
+                    { return; }
+                }
+                route.dispatch(root, window, cx);
+            });
+        }).detach();
     }
 
     pub(super) fn replay_dashboard_history(
@@ -301,6 +371,19 @@ mod tests {
                 args: None,
             },
         }
+    }
+
+    #[test]
+    fn recent_dialog_routes_are_bounded_and_preserve_the_recorded_query() {
+        let mut rows = VecDeque::from([entry("diagram:studio", "graph"), entry("help:show", "help search")]);
+        assert!(super::dialog_at(&rows, 1, 1).is_none());
+        let help = super::dialog_at(&rows, 1, 2).unwrap();
+        assert_eq!(super::recorded_query(help, &rows[1]), Some("help search"));
+        assert_eq!(super::recorded_query(super::dialog_at(&rows, 0, 2).unwrap(), &rows[0]), None);
+        rows[1].action.args = Some("payload".into());
+        assert!(super::dialog_at(&rows, 1, 2).is_none());
+        rows[0] = entry("password:copy:16", "password");
+        assert!(super::dialog_at(&rows, 0, 2).is_none());
     }
 
     #[test]

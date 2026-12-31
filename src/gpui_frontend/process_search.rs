@@ -101,8 +101,8 @@ struct Projection {
 }
 
 impl Projection {
-    /// Ordinary publication hides unverifiable process rows. Auto-submit must
-    /// not promote another row if an otherwise routed candidate was hidden.
+    /// Auto-submit requires identities for every routed candidate, including
+    /// rows that can be displayed without authorizing an action.
     fn complete_for_query(&self, raw_query: &str) -> bool {
         use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters};
         let (_, filters) = split_action_filters(raw_query);
@@ -239,6 +239,26 @@ impl Owner {
                     && issued.authority.revision == current.authority.revision && issued.authority.identity == current.authority.identity
                     && issued.authority.quick_snapshot.as_ref().zip(current.authority.quick_snapshot.as_ref())
                         .is_some_and(|(issued, current)| issued.same_snapshot(current)))
+    }
+
+    /// Display stock rows even when their creation time is unavailable.
+    /// Dispatch still requires a known identity through `identity` or `kill_identity`.
+    pub(super) fn publishable(&self, query: &str, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+        use multi_launcher::common::query::{ActionFilterMetadata, action_matches_filters};
+        if !eligible(query, enabled, caps) || row.args.is_some()
+            || !self.shutdown.provider.lock().is_ok_and(|provider| provider.is_some())
+        { return false; }
+        let (effective, filters) = split_action_filters(query);
+        if !action_matches_filters(&ActionFilterMetadata::from_action(row), &filters) { return false; }
+        let Ok(projection) = self.projected.lock() else { return false; };
+        let Some(projected) = projection.as_ref() else { return false; };
+        if projected.query != effective { return false; }
+        let mut matches = projected.rows.iter().filter(|(action, _)| action == row);
+        let Some((_, identity)) = matches.next() else { return false; };
+        if matches.next().is_some() { return false; }
+        matches!(parse_action(row), Ok(Command::System(
+            multi_launcher::commands::SystemCommand::ProcessSwitch(pid) | multi_launcher::commands::SystemCommand::ProcessKill(pid)
+        )) if identity.is_none_or(|identity| identity.pid() == pid))
     }
 
     pub(super) fn current(&self, query: &str, row: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
@@ -428,6 +448,47 @@ mod tests {
         assert_ne!(epoch, owner.shutdown.epoch.load(Ordering::Acquire));
         assert!(owner.projected.lock().unwrap().is_none());
         assert!(!owner.current("ps sample", &row, None, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn unknown_birth_rows_are_displayed_without_dispatch_authority() {
+        let owner = Owner::default();
+        let switch = Action { label: "Switch to sample.exe".into(), desc: "PID 42".into(),
+            action: "process:switch:42".into(), args: None };
+        let kill = Action { label: "Kill sample.exe".into(), desc: "PID 42".into(),
+            action: "process:kill:42".into(), args: None };
+        let known = Action { label: "Switch to other.exe".into(), desc: "PID 43".into(),
+            action: "process:switch:43".into(), args: None };
+        let identity = ProcessIdentity::from_snapshot(43, 123).unwrap();
+        let install = |rows| *owner.projected.lock().unwrap() = Some(Projection {
+            query: "ps".into(), rows, snapshot: Some(SnapshotWitness::Fixture(Arc::new(AtomicBool::new(true)))),
+        });
+        install(vec![(switch.clone(), None), (kill.clone(), None), (known.clone(), Some(identity))]);
+        let enabled = HashSet::from(["processes".to_owned()]);
+        for row in [&switch, &kill, &known] {
+            assert!(owner.publishable("ps", row, Some(&enabled), None));
+            assert!(!owner.publishable("ps other", row, Some(&enabled), None));
+            assert!(!owner.publishable("ps", row, Some(&HashSet::new()), None));
+            let denied = HashMap::from([("processes".to_owned(), Vec::new())]);
+            assert!(!owner.publishable("ps", row, Some(&enabled), Some(&denied)));
+        }
+        assert!(!owner.publishable("ps !id:process:switch:42", &switch, None, None));
+        assert!(owner.publishable("ps id:process:kill:42", &kill, None, None));
+        assert!(!owner.current("ps", &switch, None, None));
+        assert!(!owner.current("ps", &kill, None, None));
+        assert!(owner.current("ps", &known, None, None));
+        let result = LauncherSearchResult { action: known.clone(), origin: LauncherResultOrigin::Provider("processes".into()),
+            display_label: None, hide_description: false };
+        assert!(owner.quick_tool_switch("ps", &result, None, None).is_none());
+        let mut forged = switch.clone();
+        forged.label.push('!');
+        assert!(!owner.publishable("ps", &forged, None, None));
+        install(vec![(switch.clone(), None), (switch.clone(), None)]);
+        assert!(!owner.publishable("ps", &switch, None, None));
+        install(vec![(switch.clone(), Some(identity))]);
+        assert!(!owner.publishable("ps", &switch, None, None));
+        owner.retire();
+        assert!(!owner.publishable("ps", &switch, None, None));
     }
 
     #[::core::prelude::v1::test]

@@ -2,7 +2,7 @@
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity};
 use utility_mount::{MountOwner, MountReceipt};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ViewerDocument {
@@ -51,6 +51,14 @@ fn staged_viewer_focus_current(accepts: bool, parent_current: bool, mounted: boo
 
 fn attached_raster_drag_supported(visual: bool, has_frame: bool, popout: bool, attached_to_parent: bool, rehosting: bool, locked: bool) -> bool {
     !visual && has_frame && !popout && !attached_to_parent && !rehosting && !locked
+}
+
+fn detached_raster_caption_supported(visual: bool, has_frame: bool, popout: bool, attached_to_parent: bool, rehosting: bool, locked: bool) -> bool {
+    cfg!(target_os = "windows") && !visual && has_frame && popout && !attached_to_parent && !rehosting && !locked
+}
+
+fn detached_caption_press_allowed(receipt_current: bool, caption_current: bool, frame_current: bool, bounds_current: bool, popup: bool) -> bool {
+    receipt_current && caption_current && frame_current && bounds_current && !popup
 }
 
 fn visual_pan_center(center: multi_launcher::diagram::ScenePoint, delta: (f64, f64), zoom: f64) -> Option<multi_launcher::diagram::ScenePoint> {
@@ -116,6 +124,14 @@ struct VisualPan {
     _activation: Option<Subscription>,
 }
 
+fn fresh_middle_pan_allowed(pan: Option<&VisualPan>, visual: bool) -> bool {
+    pan.is_none() || (!visual && pan.is_some_and(|pan| !pan.visual && pan.button == MouseButton::Middle))
+}
+
+fn fresh_middle_capture(painted: &Rc<Cell<bool>>, visual: bool, occupied: bool) -> Rc<Cell<bool>> {
+    if visual || (!occupied && !painted.get()) { painted.clone() } else { Rc::new(Cell::new(false)) }
+}
+
 fn near_pan_start(start: gpui::Point<Pixels>, position: gpui::Point<Pixels>) -> bool {
     let dx = (position.x - start.x).as_f32();
     let dy = (position.y - start.y).as_f32();
@@ -139,6 +155,12 @@ fn captured_viewer_minimap_current(drag: Option<&ViewerMinimap>, capture: &Rc<Ce
 
 fn captured_pan_current(pan: Option<&VisualPan>, capture: &Rc<Cell<bool>>, receipt: &Receipt, live: &Receipt, host: WindowId, live_host: WindowId) -> bool {
     host == live_host && receipt.matches(live) && pan.is_some_and(|pan| Rc::ptr_eq(&pan.capture, capture))
+}
+
+fn raster_middle_pan_current(pan: Option<&VisualPan>, capture: &Rc<Cell<bool>>, receipt: &Receipt, live: &Receipt,
+    host: WindowId, live_host: WindowId) -> bool {
+    captured_pan_current(pan, capture, receipt, live, host, live_host)
+        && pan.is_some_and(|pan| !pan.visual && pan.button == MouseButton::Middle)
 }
 
 pub(in crate::gpui_frontend) struct Viewer {
@@ -665,6 +687,22 @@ impl RootWindow {
 }
 
 impl Viewer {
+    fn detached_raster_caption_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !detached_raster_caption_supported(self.visual.is_some(), self.frame.is_some(), self.popout,
+            self.attached_to_parent, self.rehosting, self.locked)
+            || !self.mounted(window.window_handle().window_id(), true) || window.has_active_prompt()
+            || window.has_active_dialog(cx) || self.native.is_none()
+            || checked_native_window(window).ok().flatten() != self.native { return false; }
+        let contexts = window.context_stack();
+        if context_stack_has_primary(&contexts, "Dialog") || context_stack_has_primary(&contexts, "AlertDialog")
+            || context_stack_has_primary(&contexts, "PopupMenu") { return false; }
+        self.parent.upgrade().is_some_and(|parent| self.accepts(&self.receipt, parent.read(cx), cx))
+            && self.root.upgrade().is_some_and(|root| {
+                root.read(cx).diagram_viewer_popup.as_ref().is_some_and(|popup|
+                    popup.window.window_id() == self.host.window_id() && popup.native == self.native)
+            })
+    }
+
     fn attached_canvas_drag_payload(&self, cx: &App) -> Option<FloatingWorkspacePointerPayload> {
         if !attached_raster_drag_supported(self.visual.is_some(), self.frame.is_some(), self.popout,
             self.attached_to_parent, self.rehosting, self.locked) { return None; }
@@ -1169,7 +1207,7 @@ impl Viewer {
 }
 
 impl Render for Viewer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scope = self.jump_scope(cx);
         let publisher = self.jump.begin("diagram-viewer", scope, &self.root, cx, |viewer| &mut viewer.jump, Self::owns_focus);
         let zoom = if self.visual.is_some() { self.visual_zoom() as f32 } else { self.camera.zoom(self.viewport, self.frame.as_ref()) };
@@ -1244,6 +1282,9 @@ impl Render for Viewer {
         let raster_center = self.image_center();
         let capture = self.minimap.as_ref().map(|drag| drag.drag.capture.clone())
             .or_else(|| self.pan.as_ref().map(|pan| pan.capture.clone())).unwrap_or_else(|| Rc::new(Cell::new(false)));
+        // The painted surface can receive a fresh press before its next repaint.
+        let pan_capture = Rc::new(RefCell::new(capture.clone()));
+        let paint_pan_capture = pan_capture.clone();
         let painted_bounds = Rc::new(Cell::new(None));
         let measure_bounds = painted_bounds.clone();
         let painted_minimap = Rc::new(Cell::new(None));
@@ -1301,6 +1342,7 @@ impl Render for Viewer {
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
+                    let pan_capture = paint_pan_capture.clone();
                     window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = owner.update(cx, |view, cx| {
@@ -1314,7 +1356,8 @@ impl Render for Viewer {
                                     cx.notify();
                                     return;
                                 }
-                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) {
+                                let pan_capture = pan_capture.borrow().clone();
+                                if captured_pan_current(view.pan.as_ref(), &pan_capture, &receipt, &view.receipt, host, view.host.window_id()) {
                                     view.move_pan(event.position, event.pressed_button, &receipt, window, cx);
                                 }
                             });
@@ -1323,6 +1366,7 @@ impl Render for Viewer {
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
+                    let pan_capture = paint_pan_capture.clone();
                     window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = owner.update(cx, |view, cx| {
@@ -1335,7 +1379,8 @@ impl Render for Viewer {
                                     }
                                     view.minimap = None; cx.notify(); return;
                                 }
-                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) && view.pan.as_ref().is_some_and(|pan| pan.button == event.button) {
+                                let pan_capture = pan_capture.borrow().clone();
+                                if captured_pan_current(view.pan.as_ref(), &pan_capture, &receipt, &view.receipt, host, view.host.window_id()) && view.pan.as_ref().is_some_and(|pan| pan.button == event.button) {
                                     let click = view.pan.as_ref().is_some_and(|pan| pan.click_eligible && near_pan_start(pan.start, event.position))
                                         && visible.contains(&event.position) && view.input_current(&receipt, window, cx);
                                     let reset = click && view.pan.as_ref().is_some_and(|pan| pan.reset_on_click);
@@ -1353,13 +1398,15 @@ impl Render for Viewer {
                     let owner = paint_owner.clone();
                     let receipt = paint_receipt.clone();
                     let capture = paint_capture.clone();
+                    let pan_capture = paint_pan_capture.clone();
                     window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = owner.update(cx, |view, cx| {
                                 if host == view.host.window_id() && captured_viewer_minimap_current(view.minimap.as_ref(), &capture, &receipt, &view.receipt, bounds, visible) {
                                     view.minimap = None; cx.notify(); return;
                                 }
-                                if captured_pan_current(view.pan.as_ref(), &capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
+                                let pan_capture = pan_capture.borrow().clone();
+                                if captured_pan_current(view.pan.as_ref(), &pan_capture, &receipt, &view.receipt, host, view.host.window_id()) { view.pan = None; cx.notify(); }
                             });
                         }
                     });
@@ -1370,11 +1417,13 @@ impl Render for Viewer {
         let key_bounds = painted_bounds.clone();
         let key_image = self.frame.as_ref().map(|frame| frame.image.clone());
         let middle_capture = capture.clone();
+        let middle_pan_capture = pan_capture.clone();
         let middle_bounds = painted_bounds.clone();
         let middle_image = key_image.clone();
         let middle_minimap = painted_minimap.clone();
         let painted_visual = self.visual.is_some();
         let canvas_drag = self.attached_canvas_drag_payload(cx);
+        let detached_caption = self.detached_raster_caption_current(window, cx);
         let canvas_mouse = canvas_drag.clone();
         let canvas_image = key_image.clone();
         let pane = div()
@@ -1389,10 +1438,26 @@ impl Render for Viewer {
             .justify_center()
             .track_focus(&self.canvas_focus)
             .child(measure)
+            .when(detached_caption, |pane| pane.window_control_area(gpui::WindowControlArea::Drag))
             .when_some(canvas_drag, |pane, payload| pane.on_drag(payload, |_, _, _, cx| cx.new(|_| gpui::Empty)))
             .on_mouse_down(MouseButton::Left, cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &MouseDownEvent, window, cx| {
+                    if detached_caption {
+                        let popup = context_stack_has_primary(&window.context_stack(), "PopupMenu");
+                        let frame_current = view.frame.as_ref().zip(canvas_image.as_ref())
+                            .is_some_and(|(frame, image)| Arc::ptr_eq(&frame.image, image));
+                        let bounds_current = painted_bounds.get().is_some_and(|(bounds, visible)| {
+                            visible.contains(&event.position) && view.viewport == viewport
+                                && view.viewport == (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+                        });
+                        if !detached_caption_press_allowed(receipt.matches(&view.receipt),
+                            view.detached_raster_caption_current(window, cx), frame_current, bounds_current, popup) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     if let (Some(payload), Some(image)) = (canvas_mouse.as_ref(), canvas_image.as_ref())
                         && painted_bounds.get().is_some_and(|(_, visible)| visible.contains(&event.position))
                         && view.attached_canvas_drag_current(&receipt, payload.capture, image, window, cx) {
@@ -1457,10 +1522,24 @@ impl Render for Viewer {
             .on_mouse_down(MouseButton::Middle, cx.listener({
                 let receipt = self.receipt();
                 move |view, event: &MouseDownEvent, window, cx| {
-                    let Some((_, visible)) = middle_bounds.get() else { return; };
-                    if !visible.contains(&event.position) || !view.input_current(&receipt, window, cx) { return; }
+                    if context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                        || !view.input_current(&receipt, window, cx) { return; }
+                    let old_capture = middle_pan_capture.borrow().clone();
+                    let retired = !painted_visual && view.visual.is_none()
+                        && raster_middle_pan_current(view.pan.as_ref(), &old_capture, &receipt, &view.receipt, host, view.host.window_id());
+                    if retired {
+                        // A new press supersedes a release lost outside the window, even before the camera repaints.
+                        view.pan = None;
+                        cx.notify();
+                    }
+                    let Some((bounds, visible)) = middle_bounds.get() else { return; };
+                    if !visible.contains(&event.position) || view.viewport != viewport
+                        || view.viewport != (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+                        || (detached_caption && !view.detached_raster_caption_current(window, cx)) { return; }
                     view.canvas_focus.focus(window, cx);
-                    if middle_capture.get() || view.pan.is_some() || view.minimap.is_some() || view.visual.is_some() != painted_visual { return; }
+                    if view.minimap.is_some() || view.visual.is_some() != painted_visual
+                        || !fresh_middle_pan_allowed(view.pan.as_ref(), painted_visual)
+                        || (painted_visual && middle_capture.get()) { return; }
                     let (center, current_zoom) = if painted_visual {
                         if middle_minimap.get().is_some_and(|rect| rect.contains_point(visual_canvas::point(event.position))) { return; }
                         (view.visual_center(), view.visual_zoom())
@@ -1471,8 +1550,11 @@ impl Render for Viewer {
                     let painted_center = if painted_visual { visual_center } else { raster_center };
                     if center != painted_center || current_zoom as f32 != zoom { return; }
                     let prior_click = view.middle_click.take().is_some_and(|prior| prior.matches(&receipt));
-                    middle_capture.set(true);
-                    let watch = middle_capture.clone();
+                    // A fresh press owns a new capture, even if the previous release was lost.
+                    let capture = fresh_middle_capture(&middle_capture, painted_visual, retired || view.pan.is_some());
+                    capture.set(true);
+                    *middle_pan_capture.borrow_mut() = capture.clone();
+                    let watch = capture.clone();
                     let mount = receipt.clone();
                     let host = view.host.window_id();
                     let activation = cx.observe_window_activation(window, move |view, window, cx| {
@@ -1482,7 +1564,11 @@ impl Render for Viewer {
                     });
                     view.pan = Some(VisualPan { start: event.position, center, zoom: current_zoom, button: MouseButton::Middle, visual: painted_visual,
                         moved: false, click_eligible: painted_visual, reset_on_click: painted_visual && prior_click && event.click_count >= 2,
-                        capture: middle_capture.clone(), _activation: Some(activation) });
+                        capture, _activation: Some(activation) });
+                    if detached_caption && view.detached_raster_caption_current(window, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
                     cx.notify();
                 }
             }))
@@ -1706,6 +1792,75 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn native_caption_rejects_stale_or_competing_presses() {
+        let allowed = super::detached_caption_press_allowed;
+        assert!(allowed(true, true, true, true, false));
+        for (receipt, caption, frame, bounds, popup) in [
+            (false, true, true, true, false),
+            (true, false, true, true, false),
+            (true, true, false, true, false),
+            (true, true, true, false, false),
+            (true, true, true, true, true),
+        ] {
+            assert!(!allowed(receipt, caption, frame, bounds, popup));
+        }
+    }
+
+    #[test]
+    fn fresh_raster_middle_press_retires_only_the_same_button_capture() {
+        use std::{cell::Cell, rc::Rc};
+        use super::MouseButton;
+        let make_pan = |button, visual| super::VisualPan {
+            start: super::gpui::point(super::gpui::px(0.), super::gpui::px(0.)),
+            center: multi_launcher::diagram::ScenePoint::default(), zoom: 1., button, visual,
+            moved: false, click_eligible: false, reset_on_click: false,
+            capture: Rc::new(Cell::new(true)), _activation: None,
+        };
+        let stale = make_pan(MouseButton::Middle, false);
+        let replacement = make_pan(MouseButton::Middle, false);
+        let idle = Rc::new(Cell::new(false));
+        assert!(Rc::ptr_eq(&super::fresh_middle_capture(&idle, false, false), &idle));
+        assert!(!Rc::ptr_eq(&super::fresh_middle_capture(&stale.capture, false, true), &stale.capture));
+        assert!(super::fresh_middle_pan_allowed(Some(&stale), false));
+        assert!(!super::fresh_middle_pan_allowed(Some(&stale), true));
+        assert!(!super::fresh_middle_pan_allowed(Some(&make_pan(MouseButton::Left, false)), false));
+        assert!(!super::fresh_middle_pan_allowed(Some(&make_pan(MouseButton::Middle, true)), false));
+        let owner = super::MountOwner::default();
+        let parent = super::MountOwner::default();
+        let receipt = super::Receipt { child: owner.attach(), parent: parent.attach(),
+            document: super::ViewerDocument::Mermaid(super::RenderKey::new(super::RenderDocumentIdentity::fresh(), 1, super::RenderOptions::default())) };
+        let host = crate::gpui_frontend::WindowId::from(1);
+        assert!(super::raster_middle_pan_current(Some(&stale), &stale.capture, &receipt, &receipt, host, host));
+        assert!(!super::raster_middle_pan_current(Some(&stale), &stale.capture, &receipt, &receipt, host, crate::gpui_frontend::WindowId::from(2)));
+        assert!(!super::raster_middle_pan_current(Some(&replacement), &stale.capture, &receipt, &receipt, host, host));
+        let left = make_pan(MouseButton::Left, false);
+        let visual = make_pan(MouseButton::Middle, true);
+        assert!(!super::raster_middle_pan_current(Some(&left), &left.capture, &receipt, &receipt, host, host));
+        assert!(!super::raster_middle_pan_current(Some(&visual), &visual.capture, &receipt, &receipt, host, host));
+        let mut changed = receipt.clone();
+        changed.document = super::ViewerDocument::Mermaid(super::RenderKey::new(super::RenderDocumentIdentity::fresh(), 2, super::RenderOptions::default()));
+        assert!(!super::raster_middle_pan_current(Some(&stale), &stale.capture, &receipt, &changed, host, host));
+        assert!(!super::captured_pan_current(Some(&replacement), &stale.capture, &receipt, &receipt, host, host));
+        assert!(super::captured_pan_current(Some(&replacement), &replacement.capture, &receipt, &receipt, host, host));
+    }
+
+    #[test]
+    fn native_caption_is_limited_to_a_stable_detached_raster_viewer() {
+        let allowed = super::detached_raster_caption_supported;
+        assert_eq!(allowed(false, true, true, false, false, false), cfg!(target_os = "windows"));
+        for (visual, frame, popout, parent, rehosting, locked) in [
+            (true, true, true, false, false, false),
+            (false, false, true, false, false, false),
+            (false, true, false, false, false, false),
+            (false, true, true, true, false, false),
+            (false, true, true, false, true, false),
+            (false, true, true, false, false, true),
+        ] {
+            assert!(!allowed(visual, frame, popout, parent, rehosting, locked));
+        }
     }
 
     #[test]

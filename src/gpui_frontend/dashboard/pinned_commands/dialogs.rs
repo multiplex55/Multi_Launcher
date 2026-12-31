@@ -1,8 +1,10 @@
 //! Shared payload-free dialog openers for checked pinned and frequent commands.
 use super::*;
 use multi_launcher::commands::{
-    JsonUtilityCommand, JsonUtilityIntent, TableUtilityCommand, XmlToolkitCommand,
+    DataCommand, DiffCommand, HotFolderCommand, JsonUtilityCommand, JsonUtilityIntent, MultiManagerCommand,
+    TableUtilityCommand, TimerCommand, XmlToolkitCommand,
 };
+use multi_launcher::diff::query::{DiffOpenPayload, OPEN_PREFIX, encode_payload};
 use multi_launcher::table_utility::TableUtilityProfile;
 
 /// A durable lookup must not apply over a later command or provider change.
@@ -51,6 +53,14 @@ pub(in crate::gpui_frontend::dashboard) enum Route {
     CalculationPad,
     Qr,
     Password,
+    DataDialog,
+    DataHealth,
+    Timer,
+    Alarm,
+    ImageCompare,
+    BlankDiff,
+    MultiManager,
+    HotFolder,
     FolderSize,
     DuplicateFinder,
     BatchRename,
@@ -65,6 +75,12 @@ pub(in crate::gpui_frontend::dashboard) enum Route {
 
 impl Route {
     pub(super) fn owns(action: &Action) -> bool {
+        // Diff encodes even a blank opener. Never accept a path-bearing or
+        // noncanonical encoding as an empty dialog shortcut.
+        if let Some(encoded) = action.action.strip_prefix(OPEN_PREFIX) {
+            return encode_payload(&DiffOpenPayload { left: None, right: None })
+                .is_ok_and(|blank| encoded == blank);
+        }
         matches!(
             action.action.as_str(),
             "settings:dialog"
@@ -84,6 +100,13 @@ impl Route {
                 | "calc:pad"
                 | "qr:open"
                 | "password:generator"
+                | "data:dialog"
+                | "data:health"
+                | "timer:dialog:timer"
+                | "timer:dialog:alarm"
+                | "imgdiff:open"
+                | "mm:open"
+                | "hotfolder:open"
                 | "foldersize:open"
                 | "dff:open"
                 | "rename:open"
@@ -115,6 +138,14 @@ impl Route {
             Command::Dialog(DialogCommand::CalculationPad) => Some(Self::CalculationPad),
             Command::Dialog(DialogCommand::Qr { initial_text: None }) => Some(Self::Qr),
             Command::Dialog(DialogCommand::PasswordGenerator) => Some(Self::Password),
+            Command::Data(DataCommand::Dialog) => Some(Self::DataDialog),
+            Command::Data(DataCommand::Health) => Some(Self::DataHealth),
+            Command::Timer(TimerCommand::TimerDialog) => Some(Self::Timer),
+            Command::Timer(TimerCommand::AlarmDialog) => Some(Self::Alarm),
+            Command::Dialog(DialogCommand::ImageCompare) => Some(Self::ImageCompare),
+            Command::Diff(DiffCommand::Open(DiffOpenPayload { left: None, right: None })) => Some(Self::BlankDiff),
+            Command::MultiManager(MultiManagerCommand::Open) => Some(Self::MultiManager),
+            Command::HotFolder(HotFolderCommand::Open) => Some(Self::HotFolder),
             Command::Dialog(DialogCommand::FolderSize) => Some(Self::FolderSize),
             Command::Dialog(DialogCommand::DuplicateFinder) => Some(Self::DuplicateFinder),
             Command::BatchRename(multi_launcher::commands::BatchRenameCommand::Open) => {
@@ -179,6 +210,12 @@ impl Route {
             Self::CalculationPad => "calculator",
             Self::Qr => "qr",
             Self::Password => "random",
+            Self::DataDialog | Self::DataHealth => "data",
+            Self::Timer | Self::Alarm => "timer",
+            Self::ImageCompare => "image_compare",
+            Self::BlankDiff => "diff",
+            Self::MultiManager => "MultiManager",
+            Self::HotFolder => "hotfolder",
             Self::FolderSize => "folder_size",
             Self::DuplicateFinder => "duplicate_finder",
             Self::BatchRename => "batch_rename",
@@ -207,6 +244,7 @@ impl Route {
             root.plugin_membership_pending,
         );
         !root.plugin_membership_uncertain
+            && (self != Self::HotFolder || root.hotfolder_control_pending.is_none())
             && !root.pending_search_save.pending_for(self.provider())
             && self.permitted(membership.as_deref(), root.enabled_capabilities.as_ref())
             && root
@@ -226,6 +264,12 @@ impl Route {
             | Self::Table(_)
             | Self::Convert
             | Self::Password
+            | Self::DataDialog
+            | Self::DataHealth
+            | Self::Timer
+            | Self::Alarm
+            | Self::ImageCompare
+            | Self::MultiManager
             | Self::FolderSize
             | Self::DuplicateFinder
             | Self::SearchReplace => Some(&action.label),
@@ -235,6 +279,8 @@ impl Route {
             | Self::CalculationPad
             | Self::DateStudio
             | Self::Qr
+            | Self::BlankDiff
+            | Self::HotFolder
             | Self::BatchRename
             | Self::Json(_)
             | Self::Xml => None,
@@ -298,6 +344,13 @@ impl Route {
             Self::CalculationPad => root.open_calculation_pad(window, cx),
             Self::Qr => root.open_qr_generator(None, window, cx),
             Self::Password => root.open_password_generator(window, cx),
+            Self::DataDialog | Self::DataHealth => root.open_data_health(window, cx),
+            Self::Timer => root.open_timer(false, window, cx),
+            Self::Alarm => root.open_timer(true, window, cx),
+            Self::ImageCompare => root.open_image_compare(window, cx),
+            Self::BlankDiff => root.open_diff_view(DiffOpenPayload { left: None, right: None }, window, cx),
+            Self::MultiManager => root.open_multi_manager(window, cx),
+            Self::HotFolder => root.open_hotfolder_view(window, cx),
             Self::FolderSize => root.open_folder_size(window, cx),
             Self::DuplicateFinder => root.open_duplicate_finder(window, cx),
             Self::BatchRename => root.open_batch_rename_view(window, cx),
@@ -388,6 +441,44 @@ mod tests {
             "query:help",
         ] {
             assert_eq!(Route::classify(&pin(wire)), None);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn shared_management_routes_admit_only_stock_dialog_openers() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (route, seed, publish_label) in [
+            (Route::DataDialog, "data", true),
+            (Route::DataHealth, "data health", true),
+            (Route::Timer, "timer", true),
+            (Route::Alarm, "alarm", true),
+            (Route::ImageCompare, "imgdiff", true),
+            (Route::BlankDiff, "diff", false),
+            (Route::MultiManager, "mm", true),
+            (Route::HotFolder, "hotfolder", false),
+        ] {
+            let plugin = providers.plugins().find(|p| p.name() == route.provider()).unwrap();
+            let mut rows = plugin.search(seed).into_iter()
+                .filter(|row| Route::classify(row) == Some(route));
+            let mut row = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            assert_eq!(route.search_label(&row), publish_label.then_some(row.label.as_str()));
+            let enabled = HashSet::from([route.provider().to_owned()]);
+            assert!(route.permitted(Some(&enabled), None));
+            assert!(!route.permitted(Some(&HashSet::new()), None));
+            let denied = HashMap::from([(route.provider().to_owned(), Vec::new())]);
+            assert!(!route.permitted(Some(&enabled), Some(&denied)));
+            row.args = Some(String::new());
+            assert_eq!(Route::classify(&row), None);
+        }
+        for wire in ["data:backup", "data:folder", "timer:pause:1", "timer:start:5", "timer:cancel:1", "mm:save",
+            "mm:reconnect", "mm:send-all-home", "hotfolder:pause", "hotfolder:resume",
+            "imgdiff:open:sample", "diff:open:", "diff:open:e30"] {
+            assert_eq!(Route::classify(&pin(wire)), None);
+        }
+        for (left, right) in [(Some("sample".into()), None), (None, Some(String::new()))] {
+            let encoded = encode_payload(&DiffOpenPayload { left, right }).unwrap();
+            assert_eq!(Route::classify(&pin(&format!("{OPEN_PREFIX}{encoded}"))), None);
         }
     }
 

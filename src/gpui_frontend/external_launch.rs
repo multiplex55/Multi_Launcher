@@ -1222,6 +1222,7 @@ pub(super) enum DashboardAssociation {
     FrequentSaved(super::dashboard::FrequentSavedOrigin),
     PinnedResult(super::dashboard::PinnedResultOrigin),
     Weather(super::dashboard::WeatherOrigin),
+    WebHome(super::dashboard::plugin_home::WebHomeOrigin),
 }
 
 #[derive(Clone)]
@@ -1261,6 +1262,7 @@ impl DashboardAssociation {
             Self::FrequentSaved(origin) => origin.revision(),
             Self::PinnedResult(origin) => origin.revision(),
             Self::Weather(origin) => origin.revision,
+            Self::WebHome(origin) => origin.revision(),
         }
     }
 
@@ -1271,6 +1273,7 @@ impl DashboardAssociation {
             Self::FrequentSaved(origin) => origin.action(),
             Self::PinnedResult(origin) => origin.action(),
             Self::Weather(origin) => &origin.projected.action,
+            Self::WebHome(origin) => origin.action(),
         }
     }
 
@@ -1281,6 +1284,7 @@ impl DashboardAssociation {
             Self::FrequentSaved(origin) => Some(&origin.action().label),
             Self::PinnedResult(origin) => Some(&origin.action().label),
             Self::Weather(origin) => origin.projected.query_override.as_deref(),
+            Self::WebHome(origin) => Some(&origin.action().label),
         }
     }
 
@@ -1291,6 +1295,7 @@ impl DashboardAssociation {
             Self::FrequentSaved(origin) => origin.current(root, window, cx),
             Self::PinnedResult(origin) => (origin.folder_command().is_some() || origin.bookmark_command().is_some()) && origin.current(root, window, cx),
             Self::Weather(origin) => origin.current(root, window, cx),
+            Self::WebHome(origin) => origin.current(root, window, cx),
         }
     }
 
@@ -1301,6 +1306,7 @@ impl DashboardAssociation {
             Self::FrequentSaved(origin) => origin.handoff_current(root, window),
             Self::PinnedResult(origin) => origin.folder_handoff_current(root, window) || origin.bookmark_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
+            Self::WebHome(origin) => origin.handoff_current(root, window),
         }
     }
 }
@@ -1719,7 +1725,7 @@ impl OmniGuard {
             && super::current_foreground_identity() == Some(self.native.identity)
             && super::json_utility::native_host_current(&self.visibility, self.revision, Some(self.native), false)
     }
-    fn effect_current(&self) -> bool {
+    pub(super) fn effect_current(&self) -> bool {
         self.effect_current_while(|| true)
     }
     fn effect_current_while(&self, live: impl Fn() -> bool) -> bool {
@@ -2503,6 +2509,16 @@ fn launch_dashboard_saved_action(
 impl ExternalCommandHost for DashboardDocumentHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
         match self.origin {
+            DashboardAssociation::WebHome(origin) => {
+                anyhow::ensure!(origin.action() == action && origin.layout_current() && self.guard.current(),
+                    "Plugin Home web result changed.");
+                let seed = origin.query().ok_or_else(|| anyhow::anyhow!("Missing Plugin Home query."))?;
+                let (query, _) = multi_launcher::common::query::split_action_filters(seed);
+                checked_web_association_with(origin.provider(), action, command, query.trim(), |target| {
+                    multi_launcher::actions::exec::launch_association_if_current(target,
+                        || origin.durable_claim(command, self.guard))
+                })
+            }
             DashboardAssociation::Weather(weather) => {
                 return dashboard_weather_with(action, &weather.projected.action, command,
                     || weather.claim(|| self.guard.effect_current()),
@@ -5889,6 +5905,16 @@ impl RootWindow {
             namespace: None,
         };
         self.start_dashboard_association(command, DashboardAssociation::Weather(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_web(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::plugin_home::WebHomeOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::WebHome(origin), window, cx);
     }
 
     fn start_dashboard_association(

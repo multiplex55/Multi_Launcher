@@ -2423,7 +2423,7 @@ fn provider_action_is_publishable(
     } else if provider == "sysinfo" {
         providers.sysinfo.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "processes" {
-        providers.processes.current(query, action, enabled_plugins, enabled_capabilities)
+        providers.processes.publishable(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "virtual_desktop" {
         providers.virtual_desktop.current(query, action, enabled_plugins, enabled_capabilities)
     } else if provider == "shell" {

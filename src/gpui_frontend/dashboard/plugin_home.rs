@@ -11,7 +11,9 @@ fn retained_search_supported(name: &str) -> bool {
     matches!(name, "activity" | "media" | "keys" | "timestamp" | "text_case" | "emoji"
         | "asciiart" | "base_convert" | "unit_convert" | "convert_panel"
         | "notes" | "folders" | "bookmarks" | "todo" | "calendar" | "calculator" | "date_arithmetic"
-        | "qr" | "random") || dialog_provider(name).is_some()
+        | "qr" | "random" | "diff" | "image_compare" | "data" | "timer" | "MultiManager" | "hotfolder")
+        || dialog_provider(name).is_some()
+        || search_providers::WebProvider::from_name(name).is_some()
 }
 
 // Random search can generate values. Only the stock, argument-free password
@@ -66,6 +68,8 @@ fn search_rows(
         "random" => Ok(Vec::new()),
         "calendar" if calendar_open_view(query).is_some() => Ok(search_providers::CalendarBare.search(query)),
         "calendar" => Ok(Vec::new()),
+        "diff" if !query.eq_ignore_ascii_case("diff") => Ok(Vec::new()),
+        "timer" if !["timer", "alarm"].iter().any(|opener| query.eq_ignore_ascii_case(opener)) => Ok(Vec::new()),
         // Relative dates are supplied by the HomePage publication. The only
         // date row that may be reprojected here is the constant Studio opener.
         "date_arithmetic" if query.eq_ignore_ascii_case("date studio") =>
@@ -200,6 +204,14 @@ enum TileAction {
     Qr,
     Password,
     Calendar,
+    Diff(multi_launcher::diff::query::DiffOpenPayload),
+    ImageCompare,
+    DataHealth,
+    Timer(bool),
+    MultiManager,
+    MultiManagerSettings,
+    HotFolder,
+    Web(search_providers::WebProvider, multi_launcher::commands::ExternalCommand),
 }
 
 impl TileAction {
@@ -207,7 +219,8 @@ impl TileAction {
         match self {
             Self::Settings | Self::DashboardSettings | Self::Theme | Self::SettingsSearch(_) | Self::Inbox
             | Self::Table(_) | Self::SearchReplace | Self::DuplicateFinder | Self::FolderSize
-            | Self::Activity | Self::ConvertPanel | Self::Password =>
+            | Self::Activity | Self::ConvertPanel | Self::Password | Self::ImageCompare
+            | Self::DataHealth | Self::Timer(_) | Self::MultiManager | Self::MultiManagerSettings =>
                 Some(action.label.as_str()),
             #[cfg(windows)]
             Self::FileOperations | Self::FileLock => Some(action.label.as_str()),
@@ -238,6 +251,40 @@ fn utility_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&Hash
             && matches!(parse_action(action), Ok(Command::Dialog(DialogCommand::PasswordGenerator)))
             && search_providers::search_routed([password_opener()], seed, enabled, caps)
                 .iter().any(|(provider, row)| provider == name && row == action) => Some(TileAction::Password),
+        _ => None,
+    }
+}
+
+fn ordinary_utility_dialog(name: &str, seed: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>) -> Option<TileAction> {
+    let (query, filters) = multi_launcher::common::query::split_action_filters(seed);
+    let query = query.trim();
+    if action.args.is_some() || !multi_launcher::common::query::action_matches_filters(
+        &multi_launcher::common::query::ActionFilterMetadata::from_action(action), &filters)
+    { return None; }
+    match (name, parse_action(action).ok()?) {
+        ("diff", Command::Diff(multi_launcher::commands::DiffCommand::Open(payload)))
+            if query.eq_ignore_ascii_case("diff") && payload.left.is_none() && payload.right.is_none()
+                && super::super::diff_view::provider_is_current(seed, action, enabled, caps) => Some(TileAction::Diff(payload)),
+        ("image_compare", Command::Dialog(DialogCommand::ImageCompare))
+            if query.eq_ignore_ascii_case("imgdiff")
+                && super::super::image_compare::current_row(seed, action, enabled, caps) => Some(TileAction::ImageCompare),
+        ("data", Command::Data(multi_launcher::commands::DataCommand::Dialog | multi_launcher::commands::DataCommand::Health))
+            if ["data", "data health"].iter().any(|opener| query.eq_ignore_ascii_case(opener))
+                && super::super::data_health_host::current_row(seed, action, enabled, caps) => Some(TileAction::DataHealth),
+        ("timer", Command::Timer(multi_launcher::commands::TimerCommand::TimerDialog))
+            if query.eq_ignore_ascii_case("timer")
+                && super::super::timer_view::current_provider(seed, action, enabled, caps) => Some(TileAction::Timer(false)),
+        ("timer", Command::Timer(multi_launcher::commands::TimerCommand::AlarmDialog))
+            if query.eq_ignore_ascii_case("alarm")
+                && super::super::timer_view::current_provider(seed, action, enabled, caps) => Some(TileAction::Timer(true)),
+        ("MultiManager", Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Open))
+            if super::super::multi_manager::current_provider(seed, action, enabled, caps) => Some(TileAction::MultiManager),
+        ("MultiManager", Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Settings))
+            if super::super::multi_manager::current_provider(seed, action, enabled, caps) => Some(TileAction::MultiManagerSettings),
+        ("hotfolder", Command::HotFolder(multi_launcher::commands::HotFolderCommand::Open))
+            if query.eq_ignore_ascii_case("hotfolder")
+                && super::super::hotfolder::provider_is_current(seed, action, enabled, caps) => Some(TileAction::HotFolder),
         _ => None,
     }
 }
@@ -319,6 +366,22 @@ fn tile_action(
     mode: PluginHomeMode, name: &str, seed: Option<&str>, action: &Action,
     enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
 ) -> Option<TileAction> {
+    if mode == PluginHomeMode::Search && let Some(provider) = search_providers::WebProvider::from_name(name) {
+        let seed = seed?;
+        let (query, filters) = multi_launcher::common::query::split_action_filters(seed);
+        if enabled.is_some_and(|set| !set.contains(name))
+            || !multi_launcher::settings::provider_search_capability_enabled(caps, name)
+            || !multi_launcher::common::query::action_matches_filters(
+            &multi_launcher::common::query::ActionFilterMetadata::from_action(action), &filters)
+            || !provider.is_current(query.trim(), action, enabled, caps)
+        { return None; }
+        let (kind, command) = external_launch::provider_association_by_name(name, action)?;
+        if kind != external_launch::AssociationKind::Web(provider) { return None; }
+        return Some(TileAction::Web(provider, command));
+    }
+    if mode == PluginHomeMode::Search && matches!(name, "diff" | "image_compare" | "data" | "timer" | "MultiManager" | "hotfolder") {
+        return ordinary_utility_dialog(name, seed?, action, enabled, caps);
+    }
     if mode == PluginHomeMode::Search && name == "calendar" {
         return calendar_home_row(name, seed?, action, enabled, caps).then_some(TileAction::Calendar);
     }
@@ -357,6 +420,7 @@ struct Origin {
     slot: SlotIdentity, generation: u64, epoch: u64, revision: u64,
     provider: String, index: usize, action: Action, mode: PluginHomeMode,
     seed: Option<String>, claimed: Arc<AtomicBool>,
+    configured_plugin: Option<String>, limit: usize,
 }
 
 impl Origin {
@@ -381,7 +445,8 @@ impl Origin {
         root.dashboard_source.claim(|snapshot| {
             snapshot.generation == self.generation && snapshot.slots.iter().any(|slot| {
                 let Widget::PluginHome { config, valid: true } = &slot.widget else { return false; };
-                if slot.identity != self.slot || config.mode != self.mode || config.query_seed != self.seed { return false; }
+                if slot.identity != self.slot || config.mode != self.mode || config.query_seed != self.seed
+                    || config.plugin != self.configured_plugin || config.limit != self.limit { return false; }
                 match self.mode {
                     PluginHomeMode::Commands => provider(config, &root.search_catalog.command_help_providers, enabled.as_deref()).is_ok_and(|provider|
                         provider.name == self.provider && if self.provider == "settings" {
@@ -399,6 +464,115 @@ impl Origin {
             })
         })
     }
+}
+
+// A web result is an external effect. Keep its exact Home slot, query and
+// provider receipt alive through the shell handoff.
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct WebHomeOrigin {
+    origin: Origin,
+    provider: search_providers::WebProvider,
+    source: Arc<super::Source>,
+    settings_path: String,
+}
+
+fn web_home_row(
+    provider: search_providers::WebProvider, seed: &str, limit: usize, index: usize, action: &Action,
+    enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let name = provider.plugin().name();
+    if !multi_launcher::settings::provider_search_capability_enabled(caps, name)
+        || enabled.is_some_and(|set| !set.contains(name))
+    { return false; }
+    let (query, _) = multi_launcher::common::query::split_action_filters(seed);
+    provider.is_current(query.trim(), action, enabled, caps)
+        && project_search(name, seed, limit, |query| Ok(provider.plugin().search(query)))
+            .is_ok_and(|rows| rows.get(index) == Some(action))
+}
+
+fn web_home_slots_match(origin: &Origin, provider: search_providers::WebProvider, slots: &[Slot]) -> bool {
+    origin.mode == PluginHomeMode::Search && origin.provider == provider.plugin().name()
+        && origin.seed.as_deref().is_some_and(|seed|
+            web_home_row(provider, seed, origin.limit, origin.index, &origin.action, None, None))
+        && slots.iter().any(|slot| {
+            let Widget::PluginHome { config, valid: true } = &slot.widget else { return false; };
+            slot.identity == origin.slot && config.mode == origin.mode
+                && config.plugin == origin.configured_plugin && config.query_seed == origin.seed
+                && config.limit == origin.limit
+        })
+}
+
+impl WebHomeOrigin {
+    fn new(root: &RootWindow, origin: Origin, provider: search_providers::WebProvider) -> Self {
+        Self { origin, provider, source: root.dashboard_source.clone(), settings_path: root.settings_path.clone() }
+    }
+
+    pub(in crate::gpui_frontend) fn revision(&self) -> u64 { self.origin.revision }
+    pub(in crate::gpui_frontend) fn action(&self) -> &Action { &self.origin.action }
+
+    fn matches_slots(&self, slots: &[Slot]) -> bool {
+        web_home_slots_match(&self.origin, self.provider, slots)
+    }
+
+    pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
+        self.origin.claimed.load(Ordering::Acquire)
+            && self.source.claim(|snapshot| snapshot.generation == self.origin.generation && self.matches_slots(&snapshot.slots))
+    }
+
+    pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        Arc::ptr_eq(&root.dashboard_source, &self.source) && self.layout_current()
+            && self.origin.current(root, window, cx)
+    }
+
+    // A successful shell handoff can deactivate the launcher. This witness
+    // only permits presentation of the result after the effect has entered.
+    pub(in crate::gpui_frontend) fn handoff_current(&self, root: &RootWindow, _window: &Window) -> bool {
+        Arc::ptr_eq(&root.dashboard_source, &self.source) && self.layout_current() && self.origin.row_current(root)
+    }
+
+    fn policy_current(&self, settings: &multi_launcher::settings::Settings, layout_path: &std::path::Path) -> bool {
+        settings.dashboard.enabled && settings.dashboard.show_when_query_empty
+            && DashboardConfig::path_for(settings.dashboard.config_path.as_deref().unwrap_or("dashboard.json")).as_path() == layout_path
+            && self.origin.seed.as_deref().is_some_and(|seed| web_home_row(
+                self.provider, seed, self.origin.limit, self.origin.index, &self.origin.action,
+                settings.enabled_plugins.as_ref(), settings.enabled_capabilities.as_ref()))
+    }
+
+    fn durable_claim_at(
+        &self, layout_path: &std::path::Path, settings_path: &std::path::Path,
+        command: &multi_launcher::commands::ExternalCommand, claim: impl FnOnce() -> bool,
+    ) -> bool {
+        if !self.layout_current()
+            || !matches!(external_launch::provider_association_by_name(&self.origin.provider, &self.origin.action),
+                Some((external_launch::AssociationKind::Web(provider), ref expected)) if provider == self.provider && expected == command)
+        { return false; }
+        multi_launcher::settings::Settings::with_current(settings_path, |settings, read| {
+            if !self.policy_current(settings, layout_path) { return Ok(false); }
+            let Ok(layout) = DashboardLayout::reload(layout_path, &WidgetRegistry::with_defaults()) else { return Ok(false); };
+            if !self.matches_slots(&super::project(&layout)) { return Ok(false); }
+            let Ok(latest) = read() else { return Ok(false); };
+            if !self.policy_current(&latest, layout_path) { return Ok(false); }
+            // Layout publication and preference changes take this same lock.
+            // Enter the effect while the exact published slot is still owned.
+            Ok(self.source.claim(|snapshot| {
+                let policy = self.source.policy();
+                self.origin.claimed.load(Ordering::Acquire) && policy.shows_dashboard()
+                    && policy.path.as_ref().as_path() == layout_path
+                    && snapshot.generation == self.origin.generation && self.matches_slots(&snapshot.slots)
+                    && claim()
+            }))
+        }).unwrap_or(false)
+    }
+
+    pub(in crate::gpui_frontend) fn durable_claim(
+        &self, command: &multi_launcher::commands::ExternalCommand, guard: &external_launch::OmniGuard,
+    ) -> bool {
+        self.durable_claim_at(&self.source.path(), std::path::Path::new(&self.settings_path), command,
+            || guard.effect_current())
+    }
+
+    pub(in crate::gpui_frontend) fn provider(&self) -> search_providers::WebProvider { self.provider }
+    pub(in crate::gpui_frontend) fn query(&self) -> Option<&str> { self.origin.seed.as_deref() }
 }
 
 #[derive(Clone)]
@@ -520,7 +694,8 @@ impl RootWindow {
                     enabled.as_deref(), self.enabled_capabilities.as_ref()).is_some());
             let origin = Origin { slot: slot.identity.clone(), generation, epoch, revision,
                 provider: name.clone(), index, action: action.clone(), mode: config.mode,
-                seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)) };
+                seed: config.query_seed.clone(), claimed: Arc::new(AtomicBool::new(false)),
+                configured_plugin: config.plugin.clone(), limit: config.limit };
             let painted_query = self.query.read(cx).value();
             let inbox_receipt = self.notification_inbox_retirements.open_receipt();
             tile = tile.child(Button::new(SharedString::from(format!("plugin-home-command-{index}")))
@@ -650,6 +825,15 @@ impl RootWindow {
                         TileAction::Qr => root.open_qr_generator(None, window, cx),
                         TileAction::Password => root.open_password_generator(window, cx),
                         TileAction::Calendar => root.open_plugin_home_calendar(CalendarHomeOrigin::new(root, origin.clone()), window, cx),
+                        TileAction::Diff(payload) => root.open_diff_view(payload, window, cx),
+                        TileAction::ImageCompare => root.open_image_compare(window, cx),
+                        TileAction::DataHealth => root.open_data_health(window, cx),
+                        TileAction::Timer(alarm) => root.open_timer(alarm, window, cx),
+                        TileAction::MultiManager => root.open_multi_manager(window, cx),
+                        TileAction::MultiManagerSettings => root.open_multi_manager_paths(window, cx),
+                        TileAction::HotFolder => root.open_hotfolder_view(window, cx),
+                        TileAction::Web(provider, command) => root.start_dashboard_web(
+                            command, WebHomeOrigin::new(root, origin.clone(), provider), window, cx),
                         TileAction::Query(outcome) => {
                             if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) {
                                 root.launcher_search_error = Some(error);
@@ -670,6 +854,148 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn web_home_requires_exact_provider_seed_row_and_enabled_search() {
+        for (name, seed) in [
+            ("web_search", "g 東京 café"), ("reddit", "red 東京 café"),
+            ("runescape_search", "osrs 東京 café"), ("weather", "weather 東京 café"),
+            ("wikipedia", "wiki 東京 café"), ("youtube", "yt 東京 café"),
+        ] {
+            let provider = search_providers::WebProvider::from_name(name).unwrap();
+            let action = provider.plugin().search(seed).remove(0);
+            assert!(web_home_row(provider, seed, 5, 0, &action, None, None));
+            assert!(!web_home_row(provider, seed, 5, 1, &action, None, None));
+            assert!(!web_home_row(provider, "other", 5, 0, &action, None, None));
+            assert!(!web_home_row(provider, seed, 5, 0, &action, Some(&HashSet::new()), None));
+            let disabled = HashMap::from([(name.to_owned(), Vec::new())]);
+            assert!(!web_home_row(provider, seed, 5, 0, &action, None, Some(&disabled)));
+            assert!(matches!(tile_action(PluginHomeMode::Search, name, Some(seed), &action, None, None),
+                Some(TileAction::Web(actual, ref command)) if actual == provider && command.target == action.action));
+            assert!(tile_action(PluginHomeMode::Commands, name, Some(seed), &action, None, None).is_none());
+            let mut forged = action.clone();
+            forged.action.push_str("&changed=1");
+            assert!(tile_action(PluginHomeMode::Search, name, Some(seed), &forged, None, None).is_none());
+            forged = action.clone();
+            forged.args = Some("unexpected".into());
+            assert!(tile_action(PluginHomeMode::Search, name, Some(seed), &forged, None, None).is_none());
+            let other = if name == "reddit" { "youtube" } else { "reddit" };
+            assert!(tile_action(PluginHomeMode::Search, other, Some(seed), &action, None, None).is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn web_home_rejects_changed_slot_configuration_and_position() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"slots": [
+            {"id":"one","widget":"plugin_home","row":0,"col":0,
+             "settings":{"plugin":"web_search","mode":"search","query_seed":"g 東京 café","limit":2}},
+            {"id":"two","widget":"plugin_home","row":0,"col":1,
+             "settings":{"plugin":"web_search","mode":"search","query_seed":"g 東京 café","limit":2}}
+        ]})).unwrap()).unwrap();
+        let layout = DashboardLayout::load(&path, &WidgetRegistry::with_defaults()).unwrap();
+        let slots = super::super::project(&layout);
+        let provider = search_providers::WebProvider::from_name("web_search").unwrap();
+        let seed = "g 東京 café";
+        let origin = Origin {
+            slot: slots[0].identity.clone(), generation: 1, epoch: 2, revision: 3,
+            provider: "web_search".into(), index: 0, action: provider.plugin().search(seed).remove(0),
+            mode: PluginHomeMode::Search, seed: Some(seed.into()), claimed: Arc::new(AtomicBool::new(true)),
+            configured_plugin: Some("web_search".into()), limit: 2,
+        };
+        assert!(web_home_slots_match(&origin, provider, &slots));
+        assert!(!web_home_slots_match(&origin, provider, &slots[1..]));
+        for change in 0..4 {
+            let mut changed = slots.clone();
+            let Widget::PluginHome { config, .. } = &mut changed[0].widget else { panic!("missing Home"); };
+            match change {
+                0 => config.query_seed = Some("g different".into()),
+                1 => config.plugin = Some("reddit".into()),
+                2 => config.limit = 1,
+                _ => config.mode = PluginHomeMode::Commands,
+            }
+            assert!(!web_home_slots_match(&origin, provider, &changed));
+        }
+        let mut stale = origin.clone();
+        stale.index = 1;
+        assert!(!web_home_slots_match(&stale, provider, &slots));
+    }
+
+    #[::core::prelude::v1::test]
+    fn web_home_durable_claim_checks_settings_layout_and_locks_publication() {
+        use multi_launcher::settings::{DashboardSettings, Settings};
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let layout_path = dir.path().join("dashboard.json");
+        let settings_path = dir.path().join("settings.json");
+        let seed = "g 東京 café";
+        let layout = serde_json::json!({"slots": [
+            {"id":"one","widget":"plugin_home","row":0,"col":0,
+             "settings":{"plugin":"web_search","mode":"search","query_seed":seed,"limit":2}}
+        ]});
+        let write_layout = |value: &serde_json::Value| std::fs::write(&layout_path, serde_json::to_vec(value).unwrap()).unwrap();
+        let write_settings = |value: &Settings| std::fs::write(&settings_path, serde_json::to_vec(value).unwrap()).unwrap();
+        write_layout(&layout);
+        let mut settings = Settings::default();
+        settings.dashboard = DashboardSettings {
+            enabled: true, show_when_query_empty: true, default_location: None,
+            config_path: Some(layout_path.to_string_lossy().into_owned()),
+        };
+        write_settings(&settings);
+        let source = Arc::new(super::super::Source::start(
+            settings.dashboard.clone(), true, dir.path().join("clipboard.json"), Arc::new(Default::default()),
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let snapshot = loop {
+            if let Some(snapshot) = source.snapshot() { break snapshot; }
+            assert!(std::time::Instant::now() < deadline, "Dashboard publication timed out");
+            std::thread::yield_now();
+        };
+        let provider = search_providers::WebProvider::from_name("web_search").unwrap();
+        let action = provider.plugin().search(seed).remove(0);
+        let (_, command) = external_launch::provider_association_by_name("web_search", &action).unwrap();
+        let origin = WebHomeOrigin {
+            origin: Origin {
+                slot: snapshot.slots[0].identity.clone(), generation: snapshot.generation, epoch: 0, revision: 0,
+                provider: "web_search".into(), index: 0, action, mode: PluginHomeMode::Search,
+                seed: Some(seed.into()), claimed: Arc::new(AtomicBool::new(true)),
+                configured_plugin: Some("web_search".into()), limit: 2,
+            },
+            provider, source: source.clone(), settings_path: settings_path.to_string_lossy().into_owned(),
+        };
+        let calls = Cell::new(0);
+        let attempt = |origin: &WebHomeOrigin| origin.durable_claim_at(&layout_path, &settings_path, &command, || {
+            assert!(source.state.try_lock().is_err(), "publication must remain locked through admission");
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert!(attempt(&origin));
+        assert_eq!(calls.get(), 1);
+        for change in 0..5 {
+            let mut changed = settings.clone();
+            match change {
+                0 => changed.dashboard.enabled = false,
+                1 => changed.dashboard.show_when_query_empty = false,
+                2 => changed.dashboard.config_path = Some(dir.path().join("other.json").to_string_lossy().into_owned()),
+                3 => changed.enabled_plugins = Some(HashSet::new()),
+                _ => changed.enabled_capabilities = Some(HashMap::from([("web_search".into(), Vec::new())])),
+            }
+            write_settings(&changed);
+            assert!(!attempt(&origin));
+            assert_eq!(calls.get(), 1);
+        }
+        write_settings(&settings);
+        let mut stale = origin.clone();
+        stale.origin.generation = stale.origin.generation.wrapping_add(1);
+        assert!(!attempt(&stale));
+        let mut changed = layout.clone();
+        changed["slots"][0]["settings"]["query_seed"] = "g other".into();
+        write_layout(&changed);
+        assert!(!attempt(&origin));
+        assert_eq!(calls.get(), 1);
+        source.shutdown();
+    }
 
     #[::core::prelude::v1::test]
     fn settings_entries_publish_the_label_and_keep_the_navigation_term_separate() {
@@ -867,6 +1193,52 @@ mod tests {
         }
     }
 
+    #[::core::prelude::v1::test]
+    fn ordinary_utility_home_opens_only_exact_stock_dialogs() {
+        let providers = search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        for (name, seed, id) in [
+            ("diff", "diff", ""), ("image_compare", "imgdiff", "imgdiff:open"),
+            ("data", "data", "data:dialog"), ("data", "data health", "data:health"),
+            ("timer", "timer", "timer:dialog:timer"), ("timer", "alarm", "timer:dialog:alarm"),
+            ("MultiManager", "mm", "mm:open"), ("MultiManager", "mm settings", "mm:settings"),
+            ("hotfolder", "hotfolder", "hotfolder:open"),
+        ] {
+            let plugin = providers.plugins().find(|plugin| plugin.name() == name).unwrap();
+            let rows = search_rows(&providers, plugin, seed, 20).unwrap();
+            let row = rows.iter().find(|row| id.is_empty() || row.action == id).unwrap();
+            let route = |query: &str, action: &Action, enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>|
+                tile_action(PluginHomeMode::Search, name, Some(query), action, enabled, caps);
+            assert!(route(seed, row, None, None).is_some(), "{name}: {seed}");
+            assert!(route("other", row, None, None).is_none(), "{name}");
+            assert!(route(seed, row, Some(&HashSet::new()), None).is_none(), "{name}");
+            let caps = HashMap::from([(name.to_owned(), Vec::new())]);
+            assert!(route(seed, row, None, Some(&caps)).is_none(), "{name}");
+            assert!(route(&format!("{seed} !id:{}", row.action), row, None, None).is_none(), "{name}");
+            let mut forged = row.clone();
+            forged.desc.push('!');
+            assert!(route(seed, &forged, None, None).is_none(), "{name}");
+            forged = row.clone();
+            forged.args = Some("payload".into());
+            assert!(route(seed, &forged, None, None).is_none(), "{name}");
+            for other in rows.iter().filter(|candidate| matches!(candidate.action.as_str(),
+                "data:backup" | "data:folder" | "mm:save" | "mm:reload" | "mm:send-all-home" | "mm:recapture-all"))
+            {
+                assert!(route(seed, other, None, None).is_none(), "{}", other.action);
+            }
+        }
+        for (name, seed) in [("diff", "diff left.txt right.txt"), ("timer", "timer add 5m"),
+            ("timer", "alarm 10:00"), ("hotfolder", "hotfolder resume")]
+        {
+            let plugin = providers.plugins().find(|plugin| plugin.name() == name).unwrap();
+            assert!(search_rows(&providers, plugin, seed, 5).unwrap().is_empty(), "{seed}");
+        }
+        let data = providers.plugins().find(|plugin| plugin.name() == "data").unwrap();
+        let rows = search_rows(&providers, data, "data", 20).unwrap();
+        for row in rows.iter().filter(|row| matches!(row.action.as_str(), "data:backup" | "data:folder")) {
+            assert!(ordinary_utility_dialog("data", "data", row, None, None).is_none());
+        }
+    }
+
     fn entry(name: &str, labels: &[&str]) -> CommandHelpProvider {
         CommandHelpProvider { name: name.into(), description: String::new(), capabilities: Vec::new(),
             commands: labels.iter().map(|label| Action { label: (*label).into(), desc: name.into(),
@@ -953,7 +1325,8 @@ mod tests {
     fn search_action_claim_is_shared_across_cloned_receipts() {
         let origin = Origin { slot: SlotIdentity::Position { widget: "plugin_home".into(), row: 0, col: 0, occurrence: 0 }, generation: 1, epoch: 2, revision: 3,
             provider: "media".into(), index: 0, action: entry("media", &["one"]).commands.remove(0),
-            mode: PluginHomeMode::Search, seed: Some("media".into()), claimed: Arc::new(AtomicBool::new(false)) };
+            mode: PluginHomeMode::Search, seed: Some("media".into()), claimed: Arc::new(AtomicBool::new(false)),
+            configured_plugin: Some("media".into()), limit: 5 };
         let second = origin.clone();
         assert!(origin.claim());
         assert!(!second.claim());
@@ -989,6 +1362,7 @@ mod tests {
                 slot: SlotIdentity::Position { widget: "plugin_home".into(), row: 0, col: 0, occurrence: 0 },
                 generation: 1, epoch: 2, revision: 3, provider: name.into(), index: 0, action: action.clone(),
                 mode: config.mode, seed: config.query_seed, claimed: Arc::new(AtomicBool::new(false)),
+                configured_plugin: config.plugin, limit: config.limit,
             };
             assert!(origin.matches_search_row(name, &rows));
             assert!(!origin.matches_search_row("media", &rows));

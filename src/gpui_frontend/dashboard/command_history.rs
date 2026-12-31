@@ -5,6 +5,7 @@ use multi_launcher::dashboard::widgets::{
 };
 use multi_launcher::history::{self, HISTORY_PINS_FILE, HistoryEntry};
 use recent_commands::{Card, History, ReplayOrigin};
+use super::pinned_commands::dialogs::{Request, Route};
 use std::time::Instant;
 
 pub(super) fn enabled(snapshot: &Snapshot) -> bool {
@@ -70,6 +71,33 @@ enum Row {
 struct Rows {
     pins: History,
     history: History,
+    stock_openers: Vec<Action>,
+}
+
+// These stock command catalogs contain typed openers that are deliberately
+// absent from the generic actionable Search catalog. Keep this fallback narrow.
+fn stock_history_opener(provider: &str, action: &Action) -> bool {
+    matches!(
+        (provider, action.action.as_str()),
+        ("data", "data:dialog" | "data:health") | ("MultiManager", "mm:open")
+    ) && Route::classify(action).is_some()
+}
+
+fn stock_history_openers(root: &RootWindow) -> Vec<Action> {
+    let mut openers = Vec::new();
+    for provider in root.search_catalog.providers.plugins() {
+        if !matches!(provider.name(), "data" | "MultiManager") {
+            continue;
+        }
+        for action in provider.commands() {
+            if stock_history_opener(provider.name(), &action)
+                && Route::classify(&action).is_some_and(|route| route.enabled(root))
+            {
+                openers.push(action);
+            }
+        }
+    }
+    openers
 }
 
 struct Presented<'a> {
@@ -89,6 +117,34 @@ fn row_identity(entry: &HistoryEntry, occurrences: &mut HashMap<String, usize>) 
 }
 
 impl Rows {
+    fn resolved<'a>(
+        &'a self,
+        row: Row,
+        saved: &'a [Action],
+        commands: &'a [Action],
+    ) -> Option<&'a Action> {
+        let entry = self.entry(row);
+        if matches!(row, Row::Pin(_))
+            && history_search::is_window_operation_id(&entry.action.action)
+        {
+            return None;
+        }
+        saved
+            .iter()
+            .rev()
+            .find(|action| action.action == entry.action.action)
+            .or_else(|| {
+                commands.iter().find(|action| {
+                    action.action == entry.action.action && action.args == entry.action.args
+                })
+            })
+            .or_else(|| {
+                self.stock_openers.iter().find(|action| {
+                    action.action == entry.action.action && action.args == entry.action.args
+                })
+            })
+    }
+
     fn visible<'a>(
         &'a self,
         config: &CommandHistoryConfig,
@@ -121,21 +177,7 @@ impl Rows {
                 // Resolve presentation independently of replay permission. Like the
                 // stock lookup, prefer the last saved ID, then the first exact
                 // command. The receipt still uses the original history payload.
-                let resolved = if matches!(row, Row::Pin(_))
-                    && history_search::is_window_operation_id(&entry.action.action)
-                {
-                    None
-                } else {
-                    saved
-                        .iter()
-                        .rev()
-                        .find(|action| action.action == entry.action.action)
-                        .or_else(|| {
-                            commands.iter().find(|action| {
-                                action.action == entry.action.action && action.args == entry.action.args
-                            })
-                        })
-                };
+                let resolved = self.resolved(row, saved, commands);
                 let action = resolved.unwrap_or(&entry.action);
                 (filter.is_empty()
                     || entry.query_lc.contains(&filter)
@@ -155,6 +197,55 @@ impl Rows {
             Row::Pin(i) => &self.pins[i],
             Row::Ordinary(i) => &self.history[i],
         }
+    }
+
+    // A history pin must still resolve. The recorded and resolved actions must
+    // both describe the same payload-free opener before it can be dispatched.
+    fn dialog(
+        &self,
+        row: Row,
+        saved: &[Action],
+        commands: &[Action],
+    ) -> Option<(Route, Action)> {
+        let entry = self.entry(row);
+        let resolved = match self.resolved(row, saved, commands) {
+            Some(action) => action,
+            None if matches!(row, Row::Ordinary(_)) => &entry.action,
+            None => return None,
+        };
+        if entry.action.action != resolved.action || entry.action.args != resolved.args {
+            return None;
+        }
+        let route = Route::classify(resolved)?;
+        (Route::classify(&entry.action) == Some(route)).then(|| (route, resolved.clone()))
+    }
+
+    // Both stores can affect an ordinary row's position in the card.
+    fn checked_dialog_snapshot(
+        &self,
+        row: Row,
+        pins_path: &str,
+        history_path: &std::path::Path,
+        current: impl Fn() -> bool,
+    ) -> bool {
+        let pins_current = || {
+            history_search::read_pins(pins_path)
+                .is_ok_and(|pins| pins == *self.pins)
+        };
+        if !current() || !pins_current() {
+            return false;
+        }
+        if let Row::Ordinary(index) = row {
+            let Some(entry) = self.history.get(index) else { return false; };
+            if !history::checked_history_snapshot_matches(
+                history_path, &self.history, index, entry, &current,
+            )
+            .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        current() && pins_current()
     }
 
     fn receipt(
@@ -227,7 +318,100 @@ impl Target {
     }
 }
 
+#[derive(Clone)]
+struct DialogTarget {
+    target: Target,
+    rows: Arc<Rows>,
+    row: Row,
+    route: Route,
+    action: Action,
+}
+
+impl DialogTarget {
+    fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        self.target.current(root, window, cx)
+            && self.issued_current(root)
+    }
+
+    // Query publication can hide the card. Its source and row must still be
+    // current even after the launcher query changes.
+    fn issued_current(&self, root: &RootWindow) -> bool {
+        Arc::ptr_eq(&self.target.origin.source, &root.dashboard_source)
+            && self.target.origin.layout_current()
+            && root.search_catalog.canonical_revision == self.target.catalog
+            && self.target.history.as_ref().is_none_or(|expected| {
+                history::with_history(|rows| rows == expected.as_ref()).unwrap_or(false)
+            })
+            && !root.external_launch.operation_pending()
+            && self.route.enabled(root)
+            && root.dashboard_ui.command_history.pins.as_deref() == Some(self.rows.pins.as_ref())
+            && self.rows.stock_openers == stock_history_openers(root)
+            && self.rows.dialog(
+                self.row, &root.search_catalog.canonical_saved, &root.search_catalog.commands,
+            ).is_some_and(|(route, action)| route == self.route && action == self.action)
+    }
+}
+
+#[derive(Clone)]
+enum Replay {
+    Saved(Arc<history_search::Receipt>),
+    Dialog(Route, Action),
+}
+
 impl RootWindow {
+    fn open_history_dialog(
+        &mut self,
+        dialog: DialogTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || window.has_active_prompt() || !dialog.current(self, window, cx) {
+            return;
+        }
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let host = window.window_handle();
+        let request = Request::begin(self, cx);
+        let focused = Arc::new(AtomicBool::new(true));
+        let live = focused.clone();
+        let subscription = cx.on_blur(&focus, window, move |_, _, _| live.store(false, Ordering::Release));
+        let rows = dialog.rows.clone();
+        let row = dialog.row;
+        let origin = dialog.target.origin.clone();
+        let work = cx.background_executor().spawn(async move {
+            rows.checked_dialog_snapshot(
+                row, HISTORY_PINS_FILE, std::path::Path::new(history::HISTORY_FILE),
+                || origin.layout_current(),
+            )
+        });
+        cx.spawn(async move |root, cx| {
+            let _subscription = subscription;
+            let verified = work.await;
+            let Some(root) = root.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &root, cx, |root, window, cx| {
+                let _permit = permit;
+                if !focused.load(Ordering::Acquire) || !focus.is_focused(window)
+                    || window.has_active_dialog(cx) || !dialog.current(root, window, cx)
+                { return; }
+                let Some(query) = request.current_query(root, window, cx) else { return; };
+                if !verified {
+                    root.launcher_search_error = Some("Could not verify history. Choose the current row again.".into());
+                    cx.notify();
+                    return;
+                }
+                let entry = dialog.rows.entry(dialog.row);
+                if let Some(recorded) = dialog.route.search_label(&entry.action).map(|_| entry.query.as_str())
+                    .filter(|recorded| *recorded != query)
+                {
+                    if !root.publish_dashboard_dialog_label(query, recorded, dialog.target.origin.revision, window, cx)
+                        || !dialog.issued_current(root)
+                    { return; }
+                }
+                dialog.route.dispatch(root, window, cx);
+            });
+        }).detach();
+    }
+
     pub(super) fn refresh_dashboard_history_pins(
         &mut self,
         enabled: bool,
@@ -422,9 +606,11 @@ impl RootWindow {
                 card = card.child(Label::new("History unavailable."));
             }
         }
+        let writing = state.writing;
         let rows = Arc::new(Rows {
             pins,
             history: target.history.clone().unwrap_or_default(),
+            stock_openers: stock_history_openers(self),
         });
         let visible = rows.visible(
             config,
@@ -435,7 +621,6 @@ impl RootWindow {
         if visible.is_empty() {
             card = card.child(Label::new("No history entries."));
         }
-        let writing = state.writing;
         let mut occurrences = HashMap::new();
         for (
             index,
@@ -449,19 +634,25 @@ impl RootWindow {
             let entry = rows.entry(row);
             let identity = row_identity(entry, &mut occurrences);
             let pinned = matches!(row, Row::Pin(_));
-            let receipt = rows
-                .receipt(
+            let replay = if missing {
+                None
+            } else if let Some((route, action)) = rows.dialog(
+                row, &self.search_catalog.canonical_saved, &self.search_catalog.commands,
+            ) {
+                route.enabled(self).then_some(Replay::Dialog(route, action))
+            } else {
+                rows.receipt(
                     row,
                     self.search_catalog.canonical_saved.clone(),
                     target.catalog,
                     &self.search_catalog.verified_folders,
-                )
-                .map(Arc::new);
+                ).map(|receipt| Replay::Saved(Arc::new(receipt)))
+            };
             let mut button = |label: String,
                               role: &'static str,
                               name: &'static str,
                               order: usize,
-                              run: Option<Arc<history_search::Receipt>>,
+                              run: Option<Replay>,
                               disabled: bool| {
                 let local = format!("{identity}/{role}");
                 let click = target.clone();
@@ -481,17 +672,20 @@ impl RootWindow {
                         {
                             return;
                         }
-                        if let Some(receipt) = &run {
-                            if !root.external_launch.operation_pending() {
-                                root.replay_dashboard_history(
-                                    click.origin.clone(),
-                                    receipt.clone(),
-                                    window,
-                                    cx,
-                                );
+                        match &run {
+                            Some(Replay::Saved(receipt)) if !root.external_launch.operation_pending() => {
+                                root.replay_dashboard_history(click.origin.clone(), receipt.clone(), window, cx);
                             }
-                        } else {
-                            root.change_history_pin(click.origin.clone(), rows.clone(), row, cx);
+                            Some(Replay::Dialog(route, action)) => {
+                                let mut target = click.clone();
+                                if matches!(row, Row::Pin(_)) { target.history = None; }
+                                let dialog = DialogTarget {
+                                    target, rows: rows.clone(), row, route: *route, action: action.clone(),
+                                };
+                                root.open_history_dialog(dialog, window, cx);
+                            }
+                            None => root.change_history_pin(click.origin.clone(), rows.clone(), row, cx),
+                            _ => {}
                         }
                     }));
                 if !disabled && let Some(draft) = jump.clone() {
@@ -531,7 +725,7 @@ impl RootWindow {
                     .child(
                         div()
                             .text_color(warning)
-                            .child(format!("{} (missing)", action.label)),
+                            .child(Label::new(format!("{} (missing)", action.label)).text_color(warning)),
                     )
                     .child(button(
                         "Unpin".into(),
@@ -542,13 +736,13 @@ impl RootWindow {
                         writing,
                     ));
             } else {
-                let disabled = receipt.is_none() || self.external_launch.operation_pending();
+                let disabled = replay.is_none() || self.external_launch.operation_pending();
                 line = line.child(button(
                     action.label.clone(),
                     "run",
                     "Run history action",
                     index * 2 + 2,
-                    receipt,
+                    replay,
                     disabled,
                 ));
             }
@@ -592,6 +786,108 @@ mod tests {
     }
 
     #[test]
+    fn stock_openers_resolve_pins_after_cached_commands_without_admitting_effects() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::{data::DataPlugin, multi_manager::MultiManagerPlugin};
+
+        let data = DataPlugin.commands();
+        let manager = MultiManagerPlugin.commands();
+        let stock_openers: Vec<_> = [("data", data), ("MultiManager", manager)]
+            .into_iter()
+            .flat_map(|(provider, actions)| {
+                actions.into_iter().filter(move |action| super::stock_history_opener(provider, action))
+            })
+            .collect();
+        assert_eq!(
+            stock_openers.iter().map(|action| action.action.as_str()).collect::<Vec<_>>(),
+            ["data:dialog", "data:health", "mm:open"]
+        );
+        let mut health = entry("data health", None, 1);
+        health.action.action = "data:health".into();
+        health.action.label = "Recent Health".into();
+        let mut mm = entry("mm", None, 2);
+        mm.action.action = "mm:open".into();
+        mm.action.label = "Recent Manager".into();
+        let mut timer = entry("timer", None, 3);
+        timer.action.action = "timer:dialog:timer".into();
+        let rows = Rows {
+            stock_openers,
+            pins: Arc::new(VecDeque::from([health.clone(), mm.clone(), timer])),
+            history: Arc::new(VecDeque::from([health, mm])),
+        };
+        assert_eq!(rows.resolved(Row::Pin(0), &[], &[]).unwrap().label, "data health");
+        assert_eq!(rows.resolved(Row::Pin(1), &[], &[]).unwrap().label, "mm");
+        assert!(rows.dialog(Row::Pin(0), &[], &[]).is_some());
+        assert!(rows.dialog(Row::Pin(1), &[], &[]).is_some());
+        assert!(rows.resolved(Row::Pin(2), &[], &[]).is_none());
+        let cached = Action { label: "Cached health".into(), ..rows.stock_openers[1].clone() };
+        let saved = Action { label: "Saved health".into(), ..cached.clone() };
+        assert_eq!(rows.resolved(Row::Pin(0), &[], std::slice::from_ref(&cached)), Some(&cached));
+        assert_eq!(rows.resolved(Row::Pin(0), std::slice::from_ref(&saved), std::slice::from_ref(&cached)), Some(&saved));
+        let mut payload = cached.clone();
+        payload.args = Some("payload".into());
+        assert!(!super::stock_history_opener("data", &payload));
+        assert!(!super::stock_history_opener("MultiManager", &cached));
+    }
+
+    #[test]
+    fn dialog_replay_requires_a_live_pin_or_exact_payload_free_ordinary_action() {
+        let mut data = entry("data health", None, 12);
+        data.action.action = "data:health".into();
+        let mut timer = entry("timer", None, 11);
+        timer.action.action = "timer:dialog:timer".into();
+        let rows = Rows {
+            stock_openers: Vec::new(),
+            pins: Arc::new(VecDeque::from([data.clone(), timer.clone()])),
+            history: Arc::new(VecDeque::from([data.clone(), timer.clone()])),
+        };
+        let resolved = Action { label: "data health".into(), ..data.action.clone() };
+        let commands = [resolved.clone()];
+        assert!(rows.dialog(Row::Pin(0), &[], &commands).is_some());
+        assert!(rows.dialog(Row::Pin(1), &[], &commands).is_none());
+        assert!(rows.dialog(Row::Ordinary(1), &[], &commands).is_some());
+        assert_eq!(rows.dialog(Row::Pin(0), &[], &commands).unwrap().1, resolved);
+
+        let mut unsafe_action = data.clone();
+        unsafe_action.action.args = Some("payload".into());
+        let mut effect = data.clone();
+        effect.action.action = "timer:cancel:42".into();
+        let unsafe_rows = Rows {
+            stock_openers: Vec::new(),
+            pins: Arc::default(),
+            history: Arc::new(VecDeque::from([unsafe_action, effect])),
+        };
+        assert!(unsafe_rows.dialog(Row::Ordinary(0), &[], &[]).is_none());
+        assert!(unsafe_rows.dialog(Row::Ordinary(1), &[], &[]).is_none());
+    }
+
+    #[test]
+    fn dialog_replay_checks_both_durable_stores_for_ordinary_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins_path = dir.path().join(HISTORY_PINS_FILE);
+        let history_path = dir.path().join(history::HISTORY_FILE);
+        let pinned = entry("Pinned query", None, 3);
+        let ordinary = entry("Ordinary query", None, 4);
+        let rows = Rows {
+            stock_openers: Vec::new(),
+            pins: Arc::new(VecDeque::from([pinned.clone()])),
+            history: Arc::new(VecDeque::from([ordinary.clone()])),
+        };
+        history::save_pins(pins_path.to_str().unwrap(), &[HistoryPin::from_history(&pinned)]).unwrap();
+        std::fs::write(&history_path, serde_json::to_vec(rows.history.as_ref()).unwrap()).unwrap();
+        let check = |row| rows.checked_dialog_snapshot(row, pins_path.to_str().unwrap(), &history_path, || true);
+        assert!(check(Row::Pin(0)) && check(Row::Ordinary(0)));
+        assert!(!rows.checked_dialog_snapshot(Row::Ordinary(0), pins_path.to_str().unwrap(), &history_path, || false));
+        std::fs::write(&history_path, b"[]").unwrap();
+        assert!(check(Row::Pin(0)));
+        assert!(!check(Row::Ordinary(0)));
+        std::fs::write(&history_path, serde_json::to_vec(rows.history.as_ref()).unwrap()).unwrap();
+        let changed_pin = HistoryPin { query: "Changed query".into(), ..HistoryPin::from_history(&pinned) };
+        history::save_pins(pins_path.to_str().unwrap(), &[changed_pin]).unwrap();
+        assert!(!check(Row::Pin(0)) && !check(Row::Ordinary(0)));
+    }
+
+    #[test]
     fn window_pin_dashboard_keeps_metadata_missing_despite_catalog_collisions() {
         for id in ["window:close:42", "window:switch:42"] {
             let mut original = entry("win Editor", Some("fixture"), 7);
@@ -602,6 +898,7 @@ mod tests {
                 ..original.action.clone()
             };
             let rows = Rows {
+                stock_openers: Vec::new(),
                 pins: Arc::new(VecDeque::from([original.clone()])),
                 history: Arc::default(),
             };
@@ -635,6 +932,7 @@ mod tests {
         assert_eq!(config.count, 2);
         let duplicate = entry("Rare Query", Some(""), 7);
         let rows = Rows {
+            stock_openers: Vec::new(),
             pins: Arc::new(VecDeque::from([
                 entry("old", None, 1),
                 entry("new", None, 3),
@@ -687,6 +985,7 @@ mod tests {
         let original = entry("Pinned", None, 7);
         let ordinary = entry("Ordinary", Some(""), 6);
         let rows = Rows {
+            stock_openers: Vec::new(),
             pins: Arc::new(VecDeque::from([original.clone()])),
             history: Arc::new(VecDeque::from([ordinary.clone()])),
         };
@@ -752,6 +1051,7 @@ mod tests {
         let mut state = UiState::default();
         state.publish(Ok(VecDeque::from([pin.clone(), other.clone()])));
         let rows = Rows {
+            stock_openers: Vec::new(),
             pins: state.pins.clone().unwrap(),
             history: Arc::default(),
         };
@@ -800,6 +1100,7 @@ mod tests {
         assert!(state.error.is_none());
         assert!(!receipt.pins_current(state.pins.as_ref().unwrap()));
         let mixed = Rows {
+            stock_openers: Vec::new(),
             pins: Arc::default(),
             history: rows.pins.clone(),
         };
@@ -816,6 +1117,7 @@ mod tests {
         let history_path = dir.path().join(history::HISTORY_FILE);
         let original = entry("Original query", Some(""), 12);
         let rows = Rows {
+            stock_openers: Vec::new(),
             pins: Arc::default(),
             history: Arc::new(VecDeque::from([original.clone()])),
         };
@@ -843,6 +1145,7 @@ mod tests {
         )
         .unwrap();
         let rows = Rows {
+            stock_openers: Vec::new(),
             pins: Arc::new(history_search::read_pins(path).unwrap()),
             ..rows
         };
@@ -861,6 +1164,7 @@ mod tests {
                 .is_err()
         );
         let rows = Rows {
+            stock_openers: Vec::new(),
             pins: Arc::new(history_search::read_pins(path).unwrap()),
             ..rows
         };
