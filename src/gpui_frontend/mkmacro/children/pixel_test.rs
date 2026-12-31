@@ -71,12 +71,15 @@ impl Pane {
 
     fn start_pixel_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.interactive(cx) || !self.in_host(window) { return; }
+        self.visual_test_feedback = None;
+        self.region_capture_error = None;
+        cx.notify();
         let Some(editor) = self.editor.as_ref() else { return; };
         let action = match test_action(editor, cx) {
             Ok(action) => action,
             Err(error) => { self.region_capture_error = Some(error); cx.notify(); return; }
         };
-        let basis = EditorDraftReceipt::capture(editor, &editor.fields, cx);
+        let Some(basis) = super::image_test::VisualFeedbackReceipt::capture(editor, None, cx) else { return; };
         let Some(manager) = self.manager.upgrade() else { return; };
         let Some(macro_id) = manager.read(cx).selected else { return; };
         let Some(root) = self.root.upgrade() else { return; };
@@ -96,7 +99,6 @@ impl Pane {
         let host = self.host;
         let token = Arc::new(());
         self.image_picker = Some(token.clone());
-        self.region_capture_error = None;
         let worker_mount = mount.clone();
         let worker_admission = admission.clone();
         let task = cx.background_executor().spawn(async move {
@@ -118,11 +120,10 @@ impl Pane {
                     || !pane.interactive(cx)
                     || pane.root.upgrade().is_none_or(|root| root.read(cx).ocr_session.is_some())
                     || !pane.manager.upgrade().is_some_and(|manager| manager.read(cx).selected == Some(macro_id))
-                    || !pane.editor.as_ref().is_some_and(|editor| basis.matches(editor, &editor.fields, cx)
-                        && editor.fields.iter().all(|field| !field.read(cx).has_active_composition()))
+                    || !basis.matches(pane, cx)
                 { cx.notify(); return; }
                 if let Some(result) = result {
-                    pane.region_capture_error = Some(result.unwrap_or_else(|error| error));
+                    pane.set_visual_test_feedback(basis, result.unwrap_or_else(|error| error), cx);
                 }
                 cx.notify();
             });

@@ -1140,6 +1140,10 @@ impl Pane {
         let test_target = VisualTarget::capture(self, route, fields, VisualPickerKind::Region, revision, cx);
         if !draft.is_pixel() {
             panel = panel.child(self.nested_visual_test_control(test_target.clone(), draft.is_image(), cx));
+            if let Some(message) = self.visual_test_feedback_message(Some(&test_target), cx) {
+                panel = panel.child(Label::new(message.to_owned())
+                    .id(("condition-visual-test-feedback", route.node)).text_sm().whitespace_normal());
+            }
             if matches!(fields[4].read(cx).value().as_str(), "Desktop" | "Monitor") {
                 panel = panel.child(self.condition_monitor_preview_control(test_target.clone(), enabled, cx));
             } else {

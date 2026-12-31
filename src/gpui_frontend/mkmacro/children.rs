@@ -280,6 +280,7 @@ pub(in crate::gpui_frontend) struct Pane {
     position_picker: Option<position_picker::PositionPicker>,
     region_pick: Option<region::RegionPick>,
     region_capture_error: Option<String>,
+    visual_test_feedback: Option<image_test::VisualTestFeedback>,
     visual_monitors: Option<Vec<multi_launcher::mkmacro::MonitorDescriptor>>,
     visual_monitor_generation: Rc<()>,
     ocr_languages: Option<Result<Vec<multi_launcher::mkmacro::OcrLanguageInfo>, String>>,
@@ -438,6 +439,7 @@ impl Pane {
             position_picker: None,
             region_pick: None,
             region_capture_error: None,
+            visual_test_feedback: None,
             visual_monitors: None,
             visual_monitor_generation: Rc::new(()),
             ocr_languages: None,
@@ -1192,6 +1194,7 @@ impl Pane {
         let popup = self.popout.then_some(self.host);
         self.region_pick = None;
         self.region_capture_error = None;
+        self.visual_test_feedback = None;
         self.position_picker = None;
         self.position_capture_error = None;
         self.owner.retire();
@@ -2225,6 +2228,9 @@ impl Pane {
         if let Some(message) = &self.region_capture_error {
             form = form.child(Label::new(message.clone()).id("pixel-test-result"));
         }
+        if let Some(message) = self.visual_test_feedback_message(None, cx) {
+            form = form.child(Label::new(message.to_owned()).id("pixel-visual-test-feedback"));
+        }
         form.into_any_element()
     }
 
@@ -2507,6 +2513,7 @@ impl Pane {
                             editor.fields[start + index].update(cx, |field, cx| field.set_value(value, window, cx));
                         }
                         pane.position_capture_error = None;
+                        pane.visual_test_feedback = None;
                         editor.error = None;
                         if choice == ClickTarget::Image {
                             pane.refresh_image_preview(cx);
@@ -2971,6 +2978,9 @@ impl Pane {
                     .child(field(18, "X variable (optional)"))
                     .child(field(19, "Y variable (optional)"));
                 form = form.child(self.pixel_test_control(cx));
+                if let Some(message) = self.visual_test_feedback_message(None, cx) {
+                    form = form.child(Label::new(message.to_owned()).id("pixel-find-test-feedback"));
+                }
             }
             action_draft::Payload::Ocr { kind, .. } => {
                 if *kind != action_draft::Kind::OcrRead {
@@ -3017,6 +3027,9 @@ impl Pane {
                     form = form.child(choice(16, "When not found", &["Continue", "Fail"], cx));
                 }
                 form = form.child(self.image_test_control(cx));
+                if let Some(message) = self.visual_test_feedback_message(None, cx) {
+                    form = form.child(Label::new(message.to_owned()).id("image-visual-test-feedback"));
+                }
                 if *kind == action_draft::Kind::ImageFind {
                     form = form.child(self.image_auto_populate_control(cx))
                         .child(field(17, "Found variable (optional)"))
@@ -4066,6 +4079,7 @@ impl Render for Pane {
             self.key_capture = None;
             self.region_pick = None;
             self.region_capture_error = None;
+            self.visual_test_feedback = None;
             self.position_picker = None;
             self.position_capture_error = None;
         }

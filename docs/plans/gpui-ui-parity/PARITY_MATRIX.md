@@ -8,14 +8,14 @@ The [canonical model](../../../src/mkmacro/model.rs) contains 58 action variants
 
 Each row tracks availability (A), editor opening (E), controls and stock behavior (C), action management (M), persistence and readback (P), native execution and observable result (X), failure and cancellation (F), and crash resistance (S). PASS requires exercised and verified behavior for the whole stated dimension. FAIL records observed incorrect behavior or a reported crash with its provenance. BLOCKED requires a documented prerequisite. UNVERIFIED includes source mapping and partial evidence. N/A requires a reason. The matrix retains the existing criterion and acceptance states. The [Windows sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) establishes picker selection and editor opening only where exercised. PASS on A includes the observed context-disabled boundary rows. PASS on E means the editor opened and Cancel returned to the catalog, with exceptions below. P on the image rows covers the saved configurations reopened in the replay. Other dimensions retain their broader scope.
 
-[mk76](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified bounded native Find Image hit and miss, previous results, pixel search, point test, combined image and pixel branching, and Unset including both subset commands. Find Image and Check Pixel retained stale test text after target changes. Wider visual and recovery coverage remains open.
+[mk76](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified bounded native Find Image hit and miss, previous results, pixel search, point test, combined image and pixel branching, and Unset including both subset commands. The [mk78 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified corrected stale test feedback on Find Image, Check Pixel, nested ImageSearch and OCR, plus Find Image inside Repeat and If. Mouse actions, Click Image, Click Text and Capture Screenshot have X FAIL from source-confirmed exclusion from checked GPUI playback. No unguarded input or file output was attempted. The [mk77 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) verified OCR Read, Find and both If outcomes on the disposable witness. Wider visual and recovery coverage remains open.
 
 ### Actions
 
 | Canonical variant | Stock catalog | GPUI picker or route | A | E | C | M | P | X | F | S |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `CallMacro` | Call Macro | Call Macro | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `Return` | Return | Return | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `KeyDown` | Key Down | Key Down | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `KeyUp` | Key Up | Key Up | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `KeyPress` | Key Press | Key Press | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
@@ -23,13 +23,13 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `Text` | Text | Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `Notify` | Notify | Notify | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `PlaySound` | Play Sound | Play Sound | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseMove` | Mouse Move | Mouse Move | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseDrag` | Mouse Drag | Mouse Drag | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseClick` | Mouse Click | Mouse Click | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ClickWithinRegion` | Click Within Region | Click Within Region | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseDown` | Mouse Down | Mouse Down | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseUp` | Mouse Up | Mouse Up | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `MouseScroll` | Mouse Scroll | Mouse Scroll | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `MouseMove` | Mouse Move | Mouse Move | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `MouseDrag` | Mouse Drag | Mouse Drag | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `MouseClick` | Mouse Click | Mouse Click | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `ClickWithinRegion` | Click Within Region | Click Within Region | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `MouseDown` | Mouse Down | Mouse Down | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `MouseUp` | Mouse Up | Mouse Up | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `MouseScroll` | Mouse Scroll | Mouse Scroll | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
 | `Delay` | Delay | Delay | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
 | `Process` | Run Program | Run Program | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `LauncherCommand` | Launcher Command | Launcher Command | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
@@ -41,30 +41,30 @@ Each row tracks availability (A), editor opening (E), controls and stock behavio
 | `WindowMoveResize` | Move / Resize Window | Move / Resize Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `WindowState` | Minimize Window / Maximize Window / Restore Window | Minimize Window / Maximize Window / Restore Window | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
 | `VirtualDesktop` | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | Create Virtual Desktop / Switch Virtual Desktop Left / Switch Virtual Desktop Right / Close Current Virtual Desktop / Go To Virtual Desktop | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WaitUntil` | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `WaitUntil` | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | Wait Until / Wait for Image / Wait for Image to Disappear / Wait for Text / Wait for Text to Disappear | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `SetVariable` | Set Variable | Set Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `UnsetVariable` | Unset Variable | Unset Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `ReadClipboardText` | Read Clipboard Text | Read Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `WriteClipboardText` | Write Clipboard Text | Write Clipboard Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `PromptInput` | Prompt for Input | Prompt for Input | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | PASS | UNVERIFIED |
-| `If` | If | If | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Else` | Else | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `EndIf` | End If | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `RepeatStart` | Repeat | Repeat | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `RepeatEnd` | End Repeat | Paired Repeat boundary | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WhileStart` | While | While | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `WhileEnd` | End While | Paired While boundary | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Break` | Break | Break | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `Continue` | Continue | Continue | PASS | N/A | N/A | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `ImageFind` | Find Image | Find Image | PASS | PASS | FAIL | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `ImageClick` | Click Image | Click Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `OcrReadText` | Read Text Into Variable | Read Text Into Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `If` | If | If | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `Else` | Else | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `EndIf` | End If | Paired If boundary | PASS | N/A | N/A | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `RepeatStart` | Repeat | Repeat | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `RepeatEnd` | End Repeat | Paired Repeat boundary | PASS | N/A | N/A | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `WhileStart` | While | While | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `WhileEnd` | End While | Paired While boundary | PASS | N/A | N/A | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `Break` | Break | Break | PASS | N/A | N/A | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `Continue` | Continue | Continue | PASS | N/A | N/A | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `ImageFind` | Find Image | Find Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `ImageClick` | Click Image | Click Image | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `OcrFindText` | Find Text | Find Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `OcrClickText` | Click Text | Click Text | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
+| `OcrReadText` | Read Text Into Variable | Read Text Into Variable | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `FindPixel` | Find Pixel Color | Find Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `CaptureScreenshot` | Capture Screenshot | Capture Screenshot | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `CaptureScreenshot` | Capture Screenshot | Capture Screenshot | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | FAIL | UNVERIFIED | UNVERIFIED |
 | `WaitForVisualChange` | Wait for Visual Change | Wait for Visual Change | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
-| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | FAIL | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
+| `PixelCheck` | Check Pixel Color | Check Pixel Color | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `UiInvoke` | Invoke UI Element | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `UiSetValue` | Set UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
 | `UiReadValue` | Read UI Value | Hidden in stock; no GPUI picker kind | N/A | BLOCKED | BLOCKED | UNVERIFIED | PASS | BLOCKED | UNVERIFIED | UNVERIFIED |
@@ -121,6 +121,8 @@ The [mk66 replay](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) chec
 
 M remains UNVERIFIED for full action management. The mk55–56 and mk66 results cover the stated variants and operations, while mk63 covers structural rows and boundaries. General row type conversion and ordinary document Undo/Redo are N/A. The stock step table has no such operations. Key Press and Hotkey conversions, condition type changes, recording insertion and recording review Undo/Redo are separate supported cases. The mk71 replay passed both key conversions, chord refusal on Down and Up and raw key save/readback. Manual Shift-range selection and untested combinations remain open. The seven hidden UI Automation variants have annotation-only management and transfer evidence in mk62/62b. Their target editing and dispatch remain unavailable. The [mk66–68 sweep](VALIDATION_LOG.md#b04-mkmacro-action-and-condition-sweep) added nested management for ten action variants and all seven legacy annotation rows. Explicit whole-editor text clipboard runs passed fake backend tests within 443/443 selected checks. CEC35EA5 verified Debug redaction, Stop before Write, missing-source failure and recovery. Successful OS reads and writes remain BLOCKED pending an isolated clipboard.
 
+X on the local logic rows covers the observed combined and focused runs. Mk46/58 and mk65 showed Set/Unset, both If branches and their boundaries, Repeat iterations, While exit, Break and Continue skipping sentinels, Return skipping the next step, and Wait Until success and timeout. Mk69 independently exercised Variable, ALL, ANY and NOT with true and false outcomes. Mk72 checked WindowExists and WindowActive against the owned fixture and foreground state, and PreviousImageResult with and without the Found expectation. Mk76 checked bounded image and pixel results on the owned witness. These passes cover the recorded fixtures and outcomes. Mk77 verified bounded English OCR on the same fixture type. Delay timing remains open because the observed 2400 ms runs included UI observation and no paired egui timing is available.
+
 ### Conditions
 
 Conditions are selected within If, While or Wait Until rather than added as independent actions. For M, validate nested condition editing and movement where supported. For X, validate evaluation and the resulting branch or wait behavior in a disposable macro. ALL, ANY and NOT require nested children. Check image and OCR resources, pixel coordinates and window matchers under failure and cancellation.
@@ -131,7 +133,7 @@ Conditions are selected within If, While or Wait Until rather than added as inde
 | `WindowExists` | Window exists | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `WindowActive` | Window active | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `ImageSearch` | Search image now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
-| `OcrTextSearch` | Search text now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | UNVERIFIED | UNVERIFIED | UNVERIFIED |
+| `OcrTextSearch` | Search text now | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `PreviousImageResult` | Previous image result | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `PixelResult` | Pixel matches | PASS | PASS | UNVERIFIED | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |
 | `All` | ALL | PASS | PASS | PASS | UNVERIFIED | PASS | PASS | UNVERIFIED | UNVERIFIED |

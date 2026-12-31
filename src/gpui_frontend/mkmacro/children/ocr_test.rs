@@ -19,6 +19,12 @@ struct TestSpec {
     search: Option<MkOcrSearchSpec>,
 }
 
+impl TestSpec {
+    fn matches_current(&self, current: Option<Self>) -> bool {
+        current.as_ref() == Some(self)
+    }
+}
+
 fn test_spec(action: &MkAction) -> Option<TestSpec> {
     match action {
         MkAction::OcrFindText(p) => Some(TestSpec {
@@ -71,6 +77,17 @@ fn ocr_condition_spec(search: multi_launcher::mkmacro::MkOcrSearchCondition) -> 
         search: Some(search.search) }
 }
 
+fn test_basis_current(basis: &VisualTestBasis, spec: &TestSpec, pane: &Pane, cx: &App) -> bool {
+    if !basis.matches(pane, cx) {
+        return false;
+    }
+    let current = match basis {
+        VisualTestBasis::Action(_) => pane.editor.as_ref().and_then(|editor| editor_spec(editor, cx).ok()),
+        VisualTestBasis::Condition(target) => condition_spec(target, pane, cx).ok(),
+    };
+    spec.matches_current(current)
+}
+
 #[derive(Debug)]
 struct TestResult {
     recognized: OcrRegionDocument,
@@ -114,10 +131,18 @@ pub(super) struct OcrTestPreview {
     identity: Rc<()>,
     macro_id: u64,
     basis: VisualTestBasis,
+    spec: TestSpec,
     result: Result<TestResult, String>,
     image: Option<Arc<RenderImage>>,
     text: Option<Entity<TextareaState>>,
     geometry_message: Option<String>,
+}
+
+impl OcrTestPreview {
+    fn current(&self, pane: &Pane, cx: &App) -> bool {
+        pane.manager.upgrade().is_some_and(|manager| manager.read(cx).selected == Some(self.macro_id))
+            && test_basis_current(&self.basis, &self.spec, pane, cx)
+    }
 }
 
 // Bounds are in virtual-desktop coordinates. Draw only the portions of each
@@ -263,7 +288,7 @@ impl Pane {
                 })));
         if let Some(preview) = self.ocr_test_preview.as_ref().filter(|preview| {
             matches!(&preview.basis, VisualTestBasis::Condition(issued) if issued.same_target(&target))
-                && preview.basis.matches(self, cx)
+                && test_basis_current(&preview.basis, &preview.spec, self, cx)
         }) {
             match &preview.result {
                 Err(error) => form = form.child(Label::new(error.clone()).whitespace_normal()),
@@ -309,17 +334,10 @@ impl Pane {
         }
         let Some(preview) = self.ocr_test_preview.as_ref().filter(|preview| {
             Rc::ptr_eq(&preview.identity, identity)
-                && preview.basis.matches(self, cx)
+                && preview.current(self, cx)
         }) else {
             return;
         };
-        if !self
-            .manager
-            .upgrade()
-            .is_some_and(|manager| manager.read(cx).selected == Some(preview.macro_id))
-        {
-            return;
-        }
         let Ok(result) = &preview.result else { return };
         let plan = multi_launcher::gui::mkmacro_dialog::visual_overlay::plan_ocr_debug_overlay(
             result.recognized.capture.rect(),
@@ -330,7 +348,6 @@ impl Pane {
                 .and_then(|search| search.selected.as_ref()),
         );
         let truncated = plan.truncated_rects;
-        let basis = preview.basis.clone();
         let identity = identity.clone();
         let Some(root) = self.root.upgrade() else {
             return;
@@ -388,19 +405,10 @@ impl Pane {
                                 .root
                                 .upgrade()
                                 .is_some_and(|root| root.read(cx).ocr_session.is_none())
-                            && pane.manager.upgrade().is_some_and(|manager| {
-                                manager.read(cx).selected
-                                    == Some(
-                                        pane.ocr_test_preview
-                                            .as_ref()
-                                            .map_or(0, |preview| preview.macro_id),
-                                    )
-                            })
                             && pane
                                 .ocr_test_preview
                                 .as_ref()
-                                .is_some_and(|preview| Rc::ptr_eq(&preview.identity, &identity))
-                            && basis.matches(pane, cx)
+                                .is_some_and(|preview| Rc::ptr_eq(&preview.identity, &identity) && preview.current(pane, cx))
                     });
                 if !current {
                     break;
@@ -460,7 +468,8 @@ impl Pane {
         if let Some(preview) = self
             .ocr_test_preview
             .as_ref()
-            .filter(|preview| matches!(preview.basis, VisualTestBasis::Action(_)) && preview.basis.matches(self, cx))
+            .filter(|preview| matches!(preview.basis, VisualTestBasis::Action(_))
+                && test_basis_current(&preview.basis, &preview.spec, self, cx))
         {
             match &preview.result {
                 Err(error) => form = form.child(Label::new(error.clone()).whitespace_normal()),
@@ -575,6 +584,7 @@ impl Pane {
         self.region_capture_error = None;
         let worker_mount = mount.clone();
         let worker_admission = admission.clone();
+        let worker_spec = spec.clone();
         let task = cx.background_executor().spawn(async move {
             let cancelled = || {
                 !worker_mount.is_current()
@@ -590,13 +600,13 @@ impl Pane {
                 Some(run_test(
                     &WindowsScreenCaptureBackend::bounded(),
                     &WindowsOcrBackend::new(),
-                    &spec,
+                    &worker_spec,
                     &cancelled,
                 ))
             }
             #[cfg(not(windows))]
             {
-                let _ = spec;
+                let _ = worker_spec;
                 Some(Err("OCR is available only on Windows.".into()))
             }
         });
@@ -627,7 +637,7 @@ impl Pane {
                         .manager
                         .upgrade()
                         .is_some_and(|manager| manager.read(cx).selected == Some(macro_id))
-                    || !basis.matches(pane, cx)
+                    || !test_basis_current(&basis, &spec, pane, cx)
                 {
                     return;
                 }
@@ -653,6 +663,7 @@ impl Pane {
                         identity: Rc::new(()),
                         macro_id,
                         basis,
+                        spec,
                         result,
                         image,
                         text,
@@ -808,6 +819,56 @@ mod tests {
             *ocr.languages.lock().unwrap(),
             vec![search.language.clone(); 2]
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn typed_search_changes_invalidate_action_and_condition_previews() {
+        use multi_launcher::mkmacro::MkOcrSearchCondition;
+        let search = MkOcrSearchSpec {
+            text: "ready".into(),
+            region: SearchRegion::Monitor { index: 2 },
+            language: MkOcrLanguage::LanguageTag("en-US".into()),
+            match_mode: MkOcrMatchMode::Contains,
+            case_sensitive: false,
+            occurrence: MkOcrOccurrence::First,
+        };
+        let action_spec = |search: &MkOcrSearchSpec| {
+            test_spec(&MkAction::OcrFindText(MkOcrFindPayload {
+                search: search.clone(),
+                ..Default::default()
+            }))
+            .unwrap()
+        };
+        let condition_spec = |search: &MkOcrSearchSpec| {
+            ocr_condition_spec(MkOcrSearchCondition { search: search.clone() })
+        };
+        let action = action_spec(&search);
+        let condition = condition_spec(&search);
+        assert!(action.matches_current(Some(action_spec(&search))));
+        assert!(condition.matches_current(Some(condition_spec(&search))));
+        assert!(!action.matches_current(None));
+
+        let changes = [
+            MkOcrSearchSpec { match_mode: MkOcrMatchMode::WholeWordPhrase, ..search.clone() },
+            MkOcrSearchSpec { case_sensitive: true, ..search.clone() },
+            MkOcrSearchSpec { occurrence: MkOcrOccurrence::Nth(2), ..search.clone() },
+            MkOcrSearchSpec { region: SearchRegion::Monitor { index: 3 }, ..search.clone() },
+            MkOcrSearchSpec { language: MkOcrLanguage::LanguageTag("fr-CA".into()), ..search.clone() },
+        ];
+        for changed in &changes {
+            assert_eq!(changed.text, search.text);
+            assert!(!action.matches_current(Some(action_spec(changed))));
+            assert!(!condition.matches_current(Some(condition_spec(changed))));
+        }
+
+        // A case change selects a different match and draws different geometry.
+        let capture = Capture::default();
+        let ocr = Ocr::default();
+        let insensitive = run_test(&capture, &ocr, &action, &|| false).unwrap();
+        let sensitive = run_test(&capture, &ocr, &action_spec(&changes[1]), &|| false).unwrap();
+        assert_eq!(insensitive.search.as_ref().unwrap().selected.as_ref().unwrap().bounds.x, -19);
+        assert_eq!(sensitive.search.as_ref().unwrap().selected.as_ref().unwrap().bounds.x, -12);
+        assert_ne!(insensitive.pixels, sensitive.pixels);
     }
 
     #[::core::prelude::v1::test]

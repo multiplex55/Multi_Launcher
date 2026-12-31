@@ -28,6 +28,106 @@ impl VisualTestBasis {
     }
 }
 
+fn visual_action_snapshot(editor: &Editor, cx: &App) -> Option<MkAction> {
+    if editor.fields.iter().any(|field| field.read(cx).has_active_composition()) {
+        return None;
+    }
+    let values: Vec<_> = editor.fields.iter().take(editor.payload_field_count)
+        .map(|field| field.read(cx).value()).collect();
+    editor.payload.compose(values.iter().map(|value| value.as_str()).collect::<Vec<_>>()).ok()
+}
+
+fn visual_action_matches(expected: &MkAction, current: Option<MkAction>) -> bool {
+    current.as_ref() == Some(expected)
+}
+
+/// A result belongs to both the visible fields and the typed action or leaf.
+/// Coordinate target kinds can change while their input strings stay equal.
+#[derive(Clone)]
+pub(super) struct VisualFeedbackReceipt {
+    basis: VisualTestBasis,
+    action: Option<MkAction>,
+}
+
+impl VisualFeedbackReceipt {
+    pub(super) fn capture(editor: &Editor, target: Option<condition::VisualTarget>, cx: &App) -> Option<Self> {
+        match target {
+            Some(target) => Some(Self { basis: VisualTestBasis::Condition(target), action: None }),
+            None => Some(Self {
+                basis: VisualTestBasis::Action(EditorDraftReceipt::capture(editor, &editor.fields, cx)),
+                action: Some(visual_action_snapshot(editor, cx)?),
+            }),
+        }
+    }
+
+    pub(super) fn matches(&self, pane: &Pane, cx: &App) -> bool {
+        self.basis.matches(pane, cx) && self.action.as_ref().is_none_or(|expected| {
+            visual_action_matches(expected, pane.editor.as_ref().and_then(|editor| visual_action_snapshot(editor, cx)))
+        })
+    }
+
+    fn matches_image(&self, pane: &Pane, cx: &App, image: &MkImageRef) -> bool {
+        self.matches(pane, cx) && self.basis.matches_image(pane, cx, image)
+    }
+
+    fn fields(&self, pane: &Pane, cx: &App) -> Option<Vec<Entity<InputState>>> {
+        if !self.matches(pane, cx) { return None; }
+        match &self.basis {
+            VisualTestBasis::Action(_) => Some(pane.editor.as_ref()?.fields.clone()),
+            VisualTestBasis::Condition(target) => Some(target.all_fields(pane, cx)?.to_vec()),
+        }
+    }
+
+    fn matches_target(&self, target: Option<&condition::VisualTarget>) -> bool {
+        match (&self.basis, target) {
+            (VisualTestBasis::Action(_), None) => true,
+            (VisualTestBasis::Condition(issued), Some(target)) => issued.same_target(target),
+            _ => false,
+        }
+    }
+}
+
+pub(super) struct VisualTestFeedback {
+    receipt: VisualFeedbackReceipt,
+    message: String,
+    identity: Rc<()>,
+    _observers: Vec<Subscription>,
+}
+
+impl Pane {
+    pub(super) fn set_visual_test_feedback(&mut self, receipt: VisualFeedbackReceipt, message: String, cx: &mut Context<Self>) {
+        let Some(fields) = receipt.fields(self, cx) else { return; };
+        let identity = Rc::new(());
+        let observers = fields.iter().map(|field| {
+            let identity = identity.clone();
+            cx.observe(field, move |_, _, cx| {
+                let pane = cx.weak_entity();
+                let identity = identity.clone();
+                // Input notifications can arrive while the input is updating.
+                cx.defer(move |app| {
+                    let _ = pane.update(app, |pane, cx| {
+                        let stale = pane.visual_test_feedback.as_ref().is_some_and(|feedback| {
+                            Rc::ptr_eq(&feedback.identity, &identity) && !feedback.receipt.matches(pane, cx)
+                        });
+                        if stale {
+                            pane.visual_test_feedback = None;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+        }).collect();
+        self.visual_test_feedback = Some(VisualTestFeedback { receipt, message, identity, _observers: observers });
+        cx.notify();
+    }
+
+    pub(super) fn visual_test_feedback_message(&self, target: Option<&condition::VisualTarget>, cx: &App) -> Option<&str> {
+        let feedback = self.visual_test_feedback.as_ref()?;
+        (feedback.receipt.matches_target(target) && feedback.receipt.matches(self, cx))
+            .then_some(feedback.message.as_str())
+    }
+}
+
 /// Match the managed library exactly, as in the stock image editor. A valid
 /// filename alone does not establish that an asset is available.
 pub(super) fn managed_image_is_available(image: &MkImageRef, assets: &[MkImageRef]) -> bool {
@@ -121,6 +221,10 @@ fn image_test_receipt_current(
     current_mount: &utility_mount::MountReceipt,
 ) -> bool {
     image_test_token_current(active, token) && mount.is_current() && mount.matches(current_mount)
+}
+
+fn image_test_generation_current(issued: &Rc<()>, current: &Rc<()>) -> bool {
+    Rc::ptr_eq(issued, current)
 }
 
 fn dispatch_image_test_preview(
@@ -282,6 +386,9 @@ impl Pane {
         {
             return;
         }
+        self.visual_test_feedback = None;
+        self.region_capture_error = None;
+        cx.notify();
         let Some(image) = managed_image_reference(self, target.as_ref(), cx) else { return; };
         let Some(editor) = self.editor.as_ref() else {
             return;
@@ -296,9 +403,7 @@ impl Pane {
             }
         };
         if payload.image != image { return; }
-        let basis = target.map_or_else(
-            || VisualTestBasis::Action(EditorDraftReceipt::capture(editor, &editor.fields, cx)),
-            VisualTestBasis::Condition);
+        let Some(basis) = VisualFeedbackReceipt::capture(editor, target, cx) else { return; };
         let Some(manager) = self.manager.upgrade() else {
             return;
         };
@@ -322,12 +427,12 @@ impl Pane {
         let visibility = root.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
         let mount = self.mount.clone();
+        let image_generation = self.image_preview_request.clone();
         let native = self.native_host;
         let popout = self.popout;
         let host = self.host;
         let token = Arc::new(());
         self.image_picker = Some(token.clone());
-        self.region_capture_error = None;
         let worker_mount = mount.clone();
         let worker_admission = admission.clone();
         let worker_visibility = visibility.clone();
@@ -384,6 +489,7 @@ impl Pane {
                 pane.image_picker = None;
                 cx.notify();
                 if !receipt_current
+                    || !image_test_generation_current(&image_generation, &pane.image_preview_request)
                     || !pane.in_host(window)
                     || pane.native_host != native
                     || admission.is_fenced()
@@ -411,7 +517,6 @@ impl Pane {
                                     root.ocr_session.is_some(),
                                     matched,
                                     |bounds| {
-                                        pane.region_capture_error = Some("Image found".into());
                                         let overlay = root
                                             .mkmacro_region_overlay
                                             .get_or_init(Default::default);
@@ -419,11 +524,14 @@ impl Pane {
                                     },
                                 );
                             }
+                            if preview.is_some() {
+                                pane.set_visual_test_feedback(basis.clone(), "Image found".into(), cx);
+                            }
                         }
                         ImageTestResult::NotFound => {
-                            pane.region_capture_error = Some("Image not found".into())
+                            pane.set_visual_test_feedback(basis.clone(), "Image not found".into(), cx)
                         }
-                        ImageTestResult::Error(error) => pane.region_capture_error = Some(error),
+                        ImageTestResult::Error(error) => pane.set_visual_test_feedback(basis.clone(), error, cx),
                     }
                 }
                 if preview.is_some() {
@@ -435,6 +543,7 @@ impl Pane {
                 loop {
                     let current = view.update(cx, |pane, cx| {
                         image_test_token_current(pane.image_picker.as_ref(), &token)
+                            && image_test_generation_current(&image_generation, &pane.image_preview_request)
                             && basis.matches_image(pane, cx, &image)
                     });
                     if operation.poll_selection().is_some()
@@ -466,11 +575,46 @@ impl Pane {
 mod tests {
     use super::{
         ImageTestResult, classify_image_test, dispatch_image_test_preview,
-        image_condition_payload, image_test_receipt_current, image_test_token_current,
-        managed_image_is_available, utility_mount,
+        image_condition_payload, image_test_generation_current, image_test_receipt_current,
+        image_test_token_current, managed_image_is_available, utility_mount, visual_action_matches,
     };
     use multi_launcher::mkmacro::{ImageSearchMatch, MkImageRef, MkPoint, ScreenRect};
     use std::sync::Arc;
+
+    #[::core::prelude::v1::test]
+    fn visual_feedback_rejects_changed_image_and_equal_text_with_a_different_target_kind() {
+        use super::super::super::action_draft::{self, ClickTarget, Payload};
+        use multi_launcher::mkmacro::{MkAction, MkCoordinateTarget, MkImageRef};
+
+        let MkAction::ImageFind(mut image) = action_draft::Kind::ImageFind.default_action() else { panic!() };
+        image.image = MkImageRef::new("hit.png").unwrap();
+        let draft = Payload::from_action(MkAction::ImageFind(image)).unwrap();
+        let mut fields = draft.values();
+        let compose = |fields: &[String]| draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).ok();
+        let expected = compose(&fields).unwrap();
+        assert!(visual_action_matches(&expected, compose(&fields)));
+        fields[10] = "miss.png".into();
+        assert!(!visual_action_matches(&expected, compose(&fields)));
+
+        let mut draft = Payload::from_action(MkAction::PixelCheck {
+            target: MkCoordinateTarget::Screen { point: MkPoint::default() },
+            color: "#123456".into(), tolerance: 0,
+        }).unwrap();
+        let mut fields = draft.values();
+        fields[action_draft::CLICK_PROCESS] = "hit.png".into();
+        let compose = |draft: &Payload| draft.compose(fields.iter().map(String::as_str).collect::<Vec<_>>()).ok();
+        let expected = compose(&draft).unwrap();
+        let Payload::PixelCheck(pixel) = &mut draft else { panic!() };
+        pixel.select_target(ClickTarget::Image);
+        assert!(!visual_action_matches(&expected, compose(&draft)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn image_test_rejects_replaced_library_generation() {
+        let issued = std::rc::Rc::new(());
+        assert!(image_test_generation_current(&issued, &issued.clone()));
+        assert!(!image_test_generation_current(&issued, &std::rc::Rc::new(())));
+    }
 
     #[::core::prelude::v1::test]
     fn condition_test_preserves_visual_settings_without_action_outputs() {

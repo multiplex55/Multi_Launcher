@@ -141,6 +141,8 @@ impl Pane {
     }
 
     pub(in crate::gpui_frontend::mkmacro::children) fn invalidate_image_previews(&mut self) {
+        // A managed PNG may have been replaced without changing its filename.
+        self.visual_test_feedback = None;
         self.image_preview.get_or_insert_with(ImageAssetPreview::default).entries.clear();
         self.image_preview_request = Rc::new(());
     }
