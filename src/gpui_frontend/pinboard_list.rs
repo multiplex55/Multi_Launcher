@@ -6,7 +6,7 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use pinboard_capture::PinMount;
-use pinboard_host::ListChange;
+use pinboard_host::{ListChange, ListToggle};
 use std::{cell::Cell, rc::Rc};
 use multi_launcher::{commands::PinboardCommand, pinboard::Pinboard, plugin::Plugin};
 
@@ -269,7 +269,7 @@ impl Render for PinboardListView {
         self.opacity.retain(|editor| editor.revision == revision && mounts.contains(&editor.target));
         let recover = rows
             .iter()
-            .filter(|row| row.click_through || !row.confirmed)
+            .filter(|row| row.controls_available && (row.controls.click_through || !row.confirmed))
             .map(|row| row.mount)
             .collect::<Vec<_>>();
         let recover_owner = self.owner.clone();
@@ -359,7 +359,28 @@ impl Render for PinboardListView {
                 let owner = self.owner.clone();
                 let recover_owner = self.owner.clone();
                 let recover_target = row.mount;
-                let can_recover = enabled && (row.click_through || !row.confirmed);
+                let controls = row.controls;
+                let can_change = enabled && row.controls_available;
+                let can_recover = can_change && (controls.click_through || !row.confirmed);
+                let mut toggles = div().flex().flex_wrap().items_center().gap_2();
+                for (key, label, field, checked) in [
+                    ("pin-list-topmost", "Topmost", ListToggle::Topmost, controls.topmost),
+                    ("pin-list-click-through", "Click-Through", ListToggle::ClickThrough, controls.click_through),
+                ] {
+                    let toggle_owner = self.owner.clone();
+                    let toggle = Checkbox::new(SharedString::from(format!("{key}-{id}")))
+                        .accessibility_label(format!("Pin {id} {label}"))
+                        .checked(checked).disabled(!can_change).tab_stop(can_change)
+                        .on_change(move |state, _, window, app| {
+                            pinboard_host::change_from_list(&toggle_owner, mount, revision, target,
+                                ListChange::Toggle { field, rendered: controls, checked: state == CheckboxState::Checked },
+                                window, app);
+                        })
+                        .child(div().flex().items_center().gap_1()
+                            .child(appearance::checkbox_indicator(checked, cx))
+                            .child(Label::new(label).id(SharedString::from(format!("{key}-label-{id}")))));
+                    toggles = toggles.child(toggle);
+                }
                 let live_owner = self.owner.clone();
                 let live = row.live_status.map(|rendered| {
                     let can_toggle = enabled && row.live_available && pinboard_host::list_live_toggle_available(&rendered);
@@ -375,9 +396,9 @@ impl Render for PinboardListView {
                 });
                 let status = if !row.confirmed {
                     "Native controls awaiting confirmation"
-                } else if row.click_through {
+                } else if controls.click_through {
                     "Click-through"
-                } else if row.topmost {
+                } else if controls.topmost {
                     "Always on Top"
                 } else {
                     "Normal window"
@@ -408,8 +429,15 @@ impl Render for PinboardListView {
                                     .child(Label::new(status).id(SharedString::from(format!(
                                         "screenshot-pin-status-{id}"
                                     ))))
-                                    .child(self.opacity_editor(target, revision, row.opacity, enabled && row.controls_available, window, cx))
                                     .children(live)
+                                    .child(toggles)
+                                    .child(self.opacity_editor(target, revision, controls.opacity, can_change, window, cx))
+                                    .child(Label::new(row.opacity_status)
+                                        .id(SharedString::from(format!("pin-list-opacity-status-{id}")))
+                                        .whitespace_normal()
+                                        .when(!row.confirmed, |label| label.text_color(cx.theme().warning)))
+                                    .when(can_recover, |body| body.child(Label::new(pinboard_host::RECOVERY_HINT)
+                                        .id(SharedString::from(format!("pin-list-recover-hint-{id}"))).whitespace_normal()))
                                     .child(
                                         div()
                                             .flex()

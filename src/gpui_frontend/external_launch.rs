@@ -1223,6 +1223,7 @@ pub(super) enum DashboardAssociation {
     PinnedResult(super::dashboard::PinnedResultOrigin),
     Weather(super::dashboard::WeatherOrigin),
     WebHome(super::dashboard::plugin_home::WebHomeOrigin),
+    WebQuery(super::dashboard::plugin_home::WebQueryOrigin),
 }
 
 #[derive(Clone)]
@@ -1263,6 +1264,7 @@ impl DashboardAssociation {
             Self::PinnedResult(origin) => origin.revision(),
             Self::Weather(origin) => origin.revision,
             Self::WebHome(origin) => origin.revision(),
+            Self::WebQuery(origin) => origin.revision(),
         }
     }
 
@@ -1274,6 +1276,7 @@ impl DashboardAssociation {
             Self::PinnedResult(origin) => origin.action(),
             Self::Weather(origin) => &origin.projected.action,
             Self::WebHome(origin) => origin.action(),
+            Self::WebQuery(origin) => origin.action(),
         }
     }
 
@@ -1285,6 +1288,7 @@ impl DashboardAssociation {
             Self::PinnedResult(origin) => Some(&origin.action().label),
             Self::Weather(origin) => origin.projected.query_override.as_deref(),
             Self::WebHome(origin) => Some(&origin.action().label),
+            Self::WebQuery(origin) => Some(&origin.action().label),
         }
     }
 
@@ -1296,6 +1300,7 @@ impl DashboardAssociation {
             Self::PinnedResult(origin) => (origin.folder_command().is_some() || origin.bookmark_command().is_some()) && origin.current(root, window, cx),
             Self::Weather(origin) => origin.current(root, window, cx),
             Self::WebHome(origin) => origin.current(root, window, cx),
+            Self::WebQuery(origin) => origin.current(root, window, cx),
         }
     }
 
@@ -1307,6 +1312,7 @@ impl DashboardAssociation {
             Self::PinnedResult(origin) => origin.folder_handoff_current(root, window) || origin.bookmark_handoff_current(root, window),
             Self::Weather(origin) => origin.layout_current(),
             Self::WebHome(origin) => origin.handoff_current(root, window),
+            Self::WebQuery(origin) => origin.handoff_current(root, window),
         }
     }
 }
@@ -2509,6 +2515,16 @@ fn launch_dashboard_saved_action(
 impl ExternalCommandHost for DashboardDocumentHost<'_> {
     fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
         match self.origin {
+            DashboardAssociation::WebQuery(origin) => {
+                anyhow::ensure!(origin.action() == action && origin.layout_current() && self.guard.current(),
+                    "Query List web result changed.");
+                let seed = origin.query().ok_or_else(|| anyhow::anyhow!("Missing Query List query."))?;
+                let (query, _) = multi_launcher::common::query::split_action_filters(seed);
+                checked_web_association_with(origin.provider(), action, command, query.trim(), |target| {
+                    multi_launcher::actions::exec::launch_association_if_current(target,
+                        || origin.durable_claim(command, self.guard))
+                })
+            }
             DashboardAssociation::WebHome(origin) => {
                 anyhow::ensure!(origin.action() == action && origin.layout_current() && self.guard.current(),
                     "Plugin Home web result changed.");
@@ -5915,6 +5931,16 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         self.start_dashboard_association(command, DashboardAssociation::WebHome(origin), window, cx);
+    }
+
+    pub(super) fn start_dashboard_web_query(
+        &mut self,
+        command: ExternalCommand,
+        origin: super::dashboard::plugin_home::WebQueryOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dashboard_association(command, DashboardAssociation::WebQuery(origin), window, cx);
     }
 
     fn start_dashboard_association(

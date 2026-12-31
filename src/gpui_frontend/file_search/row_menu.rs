@@ -160,17 +160,19 @@ enum ConfiguredAction {
 
 impl ConfiguredRequest {
     fn editor(menu: RowMenuReceipt, content: &[ContentRow]) -> Option<Self> {
+        if menu.row.file_group && menu.row.content_key.is_none() { return None; }
         let (line, column) = match &menu.row.content_key {
             None => (None, None),
             Some(key) => {
                 let row = content.get(menu.row.index)?;
-                if &row.key != key || row.path != menu.row.path {
+                if &row.key != key || row.path.as_os_str() != menu.row.path.as_os_str() {
                     return None;
                 }
-                (
-                    Some(row.found.line_number),
-                    row.found.column.map(|value| value.saturating_add(1)),
-                )
+                if menu.row.file_group {
+                    (None, None)
+                } else {
+                    (Some(row.found.line_number), row.found.column.map(|value| value.saturating_add(1)))
+                }
             }
         };
         Some(Self {
@@ -287,7 +289,7 @@ struct RowCopy {
 impl RowMenuState {
     pub(super) fn current_target<'a>(&'a self, view: &FileSearchView, owner: EntityId) -> Option<&'a SelectionReceipt> {
         let target = self.target.as_ref()?;
-        let live = view.visible_row_receipt(owner, target.row.index)?;
+        let live = view.menu_row_receipt(owner, target.row.index, target.row.file_group)?;
         target.is_current(self.serial, &view.mount_receipt, view.page_revision(), Some(&live))
             .then_some(&target.row)
     }
@@ -373,7 +375,7 @@ impl FileSearchView {
         };
         let Some(row) = self.selected_receipt(cx.entity_id()) else { return false; };
         if matches!(shortcut, Shortcut::Editor | Shortcut::Reveal) && !known_result_kind(row.kind) { return false; }
-        if matches!(shortcut, Shortcut::CopyLine) && row.content_key.is_none() { return false; }
+        if matches!(shortcut, Shortcut::CopyLine) && !row.addresses_content_match() { return false; }
         self.retire_explorer();
         self.row_menu.revoke_target();
         self.row_menu.serial = self.row_menu.serial.wrapping_add(1);
@@ -399,7 +401,7 @@ impl FileSearchView {
             self.row_menu.serial,
             &self.mount_receipt,
             self.page_revision(),
-            self.visible_row_receipt(owner, receipt.row.index).as_ref(),
+            self.menu_row_receipt(owner, receipt.row.index, receipt.row.file_group).as_ref(),
         )
             && self.receipt_is_current(&receipt.row, owner)
     }
@@ -413,17 +415,43 @@ impl FileSearchView {
         table_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_menu_target(button, position, index, table_width, false, cx)
+    }
+
+    pub(super) fn render_file_group_menu_target(
+        &self, heading: impl IntoElement, position: usize, index: usize, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_menu_target(heading, position, index, None, true, cx)
+    }
+
+    fn render_menu_target(
+        &self, button: impl IntoElement, position: usize, index: usize, table_width: Option<f32>,
+        file_group: bool, cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mount = self.mount_receipt.clone();
         let projection = self.page_revision();
-        let Some(rendered) = self.raw_row_receipt(cx.entity_id(), index) else {
+        let Some(rendered) = self.raw_menu_row_receipt(cx.entity_id(), index, file_group) else {
             return button.into_any_element();
+        };
+        let content = if file_group {
+            let heading = div().child(button);
+            let label = self.content_rows.get(index).map(|row| row.heading.clone()).unwrap_or_default();
+            if let Some(focus) = self.content_group_focus.get(&index) {
+                div().id(("file-search-content-group", index))
+                    .role(gpui_kit::accesskit::Role::Group).aria_label(label)
+                    .track_focus(focus).child(heading).into_any_element()
+            } else { heading.into_any_element() }
+        } else {
+            self.jump_row(button, position, &rendered, cx)
         };
         let row = div()
             .flex_shrink_0()
             .when_some(table_width, |row, width| row.w(px(width)).min_w_full())
-            .child(self.jump_row(button, position, &rendered, cx));
+            .child(content);
         #[cfg(debug_assertions)]
-        let row = if position == 0 && table_width.is_some() {
+        let row = if file_group {
+            row.debug_selector(move || format!("file-search-content-heading-{index}"))
+        } else if position == 0 && table_width.is_some() {
             row.debug_selector(|| "file-search-first-filename-row".into())
         } else { row };
         row
@@ -450,7 +478,7 @@ impl FileSearchView {
                     // A right press does not give a GPUI button default focus.
                     // Acquire the exact mounted row before checking focus ownership,
                     // without changing selection on a rejected gesture.
-                    let Some(row) = view.raw_row_receipt(cx.entity_id(), index) else {
+                    let Some(row) = view.menu_row_receipt(cx.entity_id(), index, file_group) else {
                         return;
                     };
                     if !same_rendered_row(rendered.clone(), &row) || !view.raise_attached_row_menu(window, cx) {
@@ -473,6 +501,7 @@ impl FileSearchView {
     }
 
     pub(super) fn row_focus(&self, row: &SelectionReceipt) -> Option<FocusHandle> {
+        if row.file_group { return self.content_group_focus.get(&row.index).cloned(); }
         match &row.content_key {
             Some(key) => self.content_focus.get(key),
             None => self.filename_focus.get(&row.index),
@@ -506,7 +535,7 @@ impl FileSearchView {
             (
                 "Show all matches in this file",
                 Choice::AllMatches,
-                receipt.row.content_key.is_some(),
+                receipt.row.addresses_content_match(),
             ),
             ("Open in configured editor", Choice::Editor, known_kind),
             ("Preview", Choice::Preview, known_kind),
@@ -537,7 +566,7 @@ impl FileSearchView {
             (
                 "Copy matching line",
                 Choice::Copy(CopyField::MatchingLine),
-                receipt.row.content_key.is_some(),
+                receipt.row.addresses_content_match(),
             ),
             (
                 "Open terminal in containing directory",
@@ -809,7 +838,7 @@ impl FileSearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matching_line = receipt.row.content_key.as_ref().and_then(|key| {
+        let matching_line = receipt.row.content_key.as_ref().filter(|_| !receipt.row.file_group).and_then(|key| {
             self.content_rows
                 .get(receipt.row.index)
                 .filter(|row| &row.key == key)
@@ -943,6 +972,7 @@ mod tests {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let row = SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(5), search: SearchId(7), generation: 3,
             selection_revision: 4, index: 1, path: "fixtures/Beta.txt".into(),
             kind: FileKind::File, content_key: None,
@@ -967,6 +997,7 @@ mod tests {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let selected = SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(5), search: SearchId(7), generation: 3,
             selection_revision: 4, index: 0, path: "fixtures/Alpha.txt".into(),
             kind: FileKind::File, content_key: None,
@@ -1004,6 +1035,7 @@ mod tests {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let row = SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(5), search: SearchId(7), generation: 3,
             selection_revision: 4, index: 1, path: "fixtures/Café 雪.txt".into(),
             kind: FileKind::Other, content_key: None,
@@ -1042,6 +1074,7 @@ mod tests {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let row = SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(5),
             search: SearchId(7),
             generation: 3,
@@ -1118,6 +1151,7 @@ mod tests {
             mount: mount.clone(),
             projection: (3, 2, 0),
             row: SelectionReceipt {
+                file_group: false,
                 owner: EntityId::from(5),
                 search: SearchId(7),
                 generation: 3,
@@ -1169,6 +1203,7 @@ mod tests {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let row = SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(5),
             search: SearchId(7),
             generation: 3,
@@ -1232,6 +1267,7 @@ mod tests {
             mount: owner.attach(),
             projection: (3, 2, 0),
             row: SelectionReceipt {
+                file_group: false,
                 owner: EntityId::from(5),
                 search: SearchId(7),
                 generation: 3,
@@ -1252,6 +1288,12 @@ mod tests {
                 column: Some(5)
             }
         );
+        let mut group = menu.clone();
+        group.row.file_group = true;
+        assert!(!group.row.addresses_content_match());
+        assert_eq!(ConfiguredRequest::editor(group.clone(), &rows).unwrap().action,
+            ConfiguredAction::Editor { line: None, column: None });
+        assert!(ConfiguredRequest::editor(group, &rows[..1]).is_none());
         assert!(request.settings_match(&menu.settings));
         let mut changed = (*menu.settings).clone();
         changed.preferred_editor_args.push("--different".into());
@@ -1316,6 +1358,7 @@ mod tests {
             mount: owner.attach(),
             projection: (1, 0, 0),
             row: SelectionReceipt {
+                file_group: false,
                 owner: EntityId::from(5),
                 search: SearchId(7),
                 generation: 1,

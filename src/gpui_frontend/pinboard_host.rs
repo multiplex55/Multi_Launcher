@@ -32,7 +32,9 @@ struct PinWindow {
     view: Entity<PinView>,
     _closed: Subscription,
     native_controls: Option<NativeControls>,
-    layered_owned: bool,
+    last_confirmed_opacity: u8,
+    native_error: Option<String>,
+    layer: PinLayer,
     active: Arc<std::sync::atomic::AtomicBool>,
     live_wake: Option<Arc<HashWakeSignal>>,
 }
@@ -41,10 +43,9 @@ pub(super) struct ListRow {
     pub mount: PinMount,
     pub dimensions: (u32, u32),
     pub preview: Option<Arc<RenderImage>>,
-    pub click_through: bool,
-    pub topmost: bool,
+    pub controls: NativeControls,
     pub confirmed: bool,
-    pub opacity: u8,
+    pub opacity_status: String,
     pub controls_available: bool,
     pub live_status: Option<PinLiveStatus>,
     pub live_available: bool,
@@ -80,10 +81,23 @@ fn admitted_list_live_action(list_current: bool, pin_current: bool, current_moun
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NativeControls {
-    topmost: bool,
-    click_through: bool,
-    opacity: u8,
+pub(super) struct NativeControls {
+    pub(super) topmost: bool,
+    pub(super) click_through: bool,
+    pub(super) opacity: u8,
+}
+
+pub(super) const RECOVERY_HINT: &str = "Use Recover in Screenshot Pins to turn off Click-Through.";
+
+fn opacity_status(requested: u8, confirmed: Option<u8>, last: u8, error: Option<&str>) -> String {
+    let mut status = match confirmed {
+        Some(current) if current == requested => format!("Opacity applied: {requested}%"),
+        Some(current) => format!("Opacity requested: {requested}% · current native value: {current}%"),
+        None => format!("Opacity requested: {requested}% · awaiting native confirmation"),
+    };
+    if let Some(error) = error { status.push_str(&format!(" · status: {error}")); }
+    if confirmed != Some(last) { status.push_str(&format!(" · last successful: {last}%")); }
+    status
 }
 
 impl NativeControls {
@@ -315,7 +329,7 @@ impl Render for PinView {
                 },
                 Control::ClickThrough,
                 cx,
-            ))
+            ).tooltip(RECOVERY_HINT))
             .child(button("pin-opacity-down", "−", Control::Opacity(-10), cx))
             .child(format!("Opacity {}%", controls.opacity))
             .child(Slider::new(&self.opacity_slider).accessibility_label("Pin opacity")
@@ -531,11 +545,30 @@ fn pin_frame(_: NativeWindow, _: bool) -> Result<(), String> {
     Err("Native screenshot pin frames require Windows.".into())
 }
 
+#[derive(Default)]
+struct PinLayer {
+    owned: bool,
+    // A borrowed WS_EX_LAYERED style survives reset. Remember our alpha write
+    // even when a later window-order change or readback fails.
+    alpha_written: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PinLayer {
+    fn plan(&self, layered: bool, desired: NativeControls) -> (bool, Option<u8>) {
+        let required = desired.click_through || desired.opacity < 100;
+        let retain = required || (layered && !self.owned);
+        let alpha = (required || (retain && self.alpha_written))
+            .then(|| ((u16::from(desired.opacity) * 255 + 50) / 100) as u8);
+        (retain, alpha)
+    }
+}
+
 #[cfg(windows)]
 fn apply_native_controls(
     native: NativeWindow,
     desired: NativeControls,
-    layered_owned: &mut bool,
+    layer: &mut PinLayer,
 ) -> Result<(), String> {
     use windows::Win32::{
         Foundation::{COLORREF, GetLastError, HWND, SetLastError, WIN32_ERROR},
@@ -551,12 +584,21 @@ fn apply_native_controls(
     }
     let hwnd = HWND(native.identity.hwnd as *mut std::ffi::c_void);
     // SAFETY: native is the checked process-owned pin HWND, used on the UI thread.
-    let old = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    let needs_layer = desired.click_through || desired.opacity < 100;
+    let read_style = || -> Result<u32, String> {
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let error = unsafe { GetLastError() };
+        if style == 0 && error != WIN32_ERROR(0) {
+            return Err(format!("Could not read screenshot pin styles: {error:?}"));
+        }
+        Ok(style)
+    };
+    let old = read_style()?;
+    let (retain_layer, expected_alpha) = layer.plan(old & WS_EX_LAYERED.0 != 0, desired);
     let mut style = old;
-    if needs_layer && old & WS_EX_LAYERED.0 == 0 {
+    if retain_layer {
         style |= WS_EX_LAYERED.0;
-    } else if !needs_layer && *layered_owned {
+    } else {
         style &= !WS_EX_LAYERED.0;
     }
     if desired.click_through {
@@ -575,9 +617,9 @@ fn apply_native_controls(
             return Err(format!("Could not update screenshot pin styles: {error:?}"));
         }
         if old & WS_EX_LAYERED.0 == 0 && style & WS_EX_LAYERED.0 != 0 {
-            *layered_owned = true;
+            layer.owned = true;
         } else if style & WS_EX_LAYERED.0 == 0 {
-            *layered_owned = false;
+            *layer = PinLayer::default();
         }
         unsafe {
             SetWindowPos(
@@ -595,12 +637,12 @@ fn apply_native_controls(
     if !native_window_is_valid(native) {
         return Err("The screenshot pin window has retired.".into());
     }
-    if needs_layer {
-        let alpha = ((u16::from(desired.opacity) * 255 + 50) / 100) as u8;
+    if let Some(alpha) = expected_alpha {
         unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) }
             .map_err(|error| format!("Could not apply screenshot pin opacity: {error}"))?;
+        layer.alpha_written = true;
     }
-    let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    let topmost = read_style()? & WS_EX_TOPMOST.0 != 0;
     if topmost != desired.topmost {
         if !native_window_is_valid(native) {
             return Err("The screenshot pin window has retired.".into());
@@ -622,28 +664,30 @@ fn apply_native_controls(
     if !native_window_is_valid(native) {
         return Err("The screenshot pin window has retired.".into());
     }
-    let actual = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let actual = read_style()?;
     if (actual & WS_EX_TOPMOST.0 != 0) != desired.topmost
         || (actual & WS_EX_TRANSPARENT.0 != 0) != desired.click_through
-        || (needs_layer && actual & WS_EX_LAYERED.0 == 0)
+        || (actual & WS_EX_LAYERED.0 != 0) != retain_layer
     {
         return Err("Windows did not confirm the screenshot pin controls.".into());
     }
-    if needs_layer {
+    if let Some(expected) = expected_alpha {
         let mut alpha = 0;
         let mut flags = LWA_ALPHA;
         unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
             .map_err(|error| format!("Could not confirm screenshot pin opacity: {error}"))?;
-        let expected = ((u16::from(desired.opacity) * 255 + 50) / 100) as u8;
         if flags.0 & LWA_ALPHA.0 == 0 || alpha != expected {
             return Err("Windows did not confirm screenshot pin opacity.".into());
         }
+    }
+    if !desired.click_through && desired.opacity == 100 {
+        *layer = PinLayer::default();
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn apply_native_controls(_: NativeWindow, _: NativeControls, _: &mut bool) -> Result<(), String> {
+fn apply_native_controls(_: NativeWindow, _: NativeControls, _: &mut PinLayer) -> Result<(), String> {
     Err("Native screenshot pin controls require Windows.".into())
 }
 
@@ -893,7 +937,9 @@ impl PinWindow {
                         click_through: false,
                         opacity: 100,
                     }),
-                    layered_owned: false,
+                    last_confirmed_opacity: 100,
+                    native_error: None,
+                    layer: PinLayer::default(),
                     active,
                     live_wake,
                 })
@@ -1190,10 +1236,10 @@ impl Host {
                     mount: host.mount,
                     dimensions: source.pixels().dimensions(),
                     preview: host.view.read(app).image.clone(),
-                    click_through: pin.click_through(),
-                    topmost: pin.always_on_top(),
+                    controls: NativeControls::from_pin(pin),
                     confirmed: host.native_controls == Some(NativeControls::from_pin(pin)),
-                    opacity: pin.opacity_percent(),
+                    opacity_status: opacity_status(pin.opacity_percent(), host.native_controls.map(|c| c.opacity),
+                        host.last_confirmed_opacity, host.native_error.as_deref()),
                     controls_available,
                     live_available: live_status.is_some() && controls_available,
                     live_status,
@@ -1478,9 +1524,13 @@ impl RootWindow {
             if let Err(error) = acknowledge_native(
                 &mut host.native_controls,
                 desired,
-                apply_native_controls(mount.mount.1, desired, &mut host.layered_owned),
+                apply_native_controls(mount.mount.1, desired, &mut host.layer),
             ) {
+                host.native_error = Some(error.clone());
                 self.launcher_search_error = Some(error);
+            } else {
+                host.native_error = None;
+                host.last_confirmed_opacity = desired.opacity;
             }
         }
         let confirmed = host.native_controls == Some(desired);
@@ -1597,6 +1647,20 @@ pub(super) fn recover_from_list(
 pub(super) enum ListChange<'a> {
     Live(&'a PinLiveStatus),
     Opacity { rendered: u8, value: Option<u8> },
+    Toggle { field: ListToggle, rendered: NativeControls, checked: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ListToggle { Topmost, ClickThrough }
+
+fn list_toggle_action(list_current: bool, pin_current: bool, rendered: NativeControls,
+    current: NativeControls, field: ListToggle, checked: bool) -> Option<Control> {
+    if !list_current || !pin_current || rendered != current { return None; }
+    match field {
+        ListToggle::Topmost if current.topmost != checked => Some(Control::Topmost),
+        ListToggle::ClickThrough if current.click_through != checked => Some(Control::ClickThrough),
+        _ => None,
+    }
 }
 
 fn list_opacity_action(list_current: bool, pin_current: bool, rendered: u8, current: u8, value: Option<u8>) -> Option<Control> {
@@ -1636,6 +1700,11 @@ pub(super) fn change_from_list(
             && current_list_target(root.pinboard.read(cx), host.mount, requested);
         let Some(pin) = root.pinboard.read(cx).get(requested.id) else { return; };
         let (action, live) = match change {
+            ListChange::Toggle { field, rendered, checked } => {
+                let Some(action) = list_toggle_action(list_current, pin_current, rendered,
+                    NativeControls::from_pin(pin), field, checked) else { return; };
+                (action, None)
+            }
             ListChange::Live(rendered) => {
                 let Some(action) = pin.live_status()
                     .and_then(|current| admitted_list_live_action(list_current, pin_current, host.mount, requested, rendered, &current)) else { return; };
@@ -2089,6 +2158,61 @@ mod tests {
         assert_eq!(board.image_bytes(), 8);
         drop(lease);
         assert_eq!(board.image_bytes(), 0);
+    }
+
+    #[test]
+    fn pin_opacity_reset_restores_borrowed_alpha_without_removing_the_style() {
+        use super::PinLayer;
+        let opaque = NativeControls { topmost: true, click_through: false, opacity: 100 };
+        let dim = NativeControls { opacity: 50, ..opaque };
+        let untouched = PinLayer::default();
+        assert_eq!(untouched.plan(true, opaque), (true, None));
+        assert_eq!(untouched.plan(false, opaque), (false, None));
+        assert_eq!(untouched.plan(true, dim), (true, Some(128)));
+        let borrowed = PinLayer { owned: false, alpha_written: true };
+        assert_eq!(borrowed.plan(true, opaque), (true, Some(255)));
+        assert_eq!(borrowed.plan(false, opaque), (false, None));
+        let owned = PinLayer { owned: true, alpha_written: true };
+        assert_eq!(owned.plan(true, opaque), (false, None));
+        for layer in [&owned, &borrowed] {
+            assert_eq!(layer.plan(true, NativeControls { click_through: true, ..opaque }),
+                (true, Some(255)));
+        }
+    }
+
+    #[test]
+    fn pin_list_toggles_require_the_rendered_controls_and_exact_live_row() {
+        use super::{ListToggle, list_toggle_action};
+        let initial = NativeControls { topmost: true, click_through: false, opacity: 65 };
+        for (field, checked, expected) in [
+            (ListToggle::Topmost, false, NativeControls { topmost: false, ..initial }),
+            (ListToggle::ClickThrough, true, NativeControls { click_through: true, ..initial }),
+        ] {
+            let request = |list, pin, current, value| list_toggle_action(list, pin, initial, current, field, value);
+            assert!(request(false, true, initial, checked).is_none());
+            assert!(request(true, false, initial, checked).is_none());
+            assert!(request(true, true, initial, !checked).is_none());
+            assert!(request(true, true, expected, checked).is_none());
+            assert!(request(true, true, NativeControls { opacity: 66, ..initial }, checked).is_none());
+            let action = request(true, true, initial, checked).unwrap();
+            assert_eq!(initial.changed(action), expected);
+            assert_eq!(expected.changed(Control::Recover), NativeControls { click_through: false, ..expected });
+        }
+    }
+
+    #[test]
+    fn pin_list_opacity_reports_failure_without_claiming_native_success() {
+        use super::opacity_status;
+        assert_eq!(opacity_status(48, Some(48), 48, None), "Opacity applied: 48%");
+        let failed = opacity_status(37, None, 48, Some("native error"));
+        assert!(failed.contains("requested: 37%"));
+        assert!(failed.contains("awaiting native confirmation"));
+        assert!(failed.contains("native error"));
+        assert!(failed.contains("last successful: 48%"));
+        assert!(!failed.contains("applied"));
+        assert_eq!(opacity_status(37, Some(48), 48, None),
+            "Opacity requested: 37% · current native value: 48%");
+        assert_eq!(opacity_status(37, Some(37), 37, None), "Opacity applied: 37%");
     }
 
     #[test]

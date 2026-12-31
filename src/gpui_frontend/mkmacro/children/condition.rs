@@ -3,7 +3,7 @@ use super::super::action_draft::ClickTarget;
 #[path = "condition_visual.rs"]
 mod visual;
 use multi_launcher::mkmacro::{
-    DiagnosticSeverity, MkCompareOp, MkCondition, MkCoordinateTarget, MkPoint, MkValue, MkWindowMatcher,
+    DiagnosticSeverity, MkCompareOp, MkCondition, MkCoordinateTarget, MkImageRef, MkPoint, MkValue, MkWindowMatcher,
     validate_authored_condition,
 };
 
@@ -33,6 +33,7 @@ enum NodeKind {
         empty: EmptyCriteria,
         _observers: [Subscription; 4],
     },
+    PreviousImage(PreviousImage),
     Visual {
         draft: visual::Draft,
         fields: Vec<Entity<InputState>>,
@@ -40,7 +41,31 @@ enum NodeKind {
         revision: Rc<std::cell::Cell<u64>>,
         _observers: Vec<Subscription>,
     },
-    Retained(MkCondition),
+}
+
+#[derive(Clone)]
+struct PreviousImage {
+    image: Option<MkImageRef>,
+    found: bool,
+    identity: Rc<()>,
+}
+
+impl PreviousImage {
+    fn new(image: Option<MkImageRef>, found: bool) -> Self {
+        Self { image, found, identity: Rc::new(()) }
+    }
+
+    fn apply(&mut self, issued: &Self, image: Option<MkImageRef>, found: bool) -> bool {
+        if !Rc::ptr_eq(&self.identity, &issued.identity)
+            || self.image != issued.image || self.found != issued.found
+        {
+            return false;
+        }
+        self.image = image;
+        self.found = found;
+        self.identity = Rc::new(());
+        true
+    }
 }
 
 enum Value {
@@ -56,6 +81,7 @@ enum Kind {
     Variable,
     Window(WindowPredicate),
     Image,
+    PreviousImage,
     Ocr,
     Pixel,
     All,
@@ -107,11 +133,12 @@ const COMPARISONS: [(&str, MkCompareOp); 10] = [
     ("Regex", MkCompareOp::Regex),
 ];
 
-const KINDS: [(&str, Kind); 9] = [
+const KINDS: [(&str, Kind); 10] = [
     ("Variable comparison", Kind::Variable),
     ("Window exists", Kind::Window(WindowPredicate::Exists)),
     ("Window active", Kind::Window(WindowPredicate::Active)),
     ("Search image now", Kind::Image),
+    ("Previous image result", Kind::PreviousImage),
     ("Search text now", Kind::Ocr),
     ("Pixel matches", Kind::Pixel),
     ("ALL", Kind::All),
@@ -146,6 +173,7 @@ impl Kind {
                 },
                 found: true,
             },
+            Self::PreviousImage => MkCondition::PreviousImageResult { image: None, found: true },
             Self::Ocr => MkCondition::OcrTextSearch {
                 search: multi_launcher::mkmacro::MkOcrSearchCondition {
                     search: multi_launcher::mkmacro::MkOcrSearchSpec { text: "Text".into(), ..Default::default() },
@@ -406,6 +434,9 @@ impl Node {
             MkCondition::WindowActive { matcher } => {
                 Self::window_kind(id, WindowPredicate::Active, matcher, window, cx)
             }
+            MkCondition::PreviousImageResult { image, found } => {
+                NodeKind::PreviousImage(PreviousImage::new(image, found))
+            }
             condition @ (MkCondition::ImageSearch { .. } | MkCondition::OcrTextSearch { .. } | MkCondition::PixelResult { .. }) => {
                 let found = match &condition {
                     MkCondition::ImageSearch { found, .. } | MkCondition::OcrTextSearch { found, .. } => *found,
@@ -413,7 +444,6 @@ impl Node {
                 };
                 Self::visual_kind(condition, found, window, cx)
             }
-            other => NodeKind::Retained(other),
         };
         Self { id, kind }
     }
@@ -450,8 +480,8 @@ impl Node {
             NodeKind::Not(_) => Some(Kind::Not),
             NodeKind::Variable { .. } => Some(Kind::Variable),
             NodeKind::Window { predicate, .. } => Some(Kind::Window(*predicate)),
+            NodeKind::PreviousImage(_) => Some(Kind::PreviousImage),
             NodeKind::Visual { draft, .. } => Some(if draft.is_pixel() { Kind::Pixel } else if draft.is_image() { Kind::Image } else { Kind::Ocr }),
-            NodeKind::Retained(_) => None,
         }
     }
 
@@ -469,10 +499,6 @@ impl Node {
             NodeKind::Not(child) => std::slice::from_mut(child.as_mut()),
             _ => &mut [],
         }
-    }
-
-    fn retained(&self) -> bool {
-        matches!(self.kind, NodeKind::Retained(_)) || self.children().iter().any(Node::retained)
     }
 
     fn find(&self, id: u64) -> Option<&Self> {
@@ -497,7 +523,7 @@ impl Node {
         };
         let Some(index) = children
             .iter()
-            .position(|node| node.id == id && !node.retained())
+            .position(|node| node.id == id)
         else {
             return false;
         };
@@ -568,7 +594,10 @@ impl Node {
             NodeKind::Not(child) => Ok(MkCondition::Not {
                 condition: Box::new(child.compose(cx)?),
             }),
-            NodeKind::Retained(condition) => Ok(condition.clone()),
+            NodeKind::PreviousImage(previous) => validate_leaf(MkCondition::PreviousImageResult {
+                image: previous.image.clone(),
+                found: previous.found,
+            }),
             NodeKind::Visual { draft, fields, found, .. } => {
                 let values = fields.iter().map(|field| read_input(field, cx)).collect::<Result<Vec<_>, _>>()?;
                 let values = values.iter().map(String::as_str).collect::<Vec<_>>();
@@ -857,6 +886,7 @@ enum Edit {
         expected: bool,
         selected: bool,
     },
+    PreviousImage { issued: PreviousImage, image: Option<MkImageRef>, found: bool },
     VisualField { index: usize, field: EntityId, expected: String, value: String },
     VisualFound { field: EntityId, expected: bool, selected: bool },
     VisualTarget { field: EntityId, expected: super::super::action_draft::ClickTarget, selected: super::super::action_draft::ClickTarget },
@@ -1055,7 +1085,7 @@ impl Pane {
                     return;
                 }
                 match value {
-                    Setting::Kind(kind) if node.kind() != Some(kind) && !node.retained() => {
+                    Setting::Kind(kind) if node.kind() != Some(kind) => {
                         *node = Node::new(kind.default_condition(), &mut tree.next_id, window, cx);
                     }
                     Setting::Comparison(op) => {
@@ -1101,6 +1131,10 @@ impl Pane {
                     return;
                 }
                 *value = selected;
+            }
+            Edit::PreviousImage { issued, image, found } => {
+                let NodeKind::PreviousImage(previous) = &mut node.kind else { return; };
+                if !previous.apply(&issued, image, found) { return; }
             }
             Edit::VisualField { index, field, expected, value } => {
                 let NodeKind::Visual { fields, .. } = &node.kind else { return; };
@@ -1171,20 +1205,7 @@ impl Pane {
             .flex_col()
             .min_w(px(0.))
             .gap_1();
-        if let NodeKind::Retained(condition) = &node.kind {
-            return panel
-                .p_1()
-                .border_1()
-                .rounded(px(4.))
-                .border_color(border)
-                .child(
-                    Label::new(format!("{} (read-only)", retained_name(condition)))
-                        .id("mkmacro-if-retained-condition")
-                        .text_size(px(13.)),
-                )
-                .into_any_element();
-        }
-        if let Some(kind @ (Kind::Variable | Kind::Window(_) | Kind::Image | Kind::Ocr | Kind::Pixel)) = node.kind() {
+        if let Some(kind @ (Kind::Variable | Kind::Window(_) | Kind::Image | Kind::PreviousImage | Kind::Ocr | Kind::Pixel)) = node.kind() {
             panel = panel
                 .py(px(6.))
                 .pl_1()
@@ -1209,6 +1230,88 @@ impl Pane {
         match &node.kind {
             NodeKind::Visual { draft: visual, fields, found, revision, .. } => {
                 panel = panel.child(self.condition_visual_fields(visual, fields, *found, revision, &route, enabled, cx));
+            }
+            NodeKind::PreviousImage(previous) => {
+                let issued = previous.clone();
+                let specific = previous.image.is_some();
+                let toggle_image = if specific {
+                    None
+                } else {
+                    Some(self.image_assets.first().cloned().unwrap_or_default())
+                };
+                let toggle_issued = issued.clone();
+                let toggle_route = route.clone();
+                let toggle_found = previous.found;
+                let toggle_mount = self.mount.clone();
+                let toggle_generation = self.image_refresh.clone();
+                let owner = cx.weak_entity();
+                panel = panel.child(Checkbox::new(("condition-previous-specific", node.id))
+                    .checked(specific).disabled(!enabled)
+                    .accessibility_label("Use a specific image's latest result")
+                    .child(div().flex().items_center().gap_1()
+                        .child(CheckboxIndicator::new().checked(specific).size(px(16.))
+                            .border_1().border_color(border).rounded(px(3.))
+                            .items_center().justify_center().child(if specific { "✓" } else { "" }))
+                        .child(Label::new("Use a specific image's latest result")
+                            .id("condition-previous-specific-label").text_size(px(13.))))
+                    .on_change(move |state, _, window, app| {
+                        if (state == CheckboxState::Checked) == specific { return; }
+                        let _ = owner.update(app, |pane, cx| {
+                            if !specific && !visual_image_offer_current(
+                                &toggle_mount, &pane.mount, &toggle_generation, &pane.image_refresh,
+                            ) { return; }
+                            pane.edit_condition(&toggle_route, Edit::PreviousImage {
+                                issued: toggle_issued.clone(), image: toggle_image.clone(), found: toggle_found,
+                            }, window, cx);
+                        });
+                    }));
+                if let Some(image) = &previous.image {
+                    let selection = if image.filename().is_empty() {
+                        "No reference image selected"
+                    } else {
+                        image.filename()
+                    };
+                    panel = panel.child(Label::new(format!("Reference image: {selection}"))
+                        .id("condition-previous-reference-label").text_size(px(13.)));
+                    for (index, asset) in self.image_assets.iter().enumerate() {
+                        let asset = asset.clone();
+                        let issued = issued.clone();
+                        let route = route.clone();
+                        let mount = self.mount.clone();
+                        let generation = self.image_refresh.clone();
+                        let found = previous.found;
+                        panel = panel.child(Button::new(("condition-previous-reference", index as u64))
+                            .label(asset.filename().to_owned()).small().disabled(!enabled || image == &asset)
+                            .on_click(cx.listener(move |pane, _, window, cx| {
+                                if visual_image_offer_current(&mount, &pane.mount, &generation, &pane.image_refresh)
+                                    && pane.image_assets.contains(&asset)
+                                {
+                                    pane.edit_condition(&route, Edit::PreviousImage {
+                                        issued: issued.clone(), image: Some(asset.clone()), found,
+                                    }, window, cx);
+                                }
+                            })));
+                    }
+                    let route = route.clone();
+                    panel = panel.child(Button::new(("condition-previous-refresh", node.id))
+                        .label("Refresh reference images").small().disabled(!enabled)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            if route.current(pane, window, cx) { pane.refresh_image_assets(cx); }
+                        })));
+                }
+                panel = panel.child(Label::new("Result").id("condition-previous-result-label").text_size(px(13.)));
+                for (label, found) in [("Found", true), ("Not found", false)] {
+                    let issued = issued.clone();
+                    let image = previous.image.clone();
+                    let route = route.clone();
+                    panel = panel.child(Button::new(("condition-previous-found", found as u64))
+                        .label(label).small().disabled(!enabled || previous.found == found)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.edit_condition(&route, Edit::PreviousImage {
+                                issued: issued.clone(), image: image.clone(), found,
+                            }, window, cx);
+                        })));
+                }
             }
             NodeKind::Window { fields, empty, .. } => {
                 for (label, field) in ["Executable", "Title contains", "Title regex", "Class"]
@@ -1413,7 +1516,7 @@ impl Pane {
                                             .small()
                                             .h(px(28.))
                                             .self_start()
-                                            .disabled(!enabled || child.retained())
+                                            .disabled(!enabled)
                                             .on_click(cx.listener(move |pane, _, window, cx| {
                                                 pane.edit_condition(
                                                     &parent,
@@ -1439,7 +1542,6 @@ impl Pane {
                         })),
                 );
             }
-            NodeKind::Retained(_) => {}
         }
         panel.into_any_element()
     }
@@ -1451,6 +1553,31 @@ fn visual_image_offer_current(
 ) -> bool {
     offered_mount.is_current() && offered_mount.matches(current_mount)
         && Rc::ptr_eq(offered_generation, current_generation)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn previous_image_edits_preserve_missing_references_and_reject_stale_offers() {
+    let missing = MkImageRef::from_filename("missing.png");
+    let mut current = PreviousImage::new(Some(missing.clone()), false);
+    let issued = current.clone();
+    assert!(current.apply(&issued, Some(missing.clone()), true));
+    assert!(!current.apply(&issued, None, false));
+    assert_eq!(current.image, Some(missing.clone()));
+    assert!(current.found);
+    let replaced = PreviousImage::new(Some(missing), true);
+    assert!(!current.apply(&replaced, None, true));
+    let issued = current.clone();
+    assert!(current.apply(&issued, None, true));
+    assert_eq!(current.image, None);
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn previous_image_condition_is_an_authorable_kind() {
+    assert!(KINDS.iter().any(|(_, kind)| *kind == Kind::PreviousImage));
+    assert!(matches!(Kind::PreviousImage.default_condition(),
+        MkCondition::PreviousImageResult { image: None, found: true }));
 }
 
 #[cfg(test)]
@@ -1679,16 +1806,6 @@ fn condition_menu(
         .into_any_element()
 }
 
-fn retained_name(condition: &MkCondition) -> &'static str {
-    match condition {
-        MkCondition::ImageSearch { .. } => "Search image now",
-        MkCondition::OcrTextSearch { .. } => "Search text now",
-        MkCondition::PreviousImageResult { .. } => "Previous image result",
-        MkCondition::PixelResult { .. } => "Pixel matches",
-        _ => "Condition",
-    }
-}
-
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn mkmacro_window_condition_picker_resolves_exact_nested_leaf_and_rejects_retired_routes() {
@@ -1704,7 +1821,7 @@ fn mkmacro_window_condition_picker_resolves_exact_nested_leaf_and_rejects_retire
     // back to the first matcher or to a new leaf at the old index.
     let leaf = |id| Node {
         id,
-        kind: NodeKind::Retained(Kind::Window(WindowPredicate::Active).default_condition()),
+        kind: NodeKind::PreviousImage(PreviousImage::new(None, true)),
     };
     let mut root = Node {
         id: 1,
@@ -1888,10 +2005,7 @@ fn mkmacro_if_nested_removal_targets_the_issued_parent_and_child() {
                     group(4, vec![group(5, vec![])]),
                     Node {
                         id: 8,
-                        kind: NodeKind::Retained(MkCondition::PreviousImageResult {
-                            image: None,
-                            found: true,
-                        }),
+                        kind: NodeKind::PreviousImage(PreviousImage::new(None, true)),
                     },
                 ],
             ),
@@ -1900,10 +2014,11 @@ fn mkmacro_if_nested_removal_targets_the_issued_parent_and_child() {
     );
     let issued_parent = parent.find_mut(2).unwrap();
     assert!(!issued_parent.remove_child(5));
-    assert!(!issued_parent.remove_child(8));
     assert!(issued_parent.remove_child(3));
     assert!(!issued_parent.remove_child(3));
     assert_eq!(issued_parent.children()[0].id, 4);
+    assert!(issued_parent.remove_child(8));
+    assert!(!issued_parent.remove_child(8));
     assert!(parent.find_mut(4).unwrap().remove_child(5));
     assert!(parent.find_mut(5).is_none());
     assert!(!parent.find_mut(2).unwrap().remove_child(6));

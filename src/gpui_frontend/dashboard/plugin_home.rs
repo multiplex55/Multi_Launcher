@@ -476,7 +476,7 @@ pub(in crate::gpui_frontend) struct WebHomeOrigin {
     settings_path: String,
 }
 
-fn web_home_row(
+pub(super) fn web_home_row(
     provider: search_providers::WebProvider, seed: &str, limit: usize, index: usize, action: &Action,
     enabled: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
@@ -488,6 +488,48 @@ fn web_home_row(
     provider.is_current(query.trim(), action, enabled, caps)
         && project_search(name, seed, limit, |query| Ok(provider.plugin().search(query)))
             .is_ok_and(|rows| rows.get(index) == Some(action))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WebProjection<'a> {
+    pub provider: search_providers::WebProvider,
+    pub seed: &'a str,
+    pub limit: usize,
+    pub index: usize,
+    pub action: &'a Action,
+}
+
+impl WebProjection<'_> {
+    fn policy_current(&self, settings: &multi_launcher::settings::Settings, layout_path: &std::path::Path) -> bool {
+        self.limit > 0 && settings.dashboard.enabled && settings.dashboard.show_when_query_empty
+            && DashboardConfig::path_for(settings.dashboard.config_path.as_deref().unwrap_or("dashboard.json")).as_path() == layout_path
+            && web_home_row(self.provider, self.seed, self.limit, self.index, self.action,
+                settings.enabled_plugins.as_ref(), settings.enabled_capabilities.as_ref())
+    }
+}
+
+pub(super) fn durable_web_claim(
+    source: &super::Source, layout_path: &std::path::Path, settings_path: &std::path::Path,
+    projection: WebProjection<'_>, command: &multi_launcher::commands::ExternalCommand,
+    matches_slots: impl Fn(&[Slot]) -> bool, current: impl FnOnce(&super::Snapshot) -> bool,
+    claim: impl FnOnce() -> bool,
+) -> bool {
+    if !matches!(external_launch::provider_association_by_name(projection.provider.plugin().name(), projection.action),
+        Some((external_launch::AssociationKind::Web(provider), ref expected)) if provider == projection.provider && expected == command)
+    { return false; }
+    multi_launcher::settings::Settings::with_current(settings_path, |settings, read| {
+        if !projection.policy_current(settings, layout_path) { return Ok(false); }
+        let Ok(layout) = DashboardLayout::reload(layout_path, &WidgetRegistry::with_defaults()) else { return Ok(false); };
+        if !matches_slots(&super::project(&layout)) { return Ok(false); }
+        let Ok(latest) = read() else { return Ok(false); };
+        if !projection.policy_current(&latest, layout_path) { return Ok(false); }
+        // Publication and preference changes share this lock with the effect claim.
+        Ok(source.claim(|snapshot| {
+            let policy = source.policy();
+            policy.shows_dashboard() && policy.path.as_ref().as_path() == layout_path
+                && current(snapshot) && matches_slots(&snapshot.slots) && claim()
+        }))
+    }).unwrap_or(false)
 }
 
 fn web_home_slots_match(origin: &Origin, provider: search_providers::WebProvider, slots: &[Slot]) -> bool {
@@ -530,38 +572,17 @@ impl WebHomeOrigin {
         Arc::ptr_eq(&root.dashboard_source, &self.source) && self.layout_current() && self.origin.row_current(root)
     }
 
-    fn policy_current(&self, settings: &multi_launcher::settings::Settings, layout_path: &std::path::Path) -> bool {
-        settings.dashboard.enabled && settings.dashboard.show_when_query_empty
-            && DashboardConfig::path_for(settings.dashboard.config_path.as_deref().unwrap_or("dashboard.json")).as_path() == layout_path
-            && self.origin.seed.as_deref().is_some_and(|seed| web_home_row(
-                self.provider, seed, self.origin.limit, self.origin.index, &self.origin.action,
-                settings.enabled_plugins.as_ref(), settings.enabled_capabilities.as_ref()))
-    }
-
     fn durable_claim_at(
         &self, layout_path: &std::path::Path, settings_path: &std::path::Path,
         command: &multi_launcher::commands::ExternalCommand, claim: impl FnOnce() -> bool,
     ) -> bool {
-        if !self.layout_current()
-            || !matches!(external_launch::provider_association_by_name(&self.origin.provider, &self.origin.action),
-                Some((external_launch::AssociationKind::Web(provider), ref expected)) if provider == self.provider && expected == command)
-        { return false; }
-        multi_launcher::settings::Settings::with_current(settings_path, |settings, read| {
-            if !self.policy_current(settings, layout_path) { return Ok(false); }
-            let Ok(layout) = DashboardLayout::reload(layout_path, &WidgetRegistry::with_defaults()) else { return Ok(false); };
-            if !self.matches_slots(&super::project(&layout)) { return Ok(false); }
-            let Ok(latest) = read() else { return Ok(false); };
-            if !self.policy_current(&latest, layout_path) { return Ok(false); }
-            // Layout publication and preference changes take this same lock.
-            // Enter the effect while the exact published slot is still owned.
-            Ok(self.source.claim(|snapshot| {
-                let policy = self.source.policy();
-                self.origin.claimed.load(Ordering::Acquire) && policy.shows_dashboard()
-                    && policy.path.as_ref().as_path() == layout_path
-                    && snapshot.generation == self.origin.generation && self.matches_slots(&snapshot.slots)
-                    && claim()
-            }))
-        }).unwrap_or(false)
+        let Some(seed) = self.origin.seed.as_deref() else { return false; };
+        let projection = WebProjection { provider: self.provider, seed, limit: self.origin.limit.max(1),
+            index: self.origin.index, action: &self.origin.action };
+        durable_web_claim(&self.source, layout_path, settings_path, projection, command,
+            |slots| self.matches_slots(slots),
+            |snapshot| self.origin.claimed.load(Ordering::Acquire) && snapshot.generation == self.origin.generation,
+            claim)
     }
 
     pub(in crate::gpui_frontend) fn durable_claim(
@@ -573,6 +594,48 @@ impl WebHomeOrigin {
 
     pub(in crate::gpui_frontend) fn provider(&self) -> search_providers::WebProvider { self.provider }
     pub(in crate::gpui_frontend) fn query(&self) -> Option<&str> { self.origin.seed.as_deref() }
+}
+
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct WebQueryOrigin {
+    result: super::PinnedResultOrigin,
+    source: Arc<super::Source>,
+    settings_path: String,
+    provider: search_providers::WebProvider,
+}
+
+impl WebQueryOrigin {
+    pub(super) fn new(root: &RootWindow, result: super::PinnedResultOrigin) -> Option<Self> {
+        let provider = result.web_query_projection()?.provider;
+        Some(Self { result, source: root.dashboard_source.clone(), settings_path: root.settings_path.clone(), provider })
+    }
+
+    pub(in crate::gpui_frontend) fn revision(&self) -> u64 { self.result.revision() }
+    pub(in crate::gpui_frontend) fn action(&self) -> &Action { self.result.action() }
+    pub(in crate::gpui_frontend) fn provider(&self) -> search_providers::WebProvider { self.provider }
+    pub(in crate::gpui_frontend) fn query(&self) -> Option<&str> { Some(self.result.web_query_projection()?.seed) }
+
+    pub(in crate::gpui_frontend) fn layout_current(&self) -> bool {
+        self.result.web_query_projection().is_some() && self.result.layout_current()
+    }
+
+    pub(in crate::gpui_frontend) fn current(&self, root: &RootWindow, window: &Window, cx: &App) -> bool {
+        Arc::ptr_eq(&root.dashboard_source, &self.source) && self.layout_current() && self.result.current(root, window, cx)
+    }
+
+    pub(in crate::gpui_frontend) fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
+        self.result.web_query_projection().is_some() && self.result.handoff_current(root, window)
+    }
+
+    pub(in crate::gpui_frontend) fn durable_claim(
+        &self, command: &multi_launcher::commands::ExternalCommand, guard: &external_launch::OmniGuard,
+    ) -> bool {
+        let Some(projection) = self.result.web_query_projection() else { return false; };
+        durable_web_claim(&self.source, &self.source.path(), std::path::Path::new(&self.settings_path), projection, command,
+            |slots| self.result.web_query_matches_slots(slots),
+            |snapshot| self.result.web_query_snapshot_current(snapshot),
+            || guard.effect_current())
+    }
 }
 
 #[derive(Clone)]

@@ -75,6 +75,7 @@ impl SearchSource {
     ) -> Option<Self> {
         let selected = content.get(row.index)?;
         if row.kind != FileKind::File
+            || !row.addresses_content_match()
             || selected.path != row.path
             || row.content_key.as_ref() != Some(&selected.key)
             || !matches!(&selected.key, FileSearchResultKey::Content { .. })
@@ -335,6 +336,7 @@ mod tests {
 
     fn row(path: &Path, kind: FileKind) -> SelectionReceipt {
         SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(5),
             search: SearchId(7),
             generation: 3,
@@ -488,6 +490,8 @@ mod tests {
         };
         assert!(source(&selected, &rows).is_none());
         selected.content_key = Some(rows[1].key.clone());
+        let file_group = SelectionReceipt { file_group: true, ..selected.clone() };
+        assert!(source(&file_group, &rows).is_none());
         let current = source(&selected, &rows).unwrap();
         assert_eq!(current.scope, RootScope::Directory);
         assert_eq!(current.roots, [root.clone()]);

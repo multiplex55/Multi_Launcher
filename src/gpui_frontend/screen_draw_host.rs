@@ -995,6 +995,9 @@ fn merge_idle_preference_entry(
             .map_err(anyhow::Error::msg)?.palette;
         for (index, color) in desired.palette.iter().enumerate() {
             if baseline.palette[index] != *color {
+                if palette[index] != baseline.palette[index] && palette[index] != *color {
+                    anyhow::bail!("Screen Draw color {} changed since it was opened.", index + 1);
+                }
                 palette[index] = *color;
             }
         }
@@ -1417,7 +1420,7 @@ mod tests {
         let ink = RgbaColor::rgba(7, 37, 77, 255);
         let mut concurrent = baseline.clone();
         concurrent.palette[0] = RgbaColor::rgba(9, 2, 3, 255);
-        let desired = LiveAction::Palette(23, ink).preferences(&baseline).unwrap();
+        let desired = LiveAction::Palette(23, baseline.palette[23], ink).preferences(&baseline).unwrap();
         let latest = serde_json::to_value(&concurrent).unwrap();
         let (merged, changed) = merge_idle_preference_entry(Some(&latest), &baseline, &desired).unwrap();
         assert!(changed);
@@ -1425,7 +1428,15 @@ mod tests {
         assert_eq!(restored.default_color, ink);
         assert_eq!(restored.palette[23], ink);
         assert_eq!(restored.palette[..23], concurrent.palette[..23]);
-        assert!(LiveAction::Palette(24, ink).preferences(&baseline).is_none());
+        assert!(LiveAction::Palette(24, baseline.palette[23], ink).preferences(&baseline).is_none());
+        let mut conflicting = concurrent.clone();
+        conflicting.palette[23] = RgbaColor::rgba(30, 20, 10, 255);
+        let conflicting = serde_json::to_value(conflicting).unwrap();
+        assert!(merge_idle_preference_entry(Some(&conflicting), &baseline, &desired).is_err());
+        let mut already_saved = concurrent;
+        already_saved.palette[23] = ink;
+        let already_saved = serde_json::to_value(already_saved).unwrap();
+        assert!(merge_idle_preference_entry(Some(&already_saved), &baseline, &desired).is_ok());
     }
 
     #[test]

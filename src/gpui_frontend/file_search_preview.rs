@@ -298,13 +298,8 @@ impl FileSearchPreview {
         &mut self, previous: &file_search::SelectionReceipt, current: file_search::SelectionReceipt,
         found: &multi_launcher::file_search::model::ContentMatch,
     ) -> bool {
-        if self.receipt != *previous
-            || previous.content_key.is_none() || current.content_key.is_none()
-            || self.found.as_ref() != Some(found)
-            || previous.path != current.path
-            || previous.owner != current.owner
-            || previous.search != current.search
-            || previous.generation != current.generation
+        if self.receipt != *previous || self.receipt.path.as_os_str() != previous.path.as_os_str()
+            || !file_search::sorted_preview_source_matches(previous, &current, self.found.as_ref(), found)
         { return false; }
         self.revoke_effect_lease();
         self.receipt = current;

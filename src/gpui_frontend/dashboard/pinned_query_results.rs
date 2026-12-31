@@ -209,6 +209,7 @@ impl StaticEngine {
 #[derive(Clone)]
 enum Engine {
     Static(StaticEngine),
+    QueryWeb(search_providers::WebProvider),
     QueryStatic { primary: &'static str, engines: Vec<StaticEngine>, panel: bool, settings: Arc<AtomicU64>, revision: u64 },
     Calendar(Arc<AtomicU64>, u64),
     History {
@@ -295,6 +296,12 @@ impl Provider {
         let providers = &root.search_catalog.providers;
         let id = cfg.engine().unwrap_or_default();
         let query_omni = matches!(cfg, Spec::QueryList(_)) && id == "omni_search";
+        let query_web = match cfg {
+            Spec::QueryList(config) => match query_list::route(&config.query) {
+                Some(query_list::Route::Web(provider)) => Some(provider), _ => None,
+            },
+            _ => None,
+        };
         let membership = plugin_editor::effective_membership(
             root.enabled_plugins.as_ref(),
             root.plugin_membership_pending,
@@ -328,6 +335,12 @@ impl Provider {
             && multi_launcher::settings::provider_search_capability_enabled(
                 root.enabled_capabilities.as_ref(), id), |engines| !engines.is_empty() || query_panel);
         let engine = match id {
+            _ if query_web.is_some() => query_web
+                .filter(|provider| enabled && !root.plugin_membership_uncertain
+                    && !root.pending_search_save.pending_for(id)
+                    && providers.plugins().filter(|plugin| plugin.name() == provider.plugin().name()).count() == 1)
+                .map(Engine::QueryWeb)
+                .unwrap_or(Engine::Unavailable),
             "text_case" | "unit_convert" | "timestamp" | "emoji" | "asciiart" | "date_arithmetic" if query_static.is_some() => Engine::QueryStatic {
                 primary: StaticEngine::from_name(id).map(StaticEngine::name).unwrap_or_default(),
                 engines: query_static.unwrap_or_default(),
@@ -390,6 +403,7 @@ impl Provider {
         let folders = || self.watch.folders_revision.load(Ordering::Acquire);
         match &self.engine {
             Engine::Static(_) => Stamp::Static,
+            Engine::QueryWeb(_) => Stamp::Static,
             Engine::QueryStatic { engines, panel, settings, revision, .. } if settings.load(Ordering::Acquire) == *revision =>
                 Stamp::QueryStatic(query_static_stamp(engines) | if *panel { 128 } else { 0 }, *revision),
             Engine::QueryStatic { .. } => Stamp::Unavailable,
@@ -479,6 +493,8 @@ impl Provider {
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
                 Engine::Static(engine) if engine.name() == id => Ok((engine.search(query), None)),
+                Engine::QueryWeb(provider) if matches!(config, Spec::QueryList(_)) && provider.plugin().name() == id =>
+                    Ok((provider.plugin().search(query), None)),
                 Engine::QueryStatic { primary, engines, panel, settings, revision }
                     if *primary == id && settings.load(Ordering::Acquire) == *revision => {
                     let mut actions = Vec::new();
@@ -587,13 +603,18 @@ impl Provider {
         let mut occurrences = HashMap::new();
         Ok(actions
             .into_iter()
-            .filter_map(|action| {
+            .enumerate()
+            .filter_map(|(index, action)| {
                 let source = projection
                     .as_ref()
                     .and_then(|view| view.source_for(&action))
                     .map(RowSource::Omni)
                     .or_else(|| direct_folder_source(folders.as_ref()?, &action))
                     .or_else(|| direct_bookmark_source(bookmarks.as_ref()?, &action));
+                let source = source.or_else(|| {
+                    let (Engine::QueryWeb(provider), Spec::QueryList(list)) = (&self.engine, config) else { return None; };
+                    query_web_source(*provider, list, index, &action)
+                });
                 let source = source.or_else(|| {
                     let Engine::Static(engine) = self.engine else { return None; };
                     static_engine_copy(engine, &action).map(RowSource::StaticCopy)
@@ -708,6 +729,7 @@ impl std::fmt::Debug for QueryCalendar {
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
     StaticCopy(String),
+    QueryWeb { provider: search_providers::WebProvider, command: ExternalCommand },
     QueryStaticCopy(StaticEngine, String),
     QueryConvertPanel,
     CalendarOpen,
@@ -731,6 +753,19 @@ enum RowSource {
         page: Arc<[FolderEntry]>,
         command: ExternalCommand,
     },
+}
+
+fn query_web_source(
+    provider: search_providers::WebProvider, config: &QueryListConfig, index: usize, action: &Action,
+) -> Option<RowSource> {
+    if index >= config.count
+        || query_list::route(&config.query) != Some(query_list::Route::Web(provider))
+        || !super::plugin_home::web_home_row(provider, &config.query, config.count, index, action, None, None)
+    { return None; }
+    let (external_launch::AssociationKind::Web(actual), command) =
+        external_launch::provider_association_by_name(provider.plugin().name(), action)?
+    else { return None; };
+    (actual == provider).then_some(RowSource::QueryWeb { provider, command })
 }
 
 fn persisted_bookmarks_match(store: &str, page: &[BookmarkEntry]) -> bool {
@@ -1265,6 +1300,7 @@ impl Origin {
             && (self.scope.config.click() == ClickBehavior::FillQuery
                 || self.folder_command().is_some()
                 || self.bookmark_command().is_some()
+                || self.web_query_projection().is_some()
                 || self.note_source().is_some()
                 || self.todo_source().is_some()
                 || self.todo_navigation().is_some()
@@ -1287,6 +1323,35 @@ impl Origin {
                 .visible()
                 .get(self.index)
                 .is_some_and(|row| Arc::ptr_eq(row, &self.row))
+    }
+
+    pub(super) fn web_query_projection(&self) -> Option<super::plugin_home::WebProjection<'_>> {
+        let (Spec::QueryList(config), Engine::QueryWeb(installed),
+            Some(RowSource::QueryWeb { provider, .. })) =
+            (self.scope.config.as_ref(), &self.publication.provider.engine, self.row.source.as_ref())
+        else { return None; };
+        if installed != provider || !self.published_row()
+            || query_web_source(*provider, config, self.index, self.action())
+                .as_ref() != self.row.source.as_ref()
+        { return None; }
+        Some(super::plugin_home::WebProjection {
+            provider: *provider, seed: &config.query, limit: config.count, index: self.index, action: self.action(),
+        })
+    }
+
+    pub(super) fn web_query_command(&self) -> Option<&ExternalCommand> {
+        self.web_query_projection()?;
+        let RowSource::QueryWeb { command, .. } = self.row.source.as_ref()? else { return None; };
+        Some(command)
+    }
+
+    pub(super) fn web_query_matches_slots(&self, slots: &[Slot]) -> bool {
+        self.web_query_projection().is_some() && self.scope.contains(slots)
+    }
+
+    pub(super) fn web_query_snapshot_current(&self, snapshot: &super::Snapshot) -> bool {
+        self.authority.load(Ordering::Acquire) && snapshot.generation == self.scope.generation
+            && self.web_query_matches_slots(&snapshot.slots)
     }
 
     pub(in crate::gpui_frontend) fn static_copy_text(&self) -> Option<&str> {
@@ -1484,7 +1549,7 @@ impl Origin {
         self.folder_command().is_some() && self.handoff_current(root, window)
     }
 
-    fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
+    pub(super) fn handoff_current(&self, root: &RootWindow, window: &Window) -> bool {
         Arc::ptr_eq(&root.dashboard_source, &self.scope.source)
             && Provider::installed(root, &self.scope.config).stamp() == self.publication.stamp
             && (if let Spec::Home { provider, .. } = self.scope.config.as_ref() {
@@ -1935,6 +2000,10 @@ impl RootWindow {
                     self.start_dashboard_pinned_folder(command, origin, window, cx);
                 } else if let Some(command) = origin.bookmark_command().cloned() {
                     self.start_dashboard_pinned_bookmark(command, origin, window, cx);
+                } else if let Some(command) = origin.web_query_command().cloned() {
+                    if let Some(web) = super::plugin_home::WebQueryOrigin::new(self, origin) {
+                        self.start_dashboard_web_query(command, web, window, cx);
+                    }
                 } else if let Some(entry) = origin.todo_source().cloned() {
                     self.open_pinned_todo(origin, entry, window, cx);
                 } else if let Some(command) = origin.todo_navigation() {
@@ -2248,6 +2317,40 @@ mod tests {
             engine: Engine::Unavailable,
             watch: Arc::new(omni_search::AssociationWatch::default()),
             actions: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn query_list_web_results_match_stock_and_cannot_claim_saved_shortcuts() {
+        use multi_launcher::plugin::search_filtered_plugins_with_origin;
+        use super::search_providers::WebProvider;
+        let providers = [
+            WebProvider::from_name("web_search").unwrap(), WebProvider::from_name("reddit").unwrap(),
+            WebProvider::from_name("runescape_search").unwrap(), WebProvider::from_name("weather").unwrap(),
+            WebProvider::from_name("wikipedia").unwrap(), WebProvider::from_name("youtube").unwrap(),
+        ];
+        for query in ["g 東京 café", "red café", "rs café", "osrs café", "weather 東京", "wiki café", "yt café"] {
+            let Some(super::query_list::Route::Web(web)) = super::query_list::route(query) else { panic!("missing web"); };
+            let config = super::QueryListConfig { query: query.into(), count: 1, ..Default::default() };
+            let spec = super::Spec::QueryList(config.clone());
+            let mut owner = provider();
+            owner.engine = Engine::QueryWeb(web);
+            let expected = search_filtered_plugins_with_origin(providers.iter().map(|provider| provider.plugin()), query, None, None);
+            let rows = owner.query(&spec).unwrap();
+            assert_eq!(rows.iter().map(|row| (web.plugin().name().to_owned(), row.action.clone())).collect::<Vec<_>>(), expected);
+            assert!(matches!(rows[0].source, Some(super::RowSource::QueryWeb { provider, .. }) if provider == web));
+            assert!(super::query_web_source(web, &config, 0, &rows[0].action).is_some());
+            assert!(super::query_web_source(web, &super::QueryListConfig { count: 0, ..config.clone() }, 0, &rows[0].action).is_none());
+            assert!(super::query_web_source(web, &config, 1, &rows[0].action).is_none());
+            let mut forged = rows[0].action.clone();
+            forged.args = Some("unexpected".into());
+            assert!(super::query_web_source(web, &config, 0, &forged).is_none());
+            let saved = super::QueryListConfig { query: "o list".into(), ..config.clone() };
+            assert!(super::external_launch::saved_url(&rows[0].action).is_some());
+            assert!(super::query_web_source(web, &saved, 0, &rows[0].action).is_none());
+            let excluded = super::QueryListConfig { query: format!("{query} kind:clipboard"), ..config };
+            assert!(super::query_web_source(web, &excluded, 0, &rows[0].action).is_none());
+            assert!(owner.query(&super::Spec::Pinned(Config::default())).is_err());
         }
     }
 

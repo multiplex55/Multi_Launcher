@@ -166,6 +166,8 @@ pub(super) struct SelectionReceipt {
     pub path: PathBuf,
     pub kind: FileKind,
     pub content_key: Option<FileSearchResultKey>,
+    // A file heading addresses the file, even when anchored to a content match.
+    file_group: bool,
 }
 
 fn known_result_kind(kind: FileKind) -> bool {
@@ -173,6 +175,12 @@ fn known_result_kind(kind: FileKind) -> bool {
 }
 
 impl SelectionReceipt {
+    fn addresses_content_match(&self) -> bool {
+        self.content_key.is_some() && !self.file_group
+    }
+
+    pub(super) fn is_file_group(&self) -> bool { self.file_group }
+
     fn matches_current(&self, other: &Self) -> bool {
         self == other && self.path.as_os_str() == other.path.as_os_str()
     }
@@ -185,6 +193,7 @@ impl SelectionReceipt {
             && self.path.as_os_str() == other.path.as_os_str()
             && self.kind == other.kind
             && self.content_key == other.content_key
+            && self.file_group == other.file_group
     }
 }
 
@@ -326,6 +335,33 @@ struct ContentRow {
     group_start: usize,
 }
 
+fn preview_match(receipt: &SelectionReceipt, rows: &[ContentRow]) -> Option<Option<ContentMatch>> {
+    let Some(key) = receipt.content_key.as_ref() else {
+        return (!receipt.file_group).then_some(None);
+    };
+    let row = rows.get(receipt.index)?;
+    if row.key != *key || row.path.as_os_str() != receipt.path.as_os_str() { return None; }
+    Some((!receipt.file_group).then(|| row.found.clone()))
+}
+
+pub(super) fn sorted_preview_source_matches(
+    previous: &SelectionReceipt, current: &SelectionReceipt,
+    previous_found: Option<&ContentMatch>, found: &ContentMatch,
+) -> bool {
+    let same_location = matches!((&previous.content_key, &current.content_key), (
+        Some(FileSearchResultKey::Content { path: a, line_number: al, byte_start: as_, byte_end: ae, .. }),
+        Some(FileSearchResultKey::Content { path: b, line_number: bl, byte_start: bs, byte_end: be, .. }),
+    ) if a == b && al == bl && as_ == bs && ae == be);
+    same_location && previous.kind == FileKind::File && current.kind == FileKind::File
+        && previous.file_group == current.file_group
+        && previous.path.as_os_str() == current.path.as_os_str()
+        && previous.owner == current.owner && previous.search == current.search
+        && previous.generation == current.generation && previous.kind == current.kind
+        && if previous.file_group {
+            previous.content_key == current.content_key && previous_found.is_none()
+        } else { previous_found == Some(found) }
+}
+
 fn match_excerpt(found: &ContentMatch) -> String {
     let line = &found.line;
     let mut split = found.byte_start.min(line.len());
@@ -382,7 +418,7 @@ fn typed_source(
 }
 
 #[derive(Clone)]
-enum PreviewReturnRole { Open, Toolbar, Content(FileSearchResultKey), Other }
+enum PreviewReturnRole { Open, Toolbar, Content(FileSearchResultKey), FileGroup(usize), Other }
 
 struct PopupPreviewReturn {
     source: SelectionReceipt,
@@ -479,6 +515,7 @@ pub(super) struct FileSearchView {
     preview_focus: FocusHandle,
     filename_focus: HashMap<usize, FocusHandle>,
     content_focus: HashMap<FileSearchResultKey, FocusHandle>,
+    content_group_focus: HashMap<usize, FocusHandle>,
     preview: Option<Entity<file_search_preview::FileSearchPreview>>,
     preview_source: Option<SelectionReceipt>,
     preview_popup: Option<AnyWindowHandle>,
@@ -616,6 +653,7 @@ impl FileSearchView {
             preview_focus: cx.focus_handle(),
             filename_focus: HashMap::new(),
             content_focus: HashMap::new(),
+            content_group_focus: HashMap::new(),
             preview: None,
             preview_source: None,
             preview_popup: None,
@@ -700,8 +738,12 @@ impl FileSearchView {
         self.preview_focus = cx.focus_handle();
         self.filename_focus.clear();
         self.content_focus.clear();
+        self.content_group_focus.clear();
         if let PreviewReturnRole::Content(key) = &self.preview_return_role {
             self.content_focus.insert(key.clone(), cx.focus_handle());
+        }
+        if let PreviewReturnRole::FileGroup(index) = &self.preview_return_role {
+            self.content_group_focus.insert(*index, cx.focus_handle());
         }
         self.term = term;
         self.restore_directory_rows(roots, window, cx);
@@ -838,6 +880,7 @@ impl FileSearchView {
                     PreviewReturnRole::Open => Some(self.open_focus.clone()),
                     PreviewReturnRole::Toolbar => Some(self.preview_focus.clone()),
                     PreviewReturnRole::Content(key) => self.content_focus.get(key).cloned(),
+                    PreviewReturnRole::FileGroup(index) => self.content_group_focus.get(index).cloned(),
                     PreviewReturnRole::Other => None,
                 }};
                 self.preview_needs_baseline = !child.read(cx).parent_matches(&mount);
@@ -1246,22 +1289,61 @@ impl FileSearchView {
             SearchKind::Filename => {
                 let row = self.results.get(index)?;
                 Some(SelectionReceipt {
-                    owner, search, generation: self.generation, selection_revision: self.selection_revision, index, path: row.path.clone(), kind: row.kind, content_key: None,
+                    owner, search, generation: self.generation, selection_revision: self.selection_revision, index, path: row.path.clone(), kind: row.kind, content_key: None, file_group: false,
                 })
             }
             SearchKind::Content => {
                 let row = self.content_rows.get(index)?;
                 Some(SelectionReceipt { owner, search, generation: self.generation, selection_revision: self.selection_revision, index,
-                    path: row.path.clone(), kind: FileKind::File, content_key: Some(row.key.clone()) })
+                    path: row.path.clone(), kind: FileKind::File, content_key: Some(row.key.clone()), file_group: false })
             }
         }
+    }
+
+    fn file_group_heading(&self, index: usize) -> bool {
+        if self.kind != SearchKind::Content { return false; }
+        let Some(position) = self.refinement.position(index) else { return false; };
+        let visible = self.visible_rows();
+        if !visible.contains(&position) { return false; }
+        let Some(row) = self.content_rows.get(index) else { return false; };
+        position == visible.start || self.content_rows
+            .get(self.refinement.original_index(position - 1))
+            .is_some_and(|previous| previous.group_start != row.group_start)
+    }
+
+    fn visible_file_group_heading(&self, index: usize) -> Option<usize> {
+        let row = self.content_rows.get(index)?;
+        let mut position = self.refinement.position(index)?;
+        let visible = self.visible_rows();
+        if !visible.contains(&position) { return None; }
+        while position > visible.start {
+            let previous = self.refinement.original_index(position - 1);
+            if self.content_rows.get(previous)?.group_start != row.group_start { break; }
+            position -= 1;
+        }
+        Some(self.refinement.original_index(position))
+    }
+
+    fn menu_row_receipt(&self, owner: EntityId, index: usize, file_group: bool) -> Option<SelectionReceipt> {
+        if file_group && !self.file_group_heading(index) { return None; }
+        let mut row = self.visible_row_receipt(owner, index)?;
+        if file_group && row.content_key.is_none() { return None; }
+        row.file_group = file_group;
+        Some(row)
+    }
+
+    fn raw_menu_row_receipt(&self, owner: EntityId, index: usize, file_group: bool) -> Option<SelectionReceipt> {
+        let mut row = self.raw_row_receipt(owner, index)?;
+        if file_group && row.content_key.is_none() { return None; }
+        row.file_group = file_group;
+        Some(row)
     }
 
     pub(super) fn preview_is_current(&self, child: EntityId, receipt: &SelectionReceipt) -> bool {
         self.open && installed_preview_source_current(
             self.preview_source.as_ref(),
             self.preview.as_ref().is_some_and(|preview| preview.entity_id() == child),
-            self.raw_row_receipt(self.owner, receipt.index).as_ref(),
+            self.raw_menu_row_receipt(self.owner, receipt.index, receipt.file_group).as_ref(),
             receipt,
         )
     }
@@ -1411,6 +1493,9 @@ impl FileSearchView {
     fn preview_role_for_focus(&self, focus: &FocusHandle) -> PreviewReturnRole {
         if &self.open_focus == focus { return PreviewReturnRole::Open; }
         if &self.preview_focus == focus { return PreviewReturnRole::Toolbar; }
+        if let Some(index) = self.content_group_focus.iter().find_map(|(index, candidate)| (candidate == focus).then_some(*index)) {
+            return PreviewReturnRole::FileGroup(index);
+        }
         self.content_focus.iter().find_map(|(key, candidate)| (candidate == focus).then(|| PreviewReturnRole::Content(key.clone())))
             .unwrap_or(PreviewReturnRole::Other)
     }
@@ -1466,10 +1551,7 @@ impl FileSearchView {
             cx.notify();
             return;
         }
-        let found = if receipt.content_key.is_some() {
-            let Some(row) = self.content_rows.get(receipt.index).filter(|row| Some(&row.key) == receipt.content_key.as_ref() && row.path == receipt.path) else { return; };
-            Some(row.found.clone())
-        } else { None };
+        let Some(found) = preview_match(&receipt, &self.content_rows) else { return; };
         let Some(permit) = self.admission.admit() else { return; };
         let return_scroll = self.outer_scroll.offset();
         let visibility = root_state.root_visibility.clone();
@@ -1756,10 +1838,7 @@ impl FileSearchView {
         if let Some(child) = self.preview.clone() {
             self.promote_inline_preview(child, receipt, return_focus, window, cx, false); return;
         }
-        let found = if receipt.content_key.is_some() {
-            let Some(row) = self.content_rows.get(receipt.index).filter(|row| Some(&row.key) == receipt.content_key.as_ref() && row.path == receipt.path) else { return; };
-            Some(row.found.clone())
-        } else { None };
+        let Some(found) = preview_match(&receipt, &self.content_rows) else { return; };
         let Some(permit) = self.admission.admit() else { return; };
         let request = multi_launcher::file_search::preview::PreviewRequest::from_search_result(
             &receipt.path,
@@ -2195,10 +2274,11 @@ impl FileSearchView {
     }
     pub(super) fn eligible_inspection_receipt(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
         self.receipt_is_current(receipt, owner)
-            && exact_inspection_file(receipt, self.visible_row_receipt(owner, receipt.index).as_ref())
+            && exact_inspection_file(receipt, self.menu_row_receipt(owner, receipt.index, receipt.file_group).as_ref())
             && match &receipt.content_key {
                 Some(key @ FileSearchResultKey::Content { .. }) => self.kind == SearchKind::Content
-                    && self.content_focus.contains_key(key),
+                    && if receipt.file_group { self.content_group_focus.contains_key(&receipt.index) }
+                        else { self.content_focus.contains_key(key) },
                 None => self.eligible_single_file_receipt(receipt, owner),
                 _ => false,
             }
@@ -2451,6 +2531,7 @@ impl FileSearchView {
         self.page = page;
         self.filename_focus.clear();
         self.content_focus.clear();
+        self.content_group_focus.clear();
         self.results_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
@@ -3174,7 +3255,9 @@ impl FileSearchView {
                 previous_group = Some(row.group_start);
                 div().flex_shrink_0().flex().flex_col()
                     .when_some(heading, |row, heading| {
-                        row.child(Label::new(heading).id(("file-search-content-heading", index)))
+                        row.child(self.render_file_group_menu_target(
+                            Label::new(heading).id(("file-search-content-heading", index)), position, index, cx,
+                        ))
                     })
                     .child(self.render_row_menu_target(button, position, index, None, cx))
                     .into_any_element()
@@ -3260,6 +3343,9 @@ impl Render for FileSearchView {
                 SearchKind::Content => {
                     let row = &self.content_rows[index];
                     self.content_focus.entry(row.key.clone()).or_insert_with(|| cx.focus_handle());
+                    if self.file_group_heading(index) {
+                        self.content_group_focus.entry(index).or_insert_with(|| cx.focus_handle());
+                    }
                 }
             }
         }
@@ -4414,7 +4500,7 @@ mod typed_tests {
         let path = PathBuf::from("owned/Café Selected.txt");
         let key = FileSearchResultKey::Content { path: PathIdentity::from_path(&path),
             line_number: 2, byte_start: 0, byte_end: 6, occurrence: 0 };
-        let row = SelectionReceipt { owner: EntityId::from(3), search: SearchId(11), generation: 6,
+        let row = SelectionReceipt { file_group: false, owner: EntityId::from(3), search: SearchId(11), generation: 6,
             selection_revision: 7, index: 1, path, kind: FileKind::File, content_key: Some(key) };
         assert!(exact_inspection_file(&row, Some(&row)));
         assert!(!exact_inspection_file(&row, None));
@@ -4437,6 +4523,52 @@ mod typed_tests {
     }
 
     #[test]
+    fn file_group_preview_is_file_level_and_sorted_remaps_keep_exact_identity() {
+        use super::{ContentRow, SelectionReceipt, preview_match, sorted_preview_source_matches};
+        use gpui_kit::EntityId;
+        use multi_launcher::file_search::model::{ContentMatch, FileKind, FileSearchResultKey, PathIdentity, SearchId};
+
+        let path = PathBuf::from("owned/Café.txt");
+        let found = ContentMatch::new(23, "  hit".into(), 2, 5);
+        let key = FileSearchResultKey::Content { path: PathIdentity::from_path(&path), line_number: 23,
+            byte_start: 2, byte_end: 5, occurrence: 0 };
+        let rows = [ContentRow { path: path.clone(), key: key.clone(), found: found.clone(),
+            heading: String::new(), group_start: 0 }];
+        let matched = SelectionReceipt { owner: EntityId::from(3), search: SearchId(11), generation: 6,
+            selection_revision: 7, index: 0, path, kind: FileKind::File, content_key: Some(key), file_group: false };
+        let group = SelectionReceipt { file_group: true, ..matched.clone() };
+        assert_eq!(preview_match(&matched, &rows).flatten(), Some(found.clone()));
+        assert!(matches!(preview_match(&group, &rows), Some(None)));
+        assert!(!group.addresses_content_match());
+        assert!(matched.addresses_content_match());
+        assert!(!group.same_result(&matched));
+
+        let moved = SelectionReceipt { index: 4, selection_revision: 8, ..group.clone() };
+        assert!(sorted_preview_source_matches(&group, &moved, None, &found));
+        assert!(sorted_preview_source_matches(&matched, &matched, Some(&found), &found));
+        assert!(!sorted_preview_source_matches(&group, &moved, Some(&found), &found));
+        assert!(!sorted_preview_source_matches(&group, &matched, None, &found));
+        for stale in [
+            SelectionReceipt { path: PathBuf::from("owned/./Café.txt"), ..moved.clone() },
+            SelectionReceipt { owner: EntityId::from(4), ..moved.clone() },
+            SelectionReceipt { search: SearchId(12), ..moved.clone() },
+            SelectionReceipt { generation: 7, ..moved.clone() },
+            SelectionReceipt { content_key: None, ..moved.clone() },
+            SelectionReceipt { kind: FileKind::Directory, ..moved.clone() },
+        ] {
+            assert!(!sorted_preview_source_matches(&group, &stale, None, &found));
+        }
+        let mut wrong_key = moved.clone();
+        if let Some(FileSearchResultKey::Content { line_number, .. }) = &mut wrong_key.content_key {
+            *line_number += 1;
+        }
+        assert!(!sorted_preview_source_matches(&group, &wrong_key, None, &found));
+        assert!(!sorted_preview_source_matches(&matched, &wrong_key, Some(&found), &found));
+        let wrong_path = SelectionReceipt { path: PathBuf::from("owned/./Café.txt"), ..group };
+        assert!(preview_match(&wrong_path, &rows).is_none());
+    }
+
+    #[test]
     fn installed_preview_keeps_its_result_but_never_reads_a_different_raw_row() {
         use super::{SelectionReceipt, installed_preview_source_current};
         use gpui_kit::EntityId;
@@ -4444,7 +4576,7 @@ mod typed_tests {
         let path = PathBuf::from("owned/exact.txt");
         let key = FileSearchResultKey::Content { path: PathIdentity::from_path(&path),
             line_number: 2, byte_start: 1, byte_end: 2, occurrence: 0 };
-        let original = SelectionReceipt { owner: EntityId::from(3), search: SearchId(11), generation: 6,
+        let original = SelectionReceipt { file_group: false, owner: EntityId::from(3), search: SearchId(11), generation: 6,
             selection_revision: 7, index: 1, path, kind: FileKind::File, content_key: Some(key) };
         let refined = SelectionReceipt { selection_revision: 8, ..original.clone() };
         assert_ne!(original, refined);

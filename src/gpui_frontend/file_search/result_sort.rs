@@ -78,7 +78,7 @@ impl SortIdentity {
         let Some((path, found)) = &self.content else {
             return keyed;
         };
-        let exact = |row: &ContentRow| &row.path == path && &row.found == found;
+        let exact = |row: &ContentRow| row.path.as_os_str() == path.as_os_str() && &row.found == found;
         if keyed.and_then(|index| rows.get(index)).is_some_and(exact) {
             return keyed;
         }
@@ -132,9 +132,13 @@ impl FileSearchView {
             .collect();
         let preview = self.preview_source.as_ref().and_then(|source| {
             let row = self.content_rows.get(source.index)?;
-            (source.content_key.as_ref() == Some(&row.key) && source.path == row.path)
+            (source.content_key.as_ref() == Some(&row.key) && source.path.as_os_str() == row.path.as_os_str())
                 .then(|| SortIdentity::content(row))
         });
+        let group_focus: Vec<_> = std::mem::take(&mut self.content_group_focus)
+            .into_iter()
+            .filter_map(|(index, focus)| self.content_rows.get(index).map(|row| (SortIdentity::content(row), focus)))
+            .collect();
         let mut content_focus = std::mem::take(&mut self.content_focus);
         let content_focus: Vec<_> = self
             .content_rows
@@ -216,8 +220,25 @@ impl FileSearchView {
             self.results_scroll
                 .scroll_to_item(position % MOUNTED_ROWS + header);
         }
+        self.content_group_focus = group_focus.into_iter().filter_map(|(identity, focus)| {
+            let index = identity.resolve(&indices, &self.content_rows)?;
+            Some((self.visible_file_group_heading(index)?, focus))
+        }).collect();
         let preview = preview.and_then(|identity| identity.resolve(&indices, &self.content_rows));
         self.remap_sorted_preview(preview, cx);
+        if matches!(self.preview_return_role, PreviewReturnRole::FileGroup(_)) {
+            if let Some(index) = self.preview_source.as_ref().filter(|source| source.is_file_group())
+                .and_then(|source| self.visible_file_group_heading(source.index))
+            {
+                self.preview_return_role = PreviewReturnRole::FileGroup(index);
+            } else {
+                self.preview_return_role = PreviewReturnRole::Other;
+                if let Some(preview) = self.preview.as_ref() {
+                    let focus = self.term.focus_handle(cx);
+                    preview.update(cx, |preview, _| preview.retarget_return(focus));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -230,7 +251,7 @@ impl FileSearchView {
         };
         let current = index.and_then(|index| {
             let found = self.content_rows.get(index)?.found.clone();
-            Some((self.raw_row_receipt(previous.owner, index)?, found))
+            Some((self.raw_menu_row_receipt(previous.owner, index, previous.is_file_group())?, found))
         });
         if !self.preview_host_pending
             && let Some(child) = self.preview.clone()

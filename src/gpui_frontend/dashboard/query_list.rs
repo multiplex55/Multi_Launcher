@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case, conv/convert, ts/tsm, date, emoji and ascii.";
+const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case, conv/convert, ts/tsm, date, emoji, ascii, g, red, rs/osrs, weather, wiki and yt.";
 const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
 const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
@@ -22,6 +22,7 @@ pub(super) enum Route {
     Notes,
     Todos,
     Static(&'static str),
+    Web(search_providers::WebProvider),
 }
 
 impl Route {
@@ -33,6 +34,7 @@ impl Route {
             Self::Notes => "notes",
             Self::Todos => "todo",
             Self::Static(id) => id,
+            Self::Web(provider) => provider.plugin().name(),
         }
     }
 
@@ -43,7 +45,7 @@ impl Route {
             Self::Omni => OMNI_DISABLED,
             Self::Notes => NOTES_DISABLED,
             Self::Todos => TODOS_DISABLED,
-            Self::Static(_) => "Provider search is disabled in plugin settings.",
+            Self::Static(_) | Self::Web(_) => "Provider search is disabled in plugin settings.",
         }
     }
 
@@ -54,7 +56,7 @@ impl Route {
             Self::Omni => OMNI_UNAVAILABLE,
             Self::Notes => NOTES_UNAVAILABLE,
             Self::Todos => TODOS_UNAVAILABLE,
-            Self::Static(_) => "Provider search is unavailable.",
+            Self::Static(_) | Self::Web(_) => "Provider search is unavailable.",
         }
     }
 }
@@ -63,6 +65,14 @@ fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let (clean, filters) = split_action_filters(query.trim());
     let mut tokens = clean.split_whitespace();
     let provider = tokens.next()?;
+    let web = match provider.to_ascii_lowercase().as_str() {
+        "g" => Some("web_search"), "red" => Some("reddit"),
+        "rs" | "osrs" => Some("runescape_search"), "weather" => Some("weather"),
+        "wiki" => Some("wikipedia"), "yt" => Some("youtube"), _ => None,
+    }.and_then(search_providers::WebProvider::from_name);
+    if let Some(web) = web {
+        return Some((Route::Web(web), clean, filters));
+    }
     if provider.eq_ignore_ascii_case("case") || provider.eq_ignore_ascii_case("conv")
         || provider.eq_ignore_ascii_case("convert")
     {
@@ -250,6 +260,37 @@ mod tests {
     };
     use multi_launcher::dashboard::widgets::RefreshMode;
     use std::time::Duration;
+
+    #[::core::prelude::v1::test]
+    fn web_queries_preserve_stock_terms_filters_and_provider_identity() {
+        for (seed, name, wire) in [
+            (" g 東京 café !kind:other ", "web_search", "g 東京 café"),
+            (" RED  café 東京 ", "reddit", "RED café 東京"),
+            (" rs café ", "runescape_search", "rs café"),
+            (" OSRS café ", "runescape_search", "OSRS café"),
+            (" weather 東京 ", "weather", "weather 東京"),
+            (" wiki café ", "wikipedia", "wiki café"),
+            (" yt café ", "youtube", "yt café"),
+        ] {
+            let config = QueryListConfig { query: seed.into(), ..Default::default() };
+            let Some(super::Route::Web(provider)) = super::route(seed) else { panic!("missing web route"); };
+            assert_eq!(provider.plugin().name(), name);
+            let (rows, ()) = read(&config, true, |id, query| {
+                assert_eq!((id, query), (name, wire));
+                Ok((provider.plugin().search(query), ()))
+            }).unwrap();
+            assert_eq!(rows.len(), 1, "{seed}");
+            assert!(rows[0].action.starts_with("https://"));
+            assert!(read::<()>(&config, false, |_, _| panic!("disabled provider")).is_err());
+        }
+        for seed in ["google foo", "redd foo", "wikiX foo", "o list https://example.test", "https://example.test"] {
+            assert!(!matches!(super::route(seed), Some(super::Route::Web(_))), "{seed}");
+        }
+        let config = QueryListConfig { query: "g test kind:clipboard".into(), ..Default::default() };
+        let Some(super::Route::Web(provider)) = super::route(&config.query) else { panic!("missing web route"); };
+        let (rows, ()) = read(&config, true, |_, query| Ok((provider.plugin().search(query), ()))).unwrap();
+        assert!(rows.is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn additional_static_prefixes_keep_literal_terms_and_filters() {

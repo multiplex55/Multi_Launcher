@@ -20,6 +20,14 @@ use multi_launcher::{
 pub(super) type Mount = (WindowId, NativeWindow);
 pub(super) const WAIT: &str = "Wait for Screen Draw to finish closing before continuing.";
 
+fn palette_target_current(action: SessionAction, settings: &multi_launcher::screen_draw::ScreenDrawSettings) -> bool {
+    match action {
+        SessionAction::Live(_, LiveAction::Palette(index, expected, _)) =>
+            settings.palette.get(index) == Some(&expected),
+        _ => true,
+    }
+}
+
 pub(super) struct Session {
     generation: ScreenDrawGeneration,
     pub(super) search_publication: Option<u64>,
@@ -627,8 +635,7 @@ impl Session {
             || !owners_match(exclusive_owners(), true)
             || controller.state().generation() != Some(generation)
             || matches!(action, SessionAction::Live(mode, _) if controller.runtime_state().map(|s| s.mode) != Some(mode))
-            || matches!(action, SessionAction::Live(_, LiveAction::Palette(_, ink))
-                if controller.runtime_state().map(|s| s.color) != Some(ink))
+            || !palette_target_current(action, controller.settings())
             || !action.allowed(controller.state(), controller.export_in_flight())
         {
             return Err("The Screen Draw action is no longer available.".into());
@@ -640,7 +647,7 @@ impl Session {
                 return Ok(());
             }
             SessionAction::Live(_, action) => match action {
-                LiveAction::Palette(_, color) => controller.set_color(color),
+                LiveAction::Palette(_, _, color) => controller.set_color(color),
                 LiveAction::Tool(tool) => controller.set_tool(tool),
                 LiveAction::Color(color) => controller.set_color(color),
                 LiveAction::Thickness(value) => controller.set_thickness(value),
@@ -1217,6 +1224,27 @@ mod tests {
         task::{Context as FutureContext, Poll, Waker},
         time::Duration,
     };
+
+    #[test]
+    fn screen_draw_palette_admission_checks_the_expected_slot_not_the_active_ink() {
+        use super::{LiveAction, SessionAction, palette_target_current};
+        use multi_launcher::screen_draw::{RgbaColor, ScreenDrawMode, ScreenDrawSettings};
+
+        let settings = ScreenDrawSettings::default();
+        let new = RgbaColor::rgba(17, 93, 201, 127);
+        let edit = |index, expected| SessionAction::Live(
+            ScreenDrawMode::Drawing, LiveAction::Palette(index, expected, new),
+        );
+        assert!(palette_target_current(edit(23, settings.palette[23]), &settings));
+        assert!(!palette_target_current(edit(23, new), &settings));
+        assert!(!palette_target_current(edit(24, settings.palette[23]), &settings));
+        let mut changed = settings.clone();
+        changed.palette[23] = new;
+        assert!(!palette_target_current(edit(23, settings.palette[23]), &changed));
+        assert!(palette_target_current(
+            SessionAction::Live(ScreenDrawMode::Drawing, LiveAction::Color(new)), &changed,
+        ));
+    }
 
     #[test]
     fn screen_draw_activation_requires_reconciled_membership() {

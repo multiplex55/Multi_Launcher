@@ -84,6 +84,9 @@ fn section_allows_effect(section: Section, kind: EffectKind) -> bool {
         _ => false,
     }
 }
+fn section_has_preview_wrap_control(section: Section) -> bool {
+    matches!(section, Section::Modify | Section::Templates | Section::SavedPipelines)
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EffectReceipt {
     source: u64,
@@ -3173,7 +3176,7 @@ impl ClipboardModifyView {
         if let Some(summary) = summary {
             panel = panel.child(Label::new(summary));
         }
-        if matches!(self.section, Section::Modify | Section::Templates) {
+        if section_has_preview_wrap_control(self.section) {
             let mount = self.mount.clone();
             let section = self.section;
             let revision = self.section_revision;
@@ -4557,6 +4560,16 @@ mod tests {
             EffectKind::ApplyClose
         ));
         assert!(!section_allows_effect(Section::Help, EffectKind::Apply));
+    }
+    #[test]
+    fn preview_wrap_control_is_available_for_saved_pipeline_results() {
+        use super::{Section, section_has_preview_wrap_control};
+        for section in [Section::Modify, Section::Templates, Section::SavedPipelines] {
+            assert!(section_has_preview_wrap_control(section));
+        }
+        for section in [Section::ManageTemplates, Section::ManagePipelines, Section::Help] {
+            assert!(!section_has_preview_wrap_control(section));
+        }
     }
     #[test]
     fn pipeline_stage_receipts_reject_old_section_and_mount() {

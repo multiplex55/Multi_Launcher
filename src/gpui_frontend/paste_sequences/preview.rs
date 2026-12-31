@@ -20,6 +20,13 @@ enum ReadyDispatch {
 
 const AUTOSTART_RETRY: &str = "Playback did not start. Select Start to retry.";
 
+fn context_caption(origin: Option<&str>) -> String {
+    match origin {
+        Some(label) => format!("Template context captured from: {label}"),
+        None => "No origin needed; start playback, then focus an eligible application.".into(),
+    }
+}
+
 impl PrepareIntent {
     fn dispatch_ready(self, current_generation: Option<u64>, start: impl FnOnce() -> bool) -> ReadyDispatch {
         let generation = match self {
@@ -310,10 +317,8 @@ impl PasteSequencesView {
     }
 
     pub(super) fn preview_context_label(&self) -> Option<Label> {
-        self.invocation
-            .as_ref()
-            .and_then(SequenceInvocationContext::origin_label)
-            .map(|label| Label::new(format!("Template context captured from: {label}")))
+        let origin = self.invocation.as_ref().and_then(SequenceInvocationContext::origin_label);
+        Some(Label::new(context_caption(origin)))
     }
 
     #[inline(never)]
@@ -418,6 +423,12 @@ mod tests {
     };
     use multi_launcher::paste_sequence::{PlaybackMode, SequenceDraft, SequenceStore, Step};
     use std::sync::Arc;
+
+    #[test]
+    fn paste_context_caption_distinguishes_captured_origin_from_no_origin() {
+        assert_eq!(super::context_caption(Some("Editor")), "Template context captured from: Editor");
+        assert_eq!(super::context_caption(None), "No origin needed; start playback, then focus an eligible application.");
+    }
 
     #[test]
     fn paste_run_preflight_is_memory_only_and_autostarts_only_current_intents() {

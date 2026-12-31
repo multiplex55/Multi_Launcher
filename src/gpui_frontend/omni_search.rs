@@ -517,6 +517,8 @@ fn saved_opener(
         ("json_utility:open", InstalledSearchRoute::JsonUtility(multi_launcher::commands::JsonUtilityIntent::General)) => "json_utility",
         ("markdown:studio", InstalledSearchRoute::MarkdownStudio) => "markdown_studio",
         ("diagram:studio", InstalledSearchRoute::DiagramStudio) => "diagram_studio",
+        ("settings:dialog", InstalledSearchRoute::Settings) => "settings",
+        ("help:show", InstalledSearchRoute::Help) => "help",
         _ => return None,
     };
     (enabled.is_none_or(|plugins| plugins.contains(provider))
@@ -1034,6 +1036,23 @@ mod tests {
     };
 
     #[test]
+    fn omni_saved_settings_and_help_accept_stock_payload_free_actions() {
+        use super::{ActivationSource, saved_opener};
+        use multi_launcher::plugin::Plugin;
+        let mut owner = Owner::default();
+        let (generation, _) = owner.begin();
+        let settings = multi_launcher::plugins::settings::SettingsPlugin.commands().remove(0);
+        let help = multi_launcher::plugins::help::HelpPlugin.search("help").remove(0);
+        for (row, provider) in [(settings, "settings"), (help, "help")] {
+            let child = OmniSource::App { generation, ordinal: 0 };
+            let saved = std::slice::from_ref(&row);
+            let enabled = HashSet::from([provider.to_owned()]);
+            assert_eq!(saved_opener(&child, &row, saved, &owner, Some(&enabled), None,
+                ActivationSource::Click).map(|entry| entry.0), Some(provider));
+        }
+    }
+
+    #[test]
     fn omni_saved_opener_requires_exact_live_saved_ordinal_and_passive_command() {
         use super::{ActivationSource, saved_opener};
         let mut owner = Owner::default();
@@ -1047,6 +1066,7 @@ mod tests {
             ("regex:open", "regex_tester"), ("xml:open", "xml_toolkit"),
             ("json_utility:open", "json_utility"), ("markdown:studio", "markdown_studio"),
             ("diagram:studio", "diagram_studio"),
+            ("settings:dialog", "settings"), ("help:show", "help"),
         ] {
             let row = action(wire);
             let saved = std::slice::from_ref(&row);
@@ -1064,6 +1084,7 @@ mod tests {
         assert!(saved_opener(&child, &row, &[], &owner, None, None, click).is_none());
         for bad in [
             Action { args: Some("{}".into()), ..row.clone() }, action("json_utility:minify"),
+            action("settings:search"), action("query:help"),
             action("screen_draw:toolbar"), action("queryexec:hash"),
         ] {
             assert!(saved_opener(&child, &bad, std::slice::from_ref(&bad), &owner, None, None, click).is_none());

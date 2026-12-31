@@ -1,7 +1,7 @@
 //! Shared payload-free dialog openers for checked pinned and frequent commands.
 use super::*;
 use multi_launcher::commands::{
-    DataCommand, DiffCommand, HotFolderCommand, JsonUtilityCommand, JsonUtilityIntent, MultiManagerCommand,
+    DataCommand, DiffCommand, HotFolderCommand, JsonUtilityCommand, JsonUtilityIntent, MacroCommand, MultiManagerCommand,
     TableUtilityCommand, TimerCommand, XmlToolkitCommand,
 };
 use multi_launcher::diff::query::{DiffOpenPayload, OPEN_PREFIX, encode_payload};
@@ -60,6 +60,7 @@ pub(in crate::gpui_frontend::dashboard) enum Route {
     ImageCompare,
     BlankDiff,
     MultiManager,
+    MkMacro,
     HotFolder,
     FolderSize,
     DuplicateFinder,
@@ -106,6 +107,7 @@ impl Route {
                 | "timer:dialog:alarm"
                 | "imgdiff:open"
                 | "mm:open"
+                | "mkmacro:dialog"
                 | "hotfolder:open"
                 | "foldersize:open"
                 | "dff:open"
@@ -145,6 +147,7 @@ impl Route {
             Command::Dialog(DialogCommand::ImageCompare) => Some(Self::ImageCompare),
             Command::Diff(DiffCommand::Open(DiffOpenPayload { left: None, right: None })) => Some(Self::BlankDiff),
             Command::MultiManager(MultiManagerCommand::Open) => Some(Self::MultiManager),
+            Command::Macro(MacroCommand::MkDialog) => Some(Self::MkMacro),
             Command::HotFolder(HotFolderCommand::Open) => Some(Self::HotFolder),
             Command::Dialog(DialogCommand::FolderSize) => Some(Self::FolderSize),
             Command::Dialog(DialogCommand::DuplicateFinder) => Some(Self::DuplicateFinder),
@@ -215,6 +218,7 @@ impl Route {
             Self::ImageCompare => "image_compare",
             Self::BlankDiff => "diff",
             Self::MultiManager => "MultiManager",
+            Self::MkMacro => "mkmacro",
             Self::HotFolder => "hotfolder",
             Self::FolderSize => "folder_size",
             Self::DuplicateFinder => "duplicate_finder",
@@ -270,6 +274,7 @@ impl Route {
             | Self::Alarm
             | Self::ImageCompare
             | Self::MultiManager
+            | Self::MkMacro
             | Self::FolderSize
             | Self::DuplicateFinder
             | Self::SearchReplace => Some(&action.label),
@@ -350,6 +355,7 @@ impl Route {
             Self::ImageCompare => root.open_image_compare(window, cx),
             Self::BlankDiff => root.open_diff_view(DiffOpenPayload { left: None, right: None }, window, cx),
             Self::MultiManager => root.open_multi_manager(window, cx),
+            Self::MkMacro => root.open_mkmacro(window, cx),
             Self::HotFolder => root.open_hotfolder_view(window, cx),
             Self::FolderSize => root.open_folder_size(window, cx),
             Self::DuplicateFinder => root.open_duplicate_finder(window, cx),
@@ -406,6 +412,29 @@ mod tests {
                 Route::classify(&action).unwrap().search_label(&action),
                 None
             );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_editor_route_opens_only_the_stock_passive_dialog() {
+        let opener = multi_launcher::plugins::mkmacro::open_action();
+        assert_eq!(Route::classify(&opener), Some(Route::MkMacro));
+        assert_eq!(Route::MkMacro.provider(), "mkmacro");
+        assert_eq!(Route::MkMacro.search_label(&opener), Some(opener.label.as_str()));
+        assert_eq!(
+            query_set_outcome_text(&CommandOutcome::query(opener.label.clone())),
+            Some(opener.label.as_str())
+        );
+        let enabled = HashSet::from(["mkmacro".to_owned()]);
+        assert!(Route::MkMacro.permitted(Some(&enabled), None));
+        assert!(!Route::MkMacro.permitted(Some(&HashSet::new()), None));
+        let denied = HashMap::from([("mkmacro".to_owned(), Vec::new())]);
+        assert!(!Route::MkMacro.permitted(Some(&enabled), Some(&denied)));
+        let mut payload = opener.clone();
+        payload.args = Some(String::new());
+        assert_eq!(Route::classify(&payload), None);
+        for wire in ["mkmacro:run:1", "mkmacro:record", "mkmacro:dialog ", "macro:dialog", "paste:open"] {
+            assert_eq!(Route::classify(&pin(wire)), None);
         }
     }
 

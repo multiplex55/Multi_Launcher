@@ -499,6 +499,7 @@ mod tests {
             occurrence,
         };
         let row = SelectionReceipt {
+            file_group: false,
             owner: EntityId::from(3),
             search: SearchId(7),
             generation: 8,
