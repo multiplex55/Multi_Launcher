@@ -349,6 +349,23 @@ pub trait ClipboardBackend: Send + Sync {
         unsupported_context("clipboard", "publish image")
     }
 }
+
+/// The explicit editor may opt into text clipboard operations without gaining
+/// the image or other production backends. Construction performs no OS access.
+pub fn production_text_clipboard_backend() -> Arc<dyn ClipboardBackend> {
+    struct TextClipboard;
+    impl ClipboardBackend for TextClipboard {
+        fn snapshot_text(&self) -> ExecResult<String> {
+            ProductionClipboard.snapshot_text()
+        }
+
+        fn set_text(&self, text: &str) -> ExecResult {
+            ProductionClipboard.set_text(text)
+        }
+    }
+    Arc::new(TextClipboard)
+}
+
 pub trait ScreenshotEncoder: Send + Sync {
     fn encode(&self, image: &CapturedRegion, format: MkScreenshotFormat) -> ExecResult<Vec<u8>>;
 }

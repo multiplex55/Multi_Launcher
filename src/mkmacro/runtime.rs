@@ -490,6 +490,7 @@ pub struct PreparedExplicitRun {
     baseline: super::MkMacroAuthoringBaseline,
     process_pins: editor_effects::ProcessPins,
     window_backend: Option<Arc<dyn super::WindowBackend>>,
+    clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
     kind: ExplicitRunKind,
     mode: ExplicitRunMode,
     subset: MkInvocationSubset,
@@ -497,6 +498,37 @@ pub struct PreparedExplicitRun {
 }
 
 impl PreparedExplicitRun {
+    /// Check a whole-editor text clipboard run without accessing the clipboard.
+    pub fn check_editor_clipboard_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_effects::check_clipboard(document, id).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Compile structural flow before saving an edited clipboard macro.
+    pub fn validate_editor_clipboard_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        editor_effects::compile_clipboard(document, id).map(|_| ExplicitRunKind::NoInput)
+    }
+
+    /// Prepare a whole-editor run with text clipboard authority for this run only.
+    pub fn compile_editor_clipboard_with_backend(
+        baseline: &super::MkMacroAuthoringBaseline,
+        id: u64,
+        debug: bool,
+        arguments: MkInvocationValues,
+        clipboard: Arc<dyn super::ClipboardBackend>,
+    ) -> ExecResult<Self> {
+        let (expected, program) = editor_effects::compile_clipboard(baseline.document(), id)?;
+        let prepared = super::prepare_parameters(
+            &expected.signature.parameters, &expected.signature.outputs, &arguments,
+        )?;
+        prepared.clone().into_variables(&expected.signature.parameters)?;
+        Ok(Self {
+            expected, program, baseline: baseline.clone(), process_pins: Default::default(),
+            window_backend: None, clipboard_backend: Some(clipboard), kind: ExplicitRunKind::NoInput,
+            mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
+            subset: MkInvocationSubset::Whole, arguments: prepared.values,
+        })
+    }
+
     /// Validate a specific editor-only window mutation target. Call this at
     /// the mutation boundary, where the frontend can also protect its own host.
     pub fn check_editor_window_matcher(matcher: &super::MkWindowMatcher) -> ExecResult {
@@ -560,7 +592,7 @@ impl PreparedExplicitRun {
         )?;
         prepared.clone().into_variables(&expected.signature.parameters)?;
         Ok(Self {
-            expected, program, baseline: baseline.clone(), process_pins, window_backend, kind: ExplicitRunKind::NoInput,
+            expected, program, baseline: baseline.clone(), process_pins, window_backend, clipboard_backend: None, kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: MkInvocationSubset::Whole, arguments: prepared.values,
         })
@@ -606,6 +638,7 @@ impl PreparedExplicitRun {
             baseline: baseline.clone(),
             process_pins: Default::default(),
             window_backend: None,
+            clipboard_backend: None,
             kind: ExplicitRunKind::NoInput,
             mode: if debug { ExplicitRunMode::Debug } else { ExplicitRunMode::Run },
             subset: subset.clone(),
@@ -871,7 +904,7 @@ impl PreparedExplicitRun {
         };
         invocation.subset = subset.clone();
         let program = super::invocation::compile_invocation_program(document, &invocation)?;
-        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, kind, mode, subset, arguments: prepared.values })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), process_pins: Default::default(), window_backend: None, clipboard_backend: None, kind, mode, subset, arguments: prepared.values })
     }
 
     pub fn kind(&self) -> ExplicitRunKind { self.kind }
@@ -966,16 +999,18 @@ struct OwnedRunStartGate {
     wake: Condvar,
     process_pins: Mutex<Option<editor_effects::ProcessPins>>,
     window_backend: Mutex<Option<Arc<dyn super::WindowBackend>>>,
+    clipboard_backend: Mutex<Option<Arc<dyn super::ClipboardBackend>>>,
 }
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
-        Self::with_editor_resources(Default::default(), None)
+        Self::with_editor_resources(Default::default(), None, None)
     }
 
     fn with_editor_resources(
         process_pins: editor_effects::ProcessPins,
         window_backend: Option<Arc<dyn super::WindowBackend>>,
+        clipboard_backend: Option<Arc<dyn super::ClipboardBackend>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: AtomicU8::new(OWNED_RUN_PENDING),
@@ -983,6 +1018,7 @@ impl OwnedRunStartGate {
             wake: Condvar::new(),
             process_pins: Mutex::new(Some(process_pins)),
             window_backend: Mutex::new(window_backend),
+            clipboard_backend: Mutex::new(clipboard_backend),
         })
     }
 
@@ -992,6 +1028,10 @@ impl OwnedRunStartGate {
 
     fn take_window_backend(&self) -> Option<Arc<dyn super::WindowBackend>> {
         self.window_backend.lock().unwrap().take()
+    }
+
+    fn take_clipboard_backend(&self) -> Option<Arc<dyn super::ClipboardBackend>> {
+        self.clipboard_backend.lock().unwrap().take()
     }
 
     fn transition(&self, next: u8) -> bool {
@@ -1163,6 +1203,10 @@ impl MacroRuntime {
         current: impl Fn() -> bool + Send + Sync + 'static,
         source: InvocationSource,
     ) -> ExecResult<ExplicitRun> {
+        if prepared.clipboard_backend.is_some() && source != InvocationSource::MacroDialog {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                "Text clipboard authority requires an explicit macro editor run."));
+        }
         if prepared.kind() == ExplicitRunKind::Prompt && !self.checked_prompts {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "The runtime prompt presenter is unavailable."));
@@ -1175,7 +1219,9 @@ impl MacroRuntime {
         let keyboard_current = current.clone();
         let keyboard = ExplicitKeyboardRun::admit(prepared.kind(), target, move || keyboard_current())?;
         let (completion_tx, completion) = mpsc::sync_channel(1);
-        let start_gate = OwnedRunStartGate::with_editor_resources(prepared.process_pins, prepared.window_backend);
+        let start_gate = OwnedRunStartGate::with_editor_resources(
+            prepared.process_pins, prepared.window_backend, prepared.clipboard_backend,
+        );
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
                 macro_id: prepared.expected.id,
@@ -2639,6 +2685,7 @@ fn run_one(
     // pauses and delays. A retained UI run handle must not keep them open later.
     let process_pins = owned_start_gate.as_ref().and_then(|gate| gate.take_process_pins());
     let window_backend = owned_start_gate.as_ref().and_then(|gate| gate.take_window_backend());
+    let clipboard_backend = owned_start_gate.as_ref().and_then(|gate| gate.take_clipboard_backend());
     let activity = shared
         .admission
         .lock()
@@ -2806,6 +2853,9 @@ fn run_one(
             };
             if let Some(windows) = window_backend.as_ref() {
                 run_backends.window = windows.clone();
+            }
+            if let Some(clipboard) = clipboard_backend.as_ref() {
+                run_backends.clipboard = clipboard.clone();
             }
             let executor = Executor::new(run_backends, shared.control.clone());
             let options = match mode {

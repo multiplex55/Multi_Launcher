@@ -36,7 +36,7 @@ const TOPICS: &[(&str, &[&str])] = &[
         "Clipboard actions",
         &[
             "Read Clipboard Text stores the current text in a String variable when the step runs. Write Clipboard Text publishes a literal or String variable. Neither step pastes text or restores the previous clipboard.",
-            "Busy or non-text clipboard errors follow the step’s Stop, Continue or Retry policy. These actions are unavailable in unattended Hot Folder runs.",
+            "Use Run or Debug on the whole macro with Stop on error for clipboard steps. You can combine them with local variables, delays and control flow based on variables. Other external actions, calls, selected steps and unattended Hot Folder runs are unavailable in this mode.",
             "If the macro or an enabled call can reach a clipboard action, the run hides variable values and removes sensitive details from related errors.",
         ],
     ),

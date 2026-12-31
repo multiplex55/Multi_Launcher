@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod clipboard;
+
 fn step(id: u64, action: MkAction) -> MkStep {
     MkStep {
         id,

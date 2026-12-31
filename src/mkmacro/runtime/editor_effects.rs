@@ -12,6 +12,8 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+mod clipboard;
+pub(super) use clipboard::{check_clipboard, compile_clipboard};
 
 fn invalid(message: &str) -> ExecutionDiagnostic {
     ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message)

@@ -723,13 +723,14 @@ enum EditorRunProfile {
     Existing(ExplicitRunKind),
     Visual,
     EditorEffects,
+    EditorClipboard,
 }
 
 impl EditorRunProfile {
     fn kind(self) -> ExplicitRunKind {
         match self {
             Self::Existing(kind) => kind,
-            Self::Visual | Self::EditorEffects => ExplicitRunKind::NoInput,
+            Self::Visual | Self::EditorEffects | Self::EditorClipboard => ExplicitRunKind::NoInput,
         }
     }
 }
@@ -757,6 +758,13 @@ fn editor_run_profile(
                 return Ok(EditorRunProfile::Visual);
             }
             if *subset == MkInvocationSubset::Whole {
+                if document.macros.iter().find(|item| item.id == id).is_some_and(|item|
+                    item.steps.iter().any(|step| step.enabled && matches!(step.action,
+                        MkAction::ReadClipboardText { .. } | MkAction::WriteClipboardText(_))))
+                {
+                    return PreparedExplicitRun::check_editor_clipboard_draft(document, id)
+                        .map(|_| EditorRunProfile::EditorClipboard);
+                }
                 return PreparedExplicitRun::check_editor_effects_draft(document, id)
                     .map(|_| EditorRunProfile::EditorEffects)
                     .map_err(|error| {
@@ -786,6 +794,7 @@ pub(super) fn editor_debug_supported(document: &MkMacroDocument, id: u64) -> boo
     PreparedExplicitRun::required_debug_kind(document, id).is_ok()
         || PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok()
         || PreparedExplicitRun::check_editor_effects_draft(document, id).is_ok()
+        || PreparedExplicitRun::check_editor_clipboard_draft(document, id).is_ok()
 }
 
 fn compile_editor_debug_subset(
@@ -798,7 +807,7 @@ fn compile_editor_debug_subset(
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
             baseline, id, true, subset, Default::default(),
         ),
-        EditorRunProfile::EditorEffects => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
+        EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
             multi_launcher::mkmacro::DiagnosticKind::InvalidSelection,
             "Effectful actions require a whole-macro editor run.",
         )),
@@ -1793,6 +1802,7 @@ impl Manager {
                         let checked_kind = match profile {
                             EditorRunProfile::Visual => PreparedExplicitRun::validate_visual_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::EditorEffects => PreparedExplicitRun::validate_editor_effects_draft(&draft, id)?,
+                            EditorRunProfile::EditorClipboard => PreparedExplicitRun::validate_editor_clipboard_draft(&draft, id)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
@@ -1816,6 +1826,14 @@ impl Manager {
                         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
                             &baseline, id, debug, &canonical_subset, arguments,
                         ),
+                        EditorRunProfile::EditorClipboard => {
+                            anyhow::ensure!(canonical_subset == MkInvocationSubset::Whole,
+                                "Clipboard actions require a whole-macro editor run.");
+                            PreparedExplicitRun::compile_editor_clipboard_with_backend(
+                                &baseline, id, debug, arguments,
+                                multi_launcher::mkmacro::production_text_clipboard_backend(),
+                            )
+                        }
                         EditorRunProfile::EditorEffects => {
                             anyhow::ensure!(canonical_subset == MkInvocationSubset::Whole,
                                 "Effectful actions require a whole-macro editor run.");
@@ -2127,6 +2145,33 @@ mod marker_preflight_tests {
             metadata: Default::default(),
             on_error: Default::default(),
             action,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn clipboard_actions_require_whole_editor_runs() {
+        use multi_launcher::mkmacro::{MkValue, MkValueSource, MkWriteClipboardTextPayload};
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        for action in [
+            MkAction::ReadClipboardText { variable: "sample".into() },
+            MkAction::WriteClipboardText(MkWriteClipboardTextPayload {
+                source: MkValueSource::Literal(MkValue::String("sample".into())),
+            }),
+        ] {
+            document.macros[0].steps = vec![step(7, action)];
+            assert!(editor_debug_supported(&document, id));
+            for debug in [false, true] {
+                for dirty in [false, true] {
+                    assert!(matches!(
+                        editor_run_profile(&document, id, debug, &MkInvocationSubset::Whole, dirty),
+                        Ok(EditorRunProfile::EditorClipboard)
+                    ));
+                    for subset in [MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7])] {
+                        assert!(editor_run_profile(&document, id, debug, &subset, dirty).is_err());
+                    }
+                }
+            }
         }
     }
 
