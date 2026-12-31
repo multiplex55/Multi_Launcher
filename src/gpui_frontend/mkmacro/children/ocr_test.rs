@@ -8,6 +8,10 @@ use multi_launcher::mkmacro::{
 use std::{sync::atomic::Ordering, time::Duration};
 use super::image_test::VisualTestBasis;
 
+pub(super) fn language_unavailable(tag: Option<&str>, languages: &[multi_launcher::mkmacro::OcrLanguageInfo]) -> bool {
+    tag.is_some_and(|tag| !languages.iter().any(|language| language.tag.eq_ignore_ascii_case(tag)))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct TestSpec {
     region: SearchRegion,
@@ -186,6 +190,16 @@ fn token_current(active: Option<&Arc<()>>, token: &Arc<()>) -> bool {
 }
 
 impl Pane {
+    pub(super) fn ensure_ocr_languages(&mut self, cx: &mut Context<Self>) {
+        let needed = self.editor.as_ref().is_some_and(|editor| {
+            matches!(editor.payload, action_draft::Payload::Ocr { .. })
+                || editor.condition.as_ref().is_some_and(|tree| tree.contains_ocr())
+        });
+        if needed && self.ocr_languages.is_none() && self.ocr_language_request.is_none() {
+            self.refresh_ocr_languages(cx);
+        }
+    }
+
     pub(super) fn nested_ocr_language_controls(&self, target: super::condition::VisualTarget,
         cx: &mut Context<Self>) -> AnyElement
     {
@@ -193,8 +207,10 @@ impl Pane {
         let mut form = div().id(("nested-ocr-languages", target.node_id())).flex().flex_col().gap_1()
             .child(Button::new(("nested-ocr-refresh", target.node_id())).label("Refresh installed languages").small()
                 .disabled(!self.interactive(cx) || self.ocr_language_request.is_some())
-                .on_click(cx.listener(move |pane, _, _, cx| {
-                    if pane.interactive(cx) && condition_spec(&refresh_target, pane, cx).is_ok() {
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if pane.in_host(window) && pane.interactive(cx)
+                        && pane.ocr_language_request.is_none() && refresh_target.current_ocr(pane, cx)
+                    {
                         pane.refresh_ocr_languages(cx);
                     }
                 })));
@@ -204,6 +220,14 @@ impl Pane {
         match &self.ocr_languages {
             Some(Err(error)) => form = form.child(Label::new(error.clone()).id("nested-ocr-language-error")),
             Some(Ok(languages)) => {
+                let selected = target.all_fields(self, cx).and_then(|fields| {
+                    (fields.get(11)?.read(cx).value().as_str() == "Language tag")
+                        .then(|| fields.get(12).map(|field| field.read(cx).value().to_string())).flatten()
+                });
+                if language_unavailable(selected.as_deref(), languages) {
+                    form = form.child(Label::new(format!("OCR language '{}' is not currently installed.",
+                        selected.as_deref().unwrap_or_default())).id("nested-ocr-language-unavailable"));
+                }
                 let generation = self.ocr_language_generation.clone();
                 for (index, language) in languages.iter().enumerate() {
                     let tag = language.tag.clone();
@@ -651,6 +675,18 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn unavailable_language_preserves_auto_and_matches_tags_case_insensitively() {
+        let languages = [multi_launcher::mkmacro::OcrLanguageInfo {
+            tag: "en-US".into(), display_name: "English".into(),
+        }];
+        assert!(!language_unavailable(None, &languages));
+        assert!(!language_unavailable(Some("EN-us"), &languages));
+        assert!(language_unavailable(Some("fr-CA"), &languages));
+        assert!(language_unavailable(Some(""), &languages));
+        assert!(language_unavailable(Some("en-US"), &[]));
+    }
     use image::RgbaImage;
     use multi_launcher::mkmacro::{
         ExecResult, MkOcrClickPayload, MkOcrFindPayload, MkOcrMatchMode, MkOcrOccurrence,

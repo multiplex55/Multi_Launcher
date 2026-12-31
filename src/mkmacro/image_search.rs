@@ -196,14 +196,18 @@ impl ProductionVisualSearch {
     ) -> ExecResult<Option<super::ImageSearchMatch>> {
         self.find_image_match(macro_id, payload)
     }
-}
 
-impl VisualSearch for ProductionVisualSearch {
-    fn find_image_match(
+    /// Run an authoring search that stops when its owner is retired. The same
+    /// capture and matcher are used by playback, which supplies no cancellation.
+    pub fn search_cancellable(
         &self,
         macro_id: u64,
         payload: &MkImagePayload,
+        cancelled: &dyn Fn() -> bool,
     ) -> ExecResult<Option<ImageSearchMatch>> {
+        if cancelled() {
+            return Err(cancelled_error());
+        }
         let reference = &payload.image;
         let needle = self
             .cache
@@ -214,8 +218,14 @@ impl VisualSearch for ProductionVisualSearch {
                 e.context("image", reference.filename())
                     .context("macro_id", macro_id.to_string())
             })?;
-        let frame = self.capture.capture(&payload.region, &|| false)?;
-        find_template_match(
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        let frame = self.capture.capture(&payload.region, cancelled)?;
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        let matched = find_template_match(
             &frame,
             &needle,
             MatchOptions {
@@ -224,22 +234,33 @@ impl VisualSearch for ProductionVisualSearch {
                 return_point: payload.return_point,
                 first_result: true,
             },
-            &|| false,
-        )
-        .map(|matched| {
-            matched.map(|matched| ImageSearchMatch {
-                point: MkPoint {
-                    x: matched.point.0,
-                    y: matched.point.1,
-                },
-                bounds: ScreenRect::new(
-                    matched.top_left.0,
-                    matched.top_left.1,
-                    needle.width(),
-                    needle.height(),
-                ),
-            })
-        })
+            cancelled,
+        )?;
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        Ok(matched.map(|matched| ImageSearchMatch {
+            point: MkPoint {
+                x: matched.point.0,
+                y: matched.point.1,
+            },
+            bounds: ScreenRect::new(
+                matched.top_left.0,
+                matched.top_left.1,
+                needle.width(),
+                needle.height(),
+            ),
+        }))
+    }
+}
+
+impl VisualSearch for ProductionVisualSearch {
+    fn find_image_match(
+        &self,
+        macro_id: u64,
+        payload: &MkImagePayload,
+    ) -> ExecResult<Option<ImageSearchMatch>> {
+        self.search_cancellable(macro_id, payload, &|| false)
     }
 
     fn read_pixel(&self, point: MkPoint) -> ExecResult<[u8; 4]> {
@@ -547,6 +568,26 @@ mod tests {
         frame: CapturedRegion,
         captures: AtomicUsize,
     }
+
+    struct CancellationCapture {
+        frame: CapturedRegion,
+        captures: AtomicUsize,
+        observed_cancel: AtomicUsize,
+        observe_in_capture: bool,
+    }
+
+    impl ScreenCaptureBackend for CancellationCapture {
+        fn virtual_desktop(&self) -> ExecResult<ScreenRect> { Ok(self.frame.rect()) }
+        fn region_bounds(&self, _: &SearchRegion) -> ExecResult<ScreenRect> { Ok(self.frame.rect()) }
+        fn capture_rect(&self, _: ScreenRect, cancelled: &dyn Fn() -> bool) -> ExecResult<RgbaImage> {
+            self.captures.fetch_add(1, Ordering::SeqCst);
+            if self.observe_in_capture && cancelled() {
+                self.observed_cancel.fetch_add(1, Ordering::SeqCst);
+                return Err(cancelled_error());
+            }
+            Ok(self.frame.image.clone())
+        }
+    }
     impl ScreenCaptureBackend for FakeCapture {
         fn virtual_desktop(&self) -> ExecResult<super::super::ScreenRect> {
             Ok(self.frame.rect())
@@ -598,6 +639,48 @@ mod tests {
         });
         let adapter = ProductionVisualSearch::new(store.clone(), capture);
         (dir, store, adapter)
+    }
+
+    #[test]
+    fn authoring_search_cancels_before_capture_and_during_capture_and_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+        let needle = RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]));
+        let reference = MkImageRef::from_filename("needle.png");
+        store.write_captured_png(
+            &needle, reference.clone(), crate::mkmacro::ImageImportChoice::SaveAs(reference),
+        ).unwrap();
+        let store = Arc::new(store);
+        let capture = Arc::new(CancellationCapture {
+            frame: cap(20, 20), captures: AtomicUsize::new(0),
+            observed_cancel: AtomicUsize::new(0), observe_in_capture: true,
+        });
+        let search = ProductionVisualSearch::new(store.clone(), capture.clone());
+        // Even a missing reference must not be decoded or captured after retirement.
+        let error = search.search_cancellable(1, &payload("missing.png", 0), &|| true).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::Cancelled);
+        assert_eq!(capture.captures.load(Ordering::SeqCst), 0);
+
+        let error = search.search_cancellable(1, &payload("needle.png", 0), &|| {
+            capture.captures.load(Ordering::SeqCst) != 0
+        }).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::Cancelled);
+        assert_eq!(capture.captures.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.observed_cancel.load(Ordering::SeqCst), 1);
+
+        let capture = Arc::new(CancellationCapture {
+            frame: cap(20, 20), captures: AtomicUsize::new(0),
+            observed_cancel: AtomicUsize::new(0), observe_in_capture: false,
+        });
+        let search = ProductionVisualSearch::new(store, capture.clone());
+        let scan_checks = AtomicUsize::new(0);
+        let error = search.search_cancellable(1, &payload("needle.png", 0), &|| {
+            capture.captures.load(Ordering::SeqCst) != 0
+                && scan_checks.fetch_add(1, Ordering::SeqCst) >= 8
+        }).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::Cancelled);
+        assert_eq!(capture.captures.load(Ordering::SeqCst), 1);
+        assert!(scan_checks.load(Ordering::SeqCst) < 400);
     }
     #[test]
     fn production_adapter_loads_store_asset_forwards_tolerance_and_translates_center() {

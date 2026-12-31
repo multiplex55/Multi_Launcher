@@ -43,10 +43,26 @@ pub(super) fn monitor_selection_current(
         && displayed.is_some_and(|list| list.iter().any(|monitor| monitor == selected))
 }
 
+// Preview overlays expire normally. Only an unfinished selection needs feedback.
+fn selection_cancelled(selecting: bool, reference: bool) -> Option<String> {
+    selecting.then(|| if reference {
+        "Reference image capture cancelled".into()
+    } else {
+        "Visual capture cancelled".into()
+    })
+}
+
 #[cfg(test)]
 mod visual_preview_tests {
     use super::{monitor_selection_current, preview_monitors, visual_preview_region};
     use multi_launcher::mkmacro::{MkWindowMatcher, MonitorDescriptor, ScreenRect, SearchRegion};
+
+    #[::core::prelude::v1::test]
+    fn preview_expiry_is_silent_but_selection_cancellation_identifies_the_operation() {
+        assert_eq!(super::selection_cancelled(false, false), None);
+        assert_eq!(super::selection_cancelled(true, false).as_deref(), Some("Visual capture cancelled"));
+        assert_eq!(super::selection_cancelled(true, true).as_deref(), Some("Reference image capture cancelled"));
+    }
 
     #[::core::prelude::v1::test]
     fn monitor_preview_rejects_changed_descriptors_and_missing_indices() {
@@ -291,6 +307,7 @@ impl Pane {
         };
         if !event.is_held {
             let token = pick.token.clone();
+            self.region_capture_error = selection_cancelled(pick.selecting, pick.reference.is_some());
             self.clear_region(&token, cx);
         }
         true
@@ -727,6 +744,9 @@ impl Pane {
                 } else {
                     self.set_region(&pick, rect, window, cx);
                 }
+            }
+            Ok(None) => {
+                self.region_capture_error = selection_cancelled(pick.selecting, pick.reference.is_some());
             }
             Err(error) => self.region_error(error, cx),
             _ => {}

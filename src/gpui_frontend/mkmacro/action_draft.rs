@@ -279,6 +279,26 @@ fn window_matcher_values(matcher: &MkWindowMatcher) -> Vec<String> {
         matcher.title_regex.clone().unwrap_or_default(), matcher.class.clone().unwrap_or_default()]
 }
 
+fn condition_contains_ocr(condition: &MkCondition) -> bool {
+    match condition {
+        MkCondition::OcrTextSearch { .. } => true,
+        MkCondition::All { conditions } | MkCondition::Any { conditions } => {
+            conditions.iter().any(condition_contains_ocr)
+        }
+        MkCondition::Not { condition } => condition_contains_ocr(condition),
+        _ => false,
+    }
+}
+
+fn validate_wait_until(condition: &MkCondition, wait: &MkWaitOptions) -> Result<(), &'static str> {
+    validate_wait_options(wait)?;
+    // Match the Wait Until OCR minimum in mkmacro::validation.
+    if condition_contains_ocr(condition) && wait.poll_interval_ms < 100 {
+        return Err("Wait Until conditions containing OCR must poll no faster than every 100 ms.");
+    }
+    Ok(())
+}
+
 fn preserve_optional(original: &Option<String>, value: &str) -> Option<String> {
     if original.as_deref().unwrap_or_default() == value {
         original.clone()
@@ -1854,9 +1874,8 @@ impl Payload {
         match (self, fields) {
             (Self::If(_), []) => Ok(MkAction::If(condition)),
             (Self::While(_), []) => Ok(MkAction::WhileStart { condition }),
-            (Self::WaitUntil { .. }, [timeout, poll]) => Ok(MkAction::WaitUntil {
-                condition,
-                wait: MkWaitOptions {
+            (Self::WaitUntil { .. }, [timeout, poll]) => {
+                let wait = MkWaitOptions {
                     timeout_ms: region_number(
                         timeout, 0..=86_400_000,
                         "Timeout must be a whole number from 0 to 86,400,000 ms.",
@@ -1865,8 +1884,10 @@ impl Payload {
                         poll, 1..=86_400_000,
                         "Poll must be a whole number from 1 to 86,400,000 ms.",
                     )?,
-                },
-            }),
+                };
+                validate_wait_until(&condition, &wait)?;
+                Ok(MkAction::WaitUntil { condition, wait })
+            }
             _ => Err("The condition editor fields changed."),
         }
     }
@@ -2884,6 +2905,31 @@ mod tests {
         assert_eq!(reopened.values(), ["0", "1"]);
         assert_eq!(reopened.compose_condition(saved.clone(), &["0", "1"]), Ok(edited));
         assert_eq!(draft.values(), ["5000", "100"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_wait_until_rejects_invalid_waits_and_nested_ocr_polling() {
+        use multi_launcher::mkmacro::{MkOcrSearchCondition, MkOcrSearchSpec, MkWindowMatcher};
+
+        let draft = Payload::from_action(Kind::WaitUntil.default_action()).unwrap();
+        let window = MkCondition::WindowExists { matcher: MkWindowMatcher {
+            title: Some("Window".into()), ..Default::default()
+        }};
+        assert!(draft.compose_condition(window.clone(), &["10", "100"]).is_err());
+        assert!(draft.compose_condition(window.clone(), &["1", "1"]).is_ok());
+        assert!(draft.compose_condition(window.clone(), &["0", "1"]).is_ok());
+
+        let ocr = MkCondition::Not { condition: Box::new(MkCondition::All {
+            conditions: vec![window, MkCondition::Any { conditions: vec![
+                MkCondition::OcrTextSearch { search: MkOcrSearchCondition {
+                    search: MkOcrSearchSpec { text: "ready".into(), ..Default::default() },
+                }, found: true },
+            ] }],
+        }) };
+        assert!(draft.compose_condition(ocr.clone(), &["5000", "99"]).is_err());
+        assert!(draft.compose_condition(ocr.clone(), &["0", "99"]).is_err());
+        assert!(draft.compose_condition(ocr.clone(), &["5000", "100"]).is_ok());
+        assert!(draft.compose_condition(ocr, &["0", "100"]).is_ok());
     }
 
     #[test]

@@ -418,17 +418,18 @@ fn observe_visual(
             if matches!(event, InputEvent::Change) {
                 revision.set(revision.get().wrapping_add(1));
                 if pane.in_host(window) && pane.interactive(cx)
-                    && !source.read(cx).value().is_empty()
                     && let Some(NodeKind::Visual { draft, fields, revision: current, .. }) = pane
                         .editor.as_ref().and_then(|editor| editor.condition.as_ref())
                         .and_then(|tree| tree.root.find(id)).map(|node| &node.kind)
                     && Rc::ptr_eq(&revision, current)
                     && fields.get(index).is_some_and(|field| field.entity_id() == source.entity_id())
                 {
+                    pane.region_capture_error = None;
                     let region = if draft.is_pixel() { String::new() } else {
                         fields.get(4).map_or_else(String::new, |field| field.read(cx).value().to_string())
                     };
-                    if let Some(other) = visual_matcher_peer(draft.target(), &region, index)
+                    if !source.read(cx).value().is_empty()
+                        && let Some(other) = visual_matcher_peer(draft.target(), &region, index)
                         && let Some(peer) = fields.get(other)
                         && !peer.read(cx).value().is_empty()
                     {
@@ -701,6 +702,14 @@ impl Tree {
         inputs
     }
 
+    pub(super) fn contains_ocr(&self) -> bool {
+        fn contains(node: &Node) -> bool {
+            matches!(&node.kind, NodeKind::Visual { draft, .. } if !draft.is_image() && !draft.is_pixel())
+                || node.children().iter().any(contains)
+        }
+        contains(&self.root)
+    }
+
     pub(super) fn adopt_inputs(
         &mut self,
         mut inputs: impl Iterator<Item = Entity<InputState>>,
@@ -864,6 +873,10 @@ impl VisualTarget {
         let (draft, fields) = self.leaf(pane, cx)?;
         let values: Vec<_> = fields.iter().map(|field| field.read(cx).value().to_string()).collect();
         draft.region(&values.iter().map(String::as_str).collect::<Vec<_>>()).ok()
+    }
+
+    pub(super) fn current_ocr(&self, pane: &Pane, cx: &App) -> bool {
+        matches!(self.leaf(pane, cx), Some((visual::Draft::Ocr(_), _)))
     }
 
     pub(super) fn set_ocr_language(&self, pane: &Pane, tag: &str, window: &mut Window, cx: &mut Context<Pane>) -> bool {
@@ -1332,6 +1345,8 @@ impl Pane {
             }
         }
         editor.error = None;
+        self.region_capture_error = None;
+        self.ensure_ocr_languages(cx);
         if refresh_monitors && self.visual_monitors.is_none() {
             self.refresh_visual_monitors(cx);
         }
@@ -1349,14 +1364,22 @@ impl Pane {
         let Some(tree) = editor.condition.as_ref() else {
             return Empty.into_any_element();
         };
-        self.condition_node(
+        let conditions = self.condition_node(
             &tree.root,
             editor.comment.entity_id(),
             &tree.opening,
             self.interactive(cx),
             true,
             cx,
-        )
+        );
+        let Some(message) = self.region_capture_error.as_ref() else {
+            return conditions;
+        };
+        div().flex().flex_col().gap_1()
+            .child(conditions)
+            .child(Label::new(message.clone()).id("mkmacro-condition-visual-status")
+                .text_sm().whitespace_normal())
+            .into_any_element()
     }
 
     fn condition_node(
@@ -2231,6 +2254,31 @@ fn window_predicate_title_and_regex_follow_the_last_nonempty_edit() {
             assert!(validate_leaf(predicate.condition(matcher)).is_ok());
         }
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn ocr_inventory_is_requested_for_nested_ocr_only() {
+    use multi_launcher::mkmacro::{MkOcrSearchCondition, MkOcrSearchSpec};
+    let ocr = MkCondition::OcrTextSearch {
+        search: MkOcrSearchCondition { search: MkOcrSearchSpec::default() }, found: true,
+    };
+    let visual = Node { id: 3, kind: NodeKind::Visual {
+        draft: visual::Draft::from_condition(ocr).unwrap(), fields: vec![], found: true,
+        revision: Rc::new(std::cell::Cell::new(0)), _observers: vec![],
+    } };
+    let tree = Tree {
+        root: Node { id: 1, kind: NodeKind::All(vec![
+            Node { id: 2, kind: NodeKind::Not(Box::new(visual)) },
+        ]) },
+        next_id: 4, opening: Default::default(),
+    };
+    assert!(tree.contains_ocr());
+    let without_ocr = Tree {
+        root: Node { id: 1, kind: NodeKind::PreviousImage(PreviousImage::new(None, true)) },
+        next_id: 2, opening: Default::default(),
+    };
+    assert!(!without_ocr.contains_ocr());
 }
 
 #[cfg(test)]

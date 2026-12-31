@@ -1,5 +1,6 @@
 //! Crop managed reference pixels without handing the editor a filesystem path.
 use super::*;
+use super::super::image_test::{managed_image_is_available, managed_image_reference as reference};
 use multi_launcher::gui::image_crop_editor::{
     CropHandle, CropPoint, CropTransform, MAX_CROP_ZOOM, MIN_CROP_ZOOM, display_to_source,
     move_rect, resize_rect, selection_from_drag, source_to_display,
@@ -275,28 +276,6 @@ fn draw_selection(window: &mut Window, rect: Bounds<Pixels>) {
             color,
         ));
     }
-}
-
-fn reference(
-    pane: &Pane,
-    target: Option<&condition::VisualTarget>,
-    cx: &App,
-) -> Option<MkImageRef> {
-    let field = match target {
-        Some(target) => target.image_field(pane, cx)?,
-        None => {
-            let editor = pane.editor.as_ref()?;
-            if !matches!(editor.payload, action_draft::Payload::Image { .. }) {
-                return None;
-            }
-            editor.fields.get(..editor.payload_field_count)?.get(10)?
-        }
-    };
-    let input = field.read(cx);
-    if input.has_active_composition() {
-        return None;
-    }
-    MkImageRef::new(input.value().to_string()).ok()
 }
 
 struct Save {
@@ -693,9 +672,10 @@ impl Pane {
             |target| format!("mkmacro-crop-condition-{}", target.node_id()),
         );
         let enabled = self.interactive(cx)
+            && self.image_picker.is_none()
             && self.pending_image_import.is_none()
             && !self.selecting_region()
-            && (target.is_some() || reference(self, None, cx).is_some());
+            && reference(self, target.as_ref(), cx).is_some();
         Button::new(id)
             .small()
             .label("Crop…")
@@ -704,6 +684,7 @@ impl Pane {
                 if !image_mount_current(&mount, &pane.mount)
                     || !pane.in_host(window)
                     || !pane.interactive(cx)
+                    || pane.image_picker.is_some()
                     || pane.pending_image_import.is_some()
                     || pane.selecting_region()
                     || pane.image_crop.is_some()
@@ -832,6 +813,10 @@ impl Pane {
         crop.confirming = false;
         let host = self.host;
         let task = cx.background_executor().spawn(async move {
+            let assets = store.image_refs().map_err(|error| error.to_string())?;
+            if !managed_image_is_available(&source, &assets) {
+                return Err("The reference image is no longer in the managed library.".into());
+            }
             let pixels = preview::decode_reference_pixels(&store, &source)?;
             let (frame, texture) = if let Some(save) = &save {
                 prepare(save, &pixels)?

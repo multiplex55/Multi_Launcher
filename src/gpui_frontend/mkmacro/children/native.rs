@@ -426,18 +426,10 @@ impl Pane {
             if let Some(comment) = adopted_comment {
                 delay.comment = comment;
             }
-            if matches!(
-                &delay.payload,
-                action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
-                    | action_draft::Payload::Notify(_) | action_draft::Payload::OpenFolder(_)
-                    | action_draft::Payload::OpenUrl(_)
-            ) {
-                self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
-            }
             self._notify_description_observer = notify::observe_description(
                 &delay.payload, delay.text.as_ref(), cx,
             );
-            if let Some(index) = delay.payload.clipboard_observed_field() {
+            if let Some(index) = Self::observed_action_field(&delay.payload) {
                 self._filter_observer = Some(cx.observe(&delay.fields[index], |_, _, cx| cx.notify()));
             }
         }

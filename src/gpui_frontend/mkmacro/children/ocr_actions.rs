@@ -11,6 +11,7 @@ fn language_selection_current(
 
 impl Pane {
     pub(super) fn refresh_ocr_languages(&mut self, cx: &mut Context<Self>) {
+        let mount = self.mount.clone();
         let request = Rc::new(());
         self.ocr_language_generation = request.clone();
         self.ocr_language_request = Some(request.clone());
@@ -29,6 +30,14 @@ impl Pane {
                     return;
                 }
                 pane.ocr_language_request = None;
+                if !mount.is_current() || !mount.matches(&pane.mount) {
+                    // The new host may have adopted the editor while this request was pending.
+                    if pane.mount.is_current() && pane.open() {
+                        pane.ensure_ocr_languages(cx);
+                    }
+                    cx.notify();
+                    return;
+                }
                 pane.ocr_languages = Some(result);
                 cx.notify();
             });
@@ -59,8 +68,8 @@ impl Pane {
             Some(Ok(languages)) => {
                 let selected = editor.fields[11].read(cx).value().as_str() == "Language tag";
                 let tag = editor.fields[12].read(cx).value().to_string();
-                if selected && !languages.iter().any(|language| language.tag.eq_ignore_ascii_case(&tag)) {
-                    form = form.child(Label::new("Selected OCR language is not currently installed.")
+                if super::ocr_test::language_unavailable(selected.then_some(tag.as_str()), languages) {
+                    form = form.child(Label::new(format!("OCR language '{tag}' is not currently installed."))
                         .id("mkmacro-ocr-language-unavailable"));
                 }
                 form = form.child(div().flex().flex_wrap().gap_1().children(

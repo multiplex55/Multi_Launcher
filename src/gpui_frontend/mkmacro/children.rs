@@ -554,17 +554,8 @@ impl Pane {
         if let Some(index) = color_index {
             pane.pixel_color = Some(pixel_color::Control::new(&fields[index], window, cx));
         }
-        if matches!(
-            &payload,
-            action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
-                | action_draft::Payload::Notify(_)
-                | action_draft::Payload::OpenFolder(_)
-                | action_draft::Payload::OpenUrl(_)
-        ) {
-            pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
-        }
         pane._notify_description_observer = notify::observe_description(&payload, text.as_ref(), cx);
-        if let Some(index) = payload.clipboard_observed_field() {
+        if let Some(index) = Self::observed_action_field(&payload) {
             pane._filter_observer = Some(cx.observe(&fields[index], |_, _, cx| cx.notify()));
         }
         if matches!(payload, action_draft::Payload::CallMacro(_)) {
@@ -595,9 +586,7 @@ impl Pane {
             pane.refresh_visual_monitors(cx);
         }
         pane.defer_image_initialization(window, cx);
-        if pane.editor.as_ref().is_some_and(|editor| matches!(editor.payload, action_draft::Payload::Ocr { .. })) {
-            pane.refresh_ocr_languages(cx);
-        }
+        pane.ensure_ocr_languages(cx);
         pane.observe_click_matcher(window, cx);
         pane.observe_launcher_query(window, cx);
         pane.observe_process_arguments(window, cx);
@@ -636,6 +625,16 @@ impl Pane {
                 }
             });
         });
+    }
+
+    fn observed_action_field(payload: &action_draft::Payload) -> Option<usize> {
+        use action_draft::Payload;
+        match payload {
+            Payload::Key { .. } | Payload::Hotkey { .. } | Payload::Notify(_)
+            | Payload::OpenFolder(_) | Payload::OpenUrl(_) => Some(0),
+            Payload::Ocr { .. } => Some(12),
+            _ => payload.clipboard_observed_field(),
+        }
     }
 
     fn observe_click_matcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,5 +1,5 @@
 use super::*;
-use multi_launcher::mkmacro::{ImageSearchMatch, MkAction, MkImagePayload};
+use multi_launcher::mkmacro::{ImageSearchMatch, MkAction, MkImagePayload, MkImageRef};
 use std::{sync::atomic::Ordering, time::Duration};
 
 #[derive(Clone)]
@@ -18,6 +18,39 @@ impl VisualTestBasis {
             Self::Condition(target) => target.test_condition(pane, cx).is_some(),
         }
     }
+
+    fn matches_image(&self, pane: &Pane, cx: &App, image: &MkImageRef) -> bool {
+        let target = match self {
+            Self::Action(_) => None,
+            Self::Condition(target) => Some(target),
+        };
+        self.matches(pane, cx) && managed_image_reference(pane, target, cx).as_ref() == Some(image)
+    }
+}
+
+/// Match the managed library exactly, as in the stock image editor. A valid
+/// filename alone does not establish that an asset is available.
+pub(super) fn managed_image_is_available(image: &MkImageRef, assets: &[MkImageRef]) -> bool {
+    !image.is_empty() && assets.contains(image)
+}
+
+pub(super) fn managed_image_reference(
+    pane: &Pane,
+    target: Option<&super::condition::VisualTarget>,
+    cx: &App,
+) -> Option<MkImageRef> {
+    let field = match target {
+        Some(target) => target.image_field(pane, cx)?,
+        None => {
+            let editor = pane.editor.as_ref()?;
+            if !matches!(editor.payload, action_draft::Payload::Image { .. }) { return None; }
+            editor.fields.get(..editor.payload_field_count)?.get(10)?
+        }
+    };
+    let input = field.read(cx);
+    if input.has_active_composition() { return None; }
+    let image = MkImageRef::new(input.value().to_string()).ok()?;
+    managed_image_is_available(&image, &pane.image_assets).then_some(image)
 }
 
 fn condition_image_payload(target: &super::condition::VisualTarget, pane: &Pane, cx: &App)
@@ -195,9 +228,13 @@ impl Pane {
     {
         let action = target.clone();
         if !image { return self.nested_ocr_test_control(target, cx); }
+        if managed_image_reference(self, Some(&target), cx).is_none() {
+            return div().into_any_element();
+        }
         Button::new(("condition-test-image", target.node_id()))
             .label("Test Image Search").small()
             .disabled(!self.interactive(cx) || self.image_picker.is_some()
+                || self.pending_image_import.is_some() || self.selecting_region()
                 || condition_image_payload(&target, self, cx).is_err())
             .on_click(cx.listener(move |pane, _, window, cx| {
                 pane.start_image_test(Some(action.clone()), window, cx);
@@ -205,6 +242,9 @@ impl Pane {
     }
 
     pub(super) fn image_test_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        if managed_image_reference(self, None, cx).is_none() {
+            return div().into_any_element();
+        }
         let mount = self.mount.clone();
         let draft = self
             .editor
@@ -215,6 +255,7 @@ impl Pane {
             .small()
             .disabled(
                 !self.interactive(cx)
+                    || self.image_picker.is_some() || self.pending_image_import.is_some() || self.selecting_region()
                     || self
                         .editor
                         .as_ref()
@@ -236,9 +277,12 @@ impl Pane {
     }
 
     fn start_image_test(&mut self, target: Option<super::condition::VisualTarget>, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.interactive(cx) || !self.in_host(window) || self.image_picker.is_some() {
+        if !self.interactive(cx) || !self.in_host(window) || self.image_picker.is_some()
+            || self.pending_image_import.is_some() || self.selecting_region()
+        {
             return;
         }
+        let Some(image) = managed_image_reference(self, target.as_ref(), cx) else { return; };
         let Some(editor) = self.editor.as_ref() else {
             return;
         };
@@ -251,6 +295,7 @@ impl Pane {
                 return;
             }
         };
+        if payload.image != image { return; }
         let basis = target.map_or_else(
             || VisualTestBasis::Action(EditorDraftReceipt::capture(editor, &editor.fields, cx)),
             VisualTestBasis::Condition);
@@ -285,9 +330,19 @@ impl Pane {
         self.region_capture_error = None;
         let worker_mount = mount.clone();
         let worker_admission = admission.clone();
+        let worker_visibility = visibility.clone();
         let task = cx.background_executor().spawn(async move {
-            if !worker_mount.is_current() || worker_admission.is_fenced() {
-                return None;
+            // The matcher polls this predicate while scanning. Keep it to
+            // in-memory ownership checks so each pixel remains inexpensive.
+            let cancelled = || !worker_mount.is_current() || worker_admission.is_fenced()
+                || worker_visibility.request_revision.load(Ordering::Acquire) != revision;
+            if cancelled() { return None; }
+            let assets = store.image_refs();
+            if cancelled() { return None; }
+            match assets {
+                Ok(assets) if managed_image_is_available(&payload.image, &assets) => {}
+                Ok(_) => return Some(Err("The reference image is no longer in the managed library.".into())),
+                Err(error) => return Some(Err(error.to_string())),
             }
             #[cfg(windows)]
             {
@@ -300,7 +355,7 @@ impl Pane {
                 );
                 Some(
                     search
-                        .search(macro_id, &payload)
+                        .search_cancellable(macro_id, &payload, &cancelled)
                         .map_err(|error| error.to_string()),
                 )
             }
@@ -332,6 +387,7 @@ impl Pane {
                     || !pane.in_host(window)
                     || pane.native_host != native
                     || admission.is_fenced()
+                    || visibility.request_revision.load(Ordering::Acquire) != revision
                     || !json_utility::native_host_current(&visibility, revision, native, popout)
                     || !pane.interactive(cx)
                     || pane
@@ -342,7 +398,7 @@ impl Pane {
                         .manager
                         .upgrade()
                         .is_some_and(|manager| manager.read(cx).selected == Some(macro_id))
-                    || !basis.matches(pane, cx)
+                    || !basis.matches_image(pane, cx, &image)
                 {
                     return;
                 }
@@ -379,12 +435,13 @@ impl Pane {
                 loop {
                     let current = view.update(cx, |pane, cx| {
                         image_test_token_current(pane.image_picker.as_ref(), &token)
-                            && basis.matches(pane, cx)
+                            && basis.matches_image(pane, cx, &image)
                     });
                     if operation.poll_selection().is_some()
                         || !current
                         || !mount.is_current()
                         || admission.is_fenced()
+                        || visibility.request_revision.load(Ordering::Acquire) != revision
                     {
                         break;
                     }
@@ -409,9 +466,10 @@ impl Pane {
 mod tests {
     use super::{
         ImageTestResult, classify_image_test, dispatch_image_test_preview,
-        image_condition_payload, image_test_receipt_current, image_test_token_current, utility_mount,
+        image_condition_payload, image_test_receipt_current, image_test_token_current,
+        managed_image_is_available, utility_mount,
     };
-    use multi_launcher::mkmacro::{ImageSearchMatch, MkPoint, ScreenRect};
+    use multi_launcher::mkmacro::{ImageSearchMatch, MkImageRef, MkPoint, ScreenRect};
     use std::sync::Arc;
 
     #[::core::prelude::v1::test]
@@ -430,6 +488,19 @@ mod tests {
         assert_eq!(payload.tolerance, search.tolerance);
         assert_eq!(payload.alpha, search.alpha);
         assert_eq!(payload.return_point, search.return_point);
+    }
+
+    #[::core::prelude::v1::test]
+    fn image_test_and_crop_require_a_current_managed_reference() {
+        let selected = MkImageRef::new("selected.png").unwrap();
+        let unrelated = MkImageRef::new("other.png").unwrap();
+        let case_variant = MkImageRef::new("SELECTED.png").unwrap();
+        assert!(!managed_image_is_available(&selected, &[]));
+        assert!(!managed_image_is_available(&selected, &[unrelated.clone(), case_variant]));
+        assert!(!managed_image_is_available(&MkImageRef::default(), &[MkImageRef::default()]));
+        assert!(managed_image_is_available(&selected, &[unrelated.clone(), selected.clone()]));
+        // A reference that disappears after rendering must fail the same dispatch gate.
+        assert!(!managed_image_is_available(&selected, &[unrelated]));
     }
 
     #[::core::prelude::v1::test]
