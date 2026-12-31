@@ -178,6 +178,21 @@ fn prompt_target_admitted(kind: Option<ExplicitRunKind>, target_current: bool) -
 }
 
 impl Pane {
+    fn numeric_current(&self, token: &Arc<()>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(native) = self.native.filter(|native| native_window_is_valid(*native)) else { return false; };
+        Arc::ptr_eq(token, &self.token)
+            && window.window_handle() == self.window
+            && checked_native_window(window) == Ok(Some(native))
+            && current_foreground_identity() == Some(native.identity)
+            && !self.fields.iter().any(|field| field.composing(cx))
+            && self.root.update(cx, |root, _| {
+                root.mkmacro_playback.hotkey_prompt.as_ref().is_some_and(|host| {
+                    host.mount.is_current() && host.window == self.window && host.matches(token)
+                        && host.current_route(&root.mkmacro_playback.lifetime.hotkeys)
+                })
+            }).unwrap_or(false)
+    }
+
     fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
@@ -295,6 +310,11 @@ impl Render for Pane {
                 pane.finish(false, window, cx);
             }));
         for (index, field) in self.fields.iter().enumerate() {
+            let typed_input = |input: &Entity<InputState>, label, cx: &mut Context<Self>| {
+                let token = self.token.clone();
+                field.typed_input(input, label, true, false, token.clone(),
+                    move |pane: &Pane, window, cx| pane.numeric_current(&token, window, cx), cx)
+            };
             content = content.child(Label::new(format!("{} ({})", field.parameter.name, field.parameter.value_type.label())));
             let choices = match &field.parameter.input_kind {
                 MkParameterInputKind::Choice(choices) => Some(choices.clone()),
@@ -314,14 +334,14 @@ impl Render for Pane {
                 }
                 content = content.child(Label::new(field.input.read(cx).value().to_string()));
             } else {
-                content = content.child(Input::new(&field.input).small().aria_label(field.parameter.name.clone()));
+                content = content.child(typed_input(&field.input, field.parameter.name.clone(), cx));
                 if matches!(field.parameter.input_kind, MkParameterInputKind::File | MkParameterInputKind::Folder) {
                     let folder = field.parameter.input_kind == MkParameterInputKind::Folder;
                     content = content.child(Button::new(("macro-hotkey-browse", index)).label("Browse…").small()
                         .on_click(cx.listener(move |pane, _, _, cx| pane.browse(index, folder, cx))));
                 }
             }
-            if let Some(y) = &field.y { content = content.child(Input::new(y).small().aria_label("Y coordinate")); }
+            if let Some(y) = &field.y { content = content.child(typed_input(y, "Y coordinate".into(), cx)); }
             if !field.parameter.description.is_empty() { content = content.child(Label::new(field.parameter.description.clone())); }
         }
         if let Some(error) = &self.error {

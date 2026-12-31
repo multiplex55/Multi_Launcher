@@ -1,14 +1,13 @@
 use super::*;
 use multi_launcher::mkmacro::{
     DiagnosticSeverity, MkValueSource, MkValueType,
-    authoring_analysis::{VariableCatalog, VariableValueType, clipboard_text_source_diagnostics},
+    authoring_analysis::{VariableCatalog, clipboard_text_source_diagnostics},
     variables::{is_builtin, validate_variable_reference},
 };
 
 enum Change {
     Mode(bool),
     Replace,
-    Choose(String),
 }
 
 fn source_diagnostic(source: &MkValueSource, catalog: &VariableCatalog) -> Option<(DiagnosticSeverity, String)> {
@@ -69,6 +68,9 @@ impl Pane {
                     match &change {
                         Change::Mode(next) => {
                             if !editor.payload.select_clipboard_source_mode(*next) { return; }
+                            if let Some(context) = editor.binding_context.as_mut() {
+                                context.retire_controls();
+                            }
                             editor.clipboard_literal_initial = Some(String::new());
                             editor.fields[0].update(cx, |field, cx| field.set_value("", window, cx));
                             if let Some(text) = &editor.text {
@@ -80,11 +82,6 @@ impl Pane {
                             if !matches!(&payload.source, MkValueSource::Literal(value) if !matches!(value, MkValue::String(_))) { return; }
                             payload.source = MkValueSource::Literal(MkValue::String(String::new()));
                             editor.clipboard_literal_initial = Some(String::new());
-                        }
-                        Change::Choose(name) => {
-                            let action_draft::Payload::WriteClipboardText(payload) = &editor.payload else { return };
-                            if !matches!(payload.source, MkValueSource::Variable { .. }) { return; }
-                            editor.fields[0].update(cx, |field, cx| field.set_value(name.clone(), window, cx));
                         }
                     }
                     editor.error = None;
@@ -100,13 +97,12 @@ impl Pane {
             form = form.child(Label::new("Variable"))
                 .child(Input::new(&editor.fields[0]).aria_label("String variable name").disabled(!enabled));
             if let Some(context) = &editor.binding_context {
-                let mut choices = div().flex().flex_wrap().gap_1();
-                for (index, descriptor) in context.variables().effective_variables().iter().enumerate() {
-                    if descriptor.value_type != VariableValueType::Known(MkValueType::String) { continue; }
-                    let label = format!("{}{}", descriptor.name, descriptor.warning_marker().unwrap_or(""));
-                    choices = choices.child(button(("clipboard-suggestion", index as u64), label, false, Change::Choose(descriptor.name.clone())));
-                }
-                form = form.child(choices);
+                form = form.child(super::binding_form::suggestions_button(
+                    self, ("clipboard-suggestions", 0), context.variables(), Some(MkValueType::String), 0,
+                    |editor| matches!(&editor.payload, action_draft::Payload::WriteClipboardText(payload)
+                        if matches!(payload.source, MkValueSource::Variable { .. })),
+                    enabled, cx,
+                ));
             }
         } else if incompatible {
             form = form.child(button(("clipboard-replace", 0), "Replace with String value".into(), false, Change::Replace));

@@ -16,6 +16,24 @@ pub(super) enum Field {
     BindingNumber(usize),
     BindingX(usize),
     BindingY(usize),
+    VariableNumber,
+    VariableX,
+    VariableY,
+    Condition(u64, ConditionScalar),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConditionScalar {
+    Number,
+    X,
+    Y,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Style {
+    Normal,
+    Small28,
+    Small24,
 }
 
 impl Field {
@@ -27,23 +45,36 @@ impl Field {
         }
     }
 
-    fn binding(self) -> bool {
-        matches!(self, Self::BindingNumber(_) | Self::BindingX(_) | Self::BindingY(_))
+    fn variable(self) -> bool {
+        matches!(self, Self::VariableNumber | Self::VariableX | Self::VariableY)
+    }
+
+    fn epoch_current(self, issued: &Rc<()>, current: &Rc<()>) -> bool {
+        !self.variable() || Rc::ptr_eq(issued, current)
+    }
+
+    fn fractional(self) -> bool {
+        matches!(self, Self::BindingNumber(_) | Self::VariableNumber | Self::Condition(_, ConditionScalar::Number))
+    }
+
+    fn axis(self) -> bool {
+        matches!(self, Self::BindingX(_) | Self::BindingY(_) | Self::VariableX | Self::VariableY
+            | Self::Condition(_, ConditionScalar::X | ConditionScalar::Y))
     }
 
     fn scalar_limits(self) -> std::ops::RangeInclusive<f64> {
         match self {
-            Self::BindingNumber(_) => f64::MIN..=f64::MAX,
-            Self::BindingX(_) | Self::BindingY(_) => f64::from(i32::MIN)..=f64::from(i32::MAX),
+            field if field.fractional() => f64::MIN..=f64::MAX,
+            field if field.axis() => f64::from(i32::MIN)..=f64::from(i32::MAX),
             _ => *self.limits().start() as f64..=*self.limits().end() as f64,
         }
     }
 
     fn scalar_value(self, text: &str) -> Option<f64> {
-        if matches!(self, Self::BindingNumber(_)) {
+        if self.fractional() {
             return text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
         }
-        if matches!(self, Self::BindingX(_) | Self::BindingY(_)) {
+        if self.axis() {
             return text.trim().parse::<i32>().ok().map(f64::from);
         }
         number_value(text, self).map(|n| n as f64)
@@ -52,9 +83,9 @@ impl Field {
     fn scalar_text(self, value: f64) -> String {
         let limits = self.scalar_limits();
         let value = value.clamp(*limits.start(), *limits.end());
-        if matches!(self, Self::BindingNumber(_)) {
+        if self.fractional() {
             value.to_string()
-        } else if self.binding() {
+        } else if self.axis() {
             (value.round() as i32).to_string()
         } else {
             (value as u64).to_string()
@@ -62,7 +93,7 @@ impl Field {
     }
 
     fn scalar_step(self, text: &str, up: bool) -> Option<String> {
-        if !self.binding() {
+        if !self.fractional() && !self.axis() {
             return step_number(text, self, up).map(|n| n.to_string());
         }
         let value = self.scalar_value(text)?;
@@ -82,6 +113,9 @@ impl Field {
             return None;
         }
         let index = match (self, &editor.payload) {
+            (Self::VariableNumber, action_draft::Payload::SetVariable { value: multi_launcher::mkmacro::MkValue::Number(_), .. }) => action_draft::VARIABLE_VALUE_FIELD,
+            (Self::VariableX, action_draft::Payload::SetVariable { value: multi_launcher::mkmacro::MkValue::Point(_), .. }) => action_draft::VARIABLE_POINT_X_FIELD,
+            (Self::VariableY, action_draft::Payload::SetVariable { value: multi_launcher::mkmacro::MkValue::Point(_), .. }) => action_draft::VARIABLE_POINT_Y_FIELD,
             (Self::BindingNumber(i), _) => {
                 matches!(Self::binding_source(editor, i),
                     Some(multi_launcher::mkmacro::MkValueSource::Literal(multi_launcher::mkmacro::MkValue::Number(_))))
@@ -121,6 +155,14 @@ impl Field {
         (index < editor.fields.len()).then_some(index)
     }
 
+    fn input(self, editor: &Editor) -> Option<&Entity<InputState>> {
+        if !editor.has_common_fields() { return None; }
+        if let Self::Condition(node, scalar) = self {
+            return editor.condition.as_ref()?.numeric_input(node, scalar);
+        }
+        editor.fields.get(self.index(editor)?)
+    }
+
     pub(super) fn for_index(editor: &Editor, index: usize) -> Option<Self> {
         [
             Self::DelayFixed,
@@ -158,6 +200,7 @@ struct Control {
     draft: EntityId,
     input: Entity<InputState>,
     field: Field,
+    variable_epoch: Rc<()>,
 }
 
 pub(super) struct NumericDrag {
@@ -174,6 +217,7 @@ impl Control {
             && self.draft == other.draft
             && self.input == other.input
             && self.field == other.field
+            && self.field.epoch_current(&self.variable_epoch, &other.variable_epoch)
     }
 
     fn current(&self, pane: &Pane, window: &mut Window, cx: &mut Context<Pane>) -> bool {
@@ -189,16 +233,12 @@ impl Control {
             && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
             && pane.interactive(cx)
             && !pane.composing_editor_input(cx)
+            && self.field.epoch_current(&self.variable_epoch, &pane.variable_value_epoch)
             && pane
                 .native_host
                 .is_none_or(|host| current_foreground_identity() == Some(host.identity))
             && pane.editor.as_ref().is_some_and(|editor| {
-                editor.comment.entity_id() == self.draft
-                    && self
-                        .field
-                        .index(editor)
-                        .and_then(|index| editor.fields.get(index))
-                        == Some(&self.input)
+                editor.comment.entity_id() == self.draft && self.field.input(editor) == Some(&self.input)
             })
     }
 
@@ -234,7 +274,7 @@ impl Control {
                     event.position,
                     value,
                     1.,
-                    if matches!(self.field, Field::BindingNumber(_)) { Precision::Fractional } else { Precision::Whole },
+                    if self.field.fractional() { Precision::Fractional } else { Precision::Whole },
                     self.field.scalar_limits(),
                 ),
                 text,
@@ -352,12 +392,20 @@ impl Pane {
         let Some(editor) = &self.editor else {
             return Empty.into_any_element();
         };
-        let Some(input) = field
-            .index(editor)
-            .and_then(|index| editor.fields.get(index))
-        else {
+        let Some(input) = field.input(editor) else {
             return Empty.into_any_element();
         };
+        let digits = input.read(cx).value().as_str().chars().take(11).count();
+        self.scalar_input(field, label, if compact { 40. + 8. * digits.saturating_sub(3) as f32 } else { 100. },
+            if compact { Style::Small28 } else { Style::Normal }, disabled, cx)
+    }
+
+    pub(super) fn scalar_input(
+        &self, field: Field, label: &'static str, width: f32, style: Style,
+        disabled: bool, cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(editor) = &self.editor else { return Empty.into_any_element(); };
+        let Some(input) = field.input(editor) else { return Empty.into_any_element(); };
         let control = Control {
             owner: cx.weak_entity(),
             mount: self.mount.clone(),
@@ -365,17 +413,18 @@ impl Pane {
             draft: editor.comment.entity_id(),
             input: input.clone(),
             field,
+            variable_epoch: self.variable_value_epoch.clone(),
         };
         let keys = control.clone();
-        let digits = input.read(cx).value().as_str().chars().take(11).count();
         let input_element = Input::new(input).aria_label(label).disabled(disabled);
+        let input_element = match style {
+            Style::Normal => input_element,
+            Style::Small28 => Styled::h(input_element.small().text_size(px(13.)), px(28.)),
+            Style::Small24 => Styled::h(input_element.small().text_size(px(13.)), px(24.)),
+        };
         div()
             .relative()
-            .w(px(if compact {
-                40. + 8. * digits.saturating_sub(3) as f32
-            } else {
-                100.
-            }))
+            .w(px(width))
             .capture_key_down(cx.listener(move |pane, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers != Modifiers::default()
                     || !keys.input.focus_handle(cx).is_focused(window)
@@ -398,9 +447,7 @@ impl Pane {
                 window.prevent_default();
                 cx.stop_propagation();
             }))
-            .child(input_element.when(compact, |input| {
-                Styled::h(input.small().text_size(px(13.)), px(28.))
-            }))
+            .child(input_element)
             .when(!disabled, |field| field.child(numeric_drag_area(control)))
             .into_any_element()
     }
@@ -408,7 +455,7 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
-    use super::{Field, MAX_COUNT, MAX_DELAY, number_value, step_number};
+    use super::{ConditionScalar, Field, MAX_COUNT, MAX_DELAY, Rc, number_value, step_number};
 
     #[test]
     fn numeric_steps_preserve_invalid_drafts_and_respect_each_limit() {
@@ -462,5 +509,37 @@ mod tests {
                 assert_eq!(field.scalar_step(text, false), None);
             }
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn variable_and_condition_scalars_share_drag_and_arrow_value_rules() {
+        for field in [Field::VariableNumber, Field::Condition(7, ConditionScalar::Number)] {
+            assert!(field.fractional());
+            assert_eq!(field.scalar_step("-1.25", true).as_deref(), Some("-0.25"));
+            assert_eq!(field.scalar_step("3.125", false).as_deref(), Some("2.125"));
+            for invalid in ["", "-", "NaN", "inf"] {
+                assert!(field.scalar_step(invalid, true).is_none());
+            }
+        }
+        for field in [Field::VariableX, Field::VariableY,
+            Field::Condition(7, ConditionScalar::X), Field::Condition(7, ConditionScalar::Y)]
+        {
+            assert!(field.axis());
+            assert_eq!(field.scalar_step("-2", true).as_deref(), Some("-1"));
+            assert_eq!(field.scalar_step(&i32::MIN.to_string(), false), Some(i32::MIN.to_string()));
+            assert_eq!(field.scalar_step(&i32::MAX.to_string(), true), Some(i32::MAX.to_string()));
+            assert!(field.scalar_step("1.5", true).is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn variable_type_round_trips_retire_old_numeric_controls() {
+        let issued = Rc::new(());
+        let replacement = Rc::new(());
+        for field in [Field::VariableNumber, Field::VariableX, Field::VariableY] {
+            assert!(field.epoch_current(&issued, &issued));
+            assert!(!field.epoch_current(&issued, &replacement));
+        }
+        assert!(Field::Condition(7, ConditionScalar::Number).epoch_current(&issued, &replacement));
     }
 }

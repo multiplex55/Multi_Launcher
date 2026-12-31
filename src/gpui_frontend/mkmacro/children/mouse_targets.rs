@@ -42,28 +42,12 @@ impl Pane {
                                 .text_color(appearance::to_hsla(appearance::current(cx).palette.warning)));
                         }
                     }
-                    for (index, variable) in context.variables().effective_variables().iter().enumerate() {
-                        if variable.value_type != VariableValueType::Known(MkValueType::Point) { continue; }
-                        let name = variable.name.clone();
-                        let mount = self.mount.clone();
-                        let draft = editor.comment.entity_id();
-                        let field = fields[CLICK_PROCESS].entity_id();
-                        form = form.child(Button::new(("mkmacro-point-variable", index as u64))
-                            .label(name.clone()).small().disabled(!enabled)
-                            .on_click(cx.listener(move |pane, _, window, cx| {
-                                if !mount.is_current() || !mount.matches(&pane.mount) || !pane.in_host(window)
-                                    || !pane.interactive(cx) || window.has_active_dialog(cx) || window.has_active_prompt()
-                                { return; }
-                                let Some(editor) = pane.editor.as_ref().filter(|editor| {
-                                    editor.comment.entity_id() == draft
-                                        && editor.payload.coordinate_target_at(start) == Some(target)
-                                        && editor.fields[start + CLICK_PROCESS].entity_id() == field
-                                }) else { return; };
-                                if editor.fields[start + CLICK_PROCESS].read(cx).has_active_composition() { return; }
-                                editor.fields[start + CLICK_PROCESS].update(cx, |field, cx| field.set_value(name.clone(), window, cx));
-                                cx.notify();
-                            })));
-                    }
+                    form = form.child(super::binding_form::suggestions_button(
+                        self, ("mkmacro-point-variable", start as u64), context.variables(),
+                        Some(MkValueType::Point), start + CLICK_PROCESS,
+                        move |editor| editor.payload.coordinate_target_at(start) == Some(target),
+                        enabled, cx,
+                    ));
                 }
             }
             ClickTarget::Image => {

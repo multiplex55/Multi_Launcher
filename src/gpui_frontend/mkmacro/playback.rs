@@ -943,6 +943,8 @@ pub(super) fn step_status(snapshot: &RuntimeSnapshot, macro_id: u64, id: u64) ->
             && matches!(snapshot.pause_reason, Some(RuntimePauseReason::Breakpoint { step_id, frame })
                 if step_id == id && frame.macro_id == macro_id && snapshot.active_frame() == Some(frame)) => "Paused",
         Some(StepState::Pending) => "Pending",
+        // Stop during retry backoff can retire the run without another step event.
+        Some(StepState::Running) if snapshot.state == RuntimeState::Stopped => "Stopped",
         Some(StepState::Running) => "Running",
         Some(StepState::Success) => "✓",
         Some(StepState::Skipped) => "–",
@@ -955,6 +957,7 @@ pub(super) fn step_status(snapshot: &RuntimeSnapshot, macro_id: u64, id: u64) ->
 pub(super) enum StepStatusTone {
     Pending,
     Running,
+    Stopped,
     Success,
     Skipped,
     Failed,
@@ -978,13 +981,16 @@ pub(super) fn step_status_presentation(
         "Paused" => ("⏸", "Paused at breakpoint", StepStatusTone::Breakpoint),
         "Pending" => ("○", "Pending", StepStatusTone::Pending),
         "Running" => ("▶", "Running", StepStatusTone::Running),
+        "Stopped" => ("■", "Stopped", StepStatusTone::Stopped),
         "✓" => ("✓", "Success", StepStatusTone::Success),
         "–" => ("–", "Skipped", StepStatusTone::Skipped),
         "Failed" => ("✕", "Failed", StepStatusTone::Failed),
         _ => return None,
     };
     let key = MacroStepKey::new(macro_id, step_id);
-    let tooltip = if let Some(failure) = snapshot.macro_failures.get(&MacroDiagnosticKey {
+    let tooltip = if tone == StepStatusTone::Stopped {
+        "Playback stopped before this step finished.".to_owned()
+    } else if let Some(failure) = snapshot.macro_failures.get(&MacroDiagnosticKey {
         run_id: snapshot.run_id, step: key,
     }) {
         // The executor sanitizes diagnostics before publishing clipboard-enabled runs.
@@ -2413,6 +2419,14 @@ mod marker_preflight_tests {
         assert!(!paused.tooltip.contains("private sentinel"));
         snapshot.state = RuntimeState::Stopped;
         assert_eq!(step_status_presentation(&snapshot, 7, 19).unwrap().tone, StepStatusTone::Pending);
+        Arc::make_mut(&mut snapshot.macro_steps).insert(key, StepState::Running);
+        let interrupted = step_status_presentation(&snapshot, 7, 19).unwrap();
+        assert_eq!(interrupted.tone, StepStatusTone::Stopped);
+        assert_eq!(interrupted.label, "Stopped");
+        assert!(!interrupted.tooltip.contains("private sentinel"));
+        snapshot.state = RuntimeState::Running;
+        assert_eq!(step_status_presentation(&snapshot, 7, 19).unwrap().tone, StepStatusTone::Running);
+        snapshot.state = RuntimeState::Stopped;
         Arc::make_mut(&mut snapshot.macro_steps).insert(key, StepState::Failed);
         Arc::make_mut(&mut snapshot.macro_failures).insert(
             MacroDiagnosticKey { run_id: 42, step: key },

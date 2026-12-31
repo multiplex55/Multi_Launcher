@@ -3,11 +3,93 @@ use action_draft::Payload;
 use multi_launcher::mkmacro::{
     DiagnosticSeverity, MkCallArgumentBinding, MkCallMacroPayload, MkCallOutputBinding, MkMacroOutput,
     MkMacroSignature, MkReturnValueBinding, MkValueSource, MkValueType, analyze_document,
-    authoring_analysis::{VariableCatalog, VariableValueType},
+    authoring_analysis::{VariableCatalog, VariableDescriptor, VariableValueType, variable_type_label},
     prepare_parameters,
 };
 
 const STALE: &str = "The macro changed. Cancel and reopen the action editor.";
+const VARIABLE_SCOPE: &str = "Runtime outputs are available when the producing and consuming steps execute in the same macro run.";
+
+fn suggestion_text(descriptor: &VariableDescriptor) -> (String, String) {
+    let warning = descriptor.warning_marker().map_or(String::new(), |marker| format!("{marker} "));
+    let label = format!("{warning}{} · {} · {}", descriptor.name,
+        variable_type_label(descriptor.value_type), descriptor.source.caption());
+    let mut detail = vec![format!("Produced by {}.", descriptor.source.caption())];
+    detail.extend(descriptor.uncertainty_reasons.iter().map(|reason| reason.help_text().to_owned()));
+    if let Some(help) = descriptor.help_text && !detail.iter().any(|line| line == help) {
+        detail.push(help.to_owned());
+    }
+    detail.push(VARIABLE_SCOPE.to_owned());
+    (label, detail.join("\n"))
+}
+
+fn suggestions(catalog: &VariableCatalog, expected: Option<MkValueType>) -> Vec<(String, String, String)> {
+    catalog.effective_variables().iter()
+        .filter(|descriptor| expected.is_none_or(|kind| descriptor.value_type == VariableValueType::Known(kind)))
+        .map(|descriptor| {
+            let (label, detail) = suggestion_text(descriptor);
+            (descriptor.name.clone(), label, detail)
+        }).collect()
+}
+
+// PopupMenu owns arrow, Enter and Escape navigation. A selection writes only
+// to the exact live input that opened it, including after binding reordering.
+pub(super) fn suggestions_button(
+    pane: &Pane, id: (&'static str, u64), catalog: &VariableCatalog, expected: Option<MkValueType>,
+    index: usize, valid: impl Fn(&Editor) -> bool + 'static, enabled: bool, cx: &Context<Pane>,
+) -> AnyElement {
+    let Some(editor) = &pane.editor else { return Empty.into_any_element() };
+    let Some(input) = editor.fields.get(index).cloned() else { return Empty.into_any_element() };
+    let Some(context) = &editor.binding_context else { return Empty.into_any_element() };
+    let controls = context.controls.clone();
+    let draft = editor.comment.entity_id();
+    let mount = pane.mount.clone();
+    let receipt = pane.receipt;
+    let owner = cx.weak_entity();
+    let choices = suggestions(catalog, expected);
+    let valid = std::rc::Rc::new(valid);
+    Button::new(id).small().label("Suggestions ▾").disabled(!enabled).tab_stop(enabled)
+        .dropdown_menu(move |mut menu, _, _| {
+            if choices.is_empty() {
+                return menu.item(PopupMenuItem::new("No compatible variables are available before this step.").disabled(true));
+            }
+            for (choice_index, (name, label, detail)) in choices.iter().enumerate() {
+                let detail = detail.clone();
+                let label = label.clone();
+                let name = name.clone();
+                let owner = owner.clone();
+                let mount = mount.clone();
+                let controls = controls.clone();
+                let input = input.clone();
+                let valid = valid.clone();
+                menu = menu.item(PopupMenuItem::element(move |_, _| {
+                    let detail = detail.clone();
+                    div().id(("binding-suggestion-detail", choice_index as u64))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(detail.clone())).into()
+                        })
+                        .child(Label::new(label.clone()).id(("binding-suggestion-label", choice_index as u64)))
+                }).on_click(move |_, window, app| {
+                    let _ = owner.update(app, |pane, cx| {
+                        if pane.receipt != receipt || !mount.is_current() || !mount.matches(&pane.mount)
+                            || !pane.in_host(window) || !pane.interactive(cx) || !window.is_window_active()
+                            || window.has_active_dialog(cx) || window.has_active_prompt()
+                            || pane.native_host.is_some_and(|host| current_foreground_identity() != Some(host.identity))
+                        { return; }
+                        let Some(editor) = &pane.editor else { return };
+                        if editor.comment.entity_id() != draft || !valid(editor)
+                            || !editor.binding_context.as_ref().is_some_and(|context| Arc::ptr_eq(&controls, &context.controls))
+                            || editor.fields.get(index) != Some(&input)
+                            || input.read(cx).has_active_composition()
+                        { return; }
+                        input.update(cx, |field, cx| field.set_value(name.clone(), window, cx));
+                        cx.notify();
+                    });
+                }));
+            }
+            menu
+        }).into_any_element()
+}
 
 struct Target {
     id: u64,
@@ -68,6 +150,10 @@ impl OpenTarget {
 }
 
 impl BindingContext {
+    pub(super) fn retire_controls(&mut self) {
+        self.controls = Arc::new(());
+    }
+
     pub(super) fn variables(&self) -> &VariableCatalog {
         &self.variables
     }
@@ -501,23 +587,13 @@ impl Pane {
             match source {
                 MkValueSource::Variable { .. } => {
                     row = row.child(input(0, "Variable name"));
-                    let mut choices = div().flex().flex_wrap().gap_1();
-                    for (j, var) in context.variables.effective_variables().iter().enumerate() {
-                        if definition
-                            .is_some_and(|(_, kind)| var.value_type != VariableValueType::Known(kind))
-                        {
-                            continue;
-                        }
-                        let caption = format!("{}{}", var.name, var.warning_marker().unwrap_or(""));
-                        choices = choices.child(button(
-                            "choose-variable",
-                            j,
-                            caption,
-                            false,
-                            Change::Source(i, MkValueSource::Variable { name: var.name.clone() }),
-                        ));
-                    }
-                    row = row.child(choices);
+                    row = row.child(suggestions_button(self, ("binding-variable-suggestions", i as u64),
+                        &context.variables, definition.map(|(_, kind)| kind), i * 2,
+                        move |editor| match &editor.payload {
+                            Payload::CallMacro(call) => call.arguments.get(i).is_some_and(|b| matches!(b.source, MkValueSource::Variable { .. })),
+                            Payload::Return(payload) => payload.outputs.get(i).is_some_and(|b| matches!(b.source, MkValueSource::Variable { .. })),
+                            _ => false,
+                        }, enabled, cx));
                 }
                 MkValueSource::Literal(MkValue::Boolean(value)) => {
                     row = row.child(div().flex().gap_1().children([false, true].map(|v| {
@@ -607,6 +683,39 @@ impl Pane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn suggestions_filter_effective_types_and_explain_provenance_and_uncertainty() {
+        use multi_launcher::mkmacro::{
+            MkValue, authoring_analysis::{VariableAvailability, VariableUncertaintyReason},
+        };
+        let mut document = call_document();
+        let step = |id, name: &str, value| MkStep {
+            id, enabled: true, breakpoint: false, repeat: 1, delay_after_ms: 0,
+            on_error: Default::default(), metadata: Default::default(),
+            action: MkAction::SetVariable { name: name.into(), value },
+        };
+        document.macros[0].steps = vec![
+            step(1, "shadow", MkValue::Number(1.)),
+            step(2, "shadow", MkValue::String("later".into())),
+            step(3, "amount", MkValue::Number(2.)),
+        ];
+        let catalog = VariableCatalog::before_macro(&document, 1, usize::MAX);
+        let numbers = suggestions(&catalog, Some(MkValueType::Number));
+        assert_eq!(numbers.len(), 1);
+        assert_eq!(numbers[0].0, "amount");
+        assert!(numbers[0].1.contains("Number"));
+        assert!(numbers[0].2.contains("Produced by"));
+        assert!(numbers[0].2.contains(VARIABLE_SCOPE));
+        assert!(suggestions(&catalog, None).len() >= 2);
+        let mut conditional = catalog.effective_variables().iter().find(|v| v.name == "amount").unwrap().clone();
+        conditional.availability = VariableAvailability::PossiblyUnavailable;
+        conditional.uncertainty_reasons.push(VariableUncertaintyReason::MayBeUnset);
+        let (label, detail) = suggestion_text(&conditional);
+        assert!(label.contains("⚠"));
+        assert!(detail.contains("unset"));
+        assert!(detail.contains(VARIABLE_SCOPE));
+    }
     use action_draft::Kind;
     use multi_launcher::mkmacro::{MkPoint, MkReturnPayload, MkSignatureId};
 

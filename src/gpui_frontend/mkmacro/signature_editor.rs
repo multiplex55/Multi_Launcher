@@ -42,13 +42,17 @@ impl Editor {
         })
     }
 
-    fn edit_state(&self, cx: &App) -> (bool, Vec<(usize, Type)>) {
-        let composing = self.rows.iter().any(|row| {
+    fn composing(&self, cx: &App) -> bool {
+        self.rows.iter().any(|row| {
             row.description.read(cx).has_active_composition()
                 || row
                     .inputs()
                     .any(|field| field.read(cx).has_active_composition())
-        });
+        })
+    }
+
+    fn edit_state(&self, cx: &App) -> (bool, Vec<(usize, Type)>) {
+        let composing = self.composing(cx);
         let invalid_defaults: Vec<_> = self
             .rows
             .iter()
@@ -618,10 +622,24 @@ impl Manager {
                             }
                             row = row.child(choices);
                         } else {
-                            let mut values =
-                                line().child(input(&field.input, format!("{caption} default")));
+                            let default_input = |entity: &Entity<InputState>, label, cx: &mut Context<Self>| {
+                                let token = receipt.clone();
+                                let issued = entity.clone();
+                                div().flex_1().min_w(px(90.)).child(field.typed_input(
+                                    entity, label, false, locked, token.epoch.clone(),
+                                    move |view: &Manager, window, cx| {
+                                        token.valid(view, cx)
+                                            && view.live(&token.mount, window)
+                                            && view.field_host == window.window_handle().window_id()
+                                            && !view.signature_editor.composing(cx)
+                                            && view.signature_editor.rows.get(index)
+                                                .and_then(|row| row.default.as_ref())
+                                                .is_some_and(|value| value.input == issued || value.y.as_ref() == Some(&issued))
+                                    }, cx))
+                            };
+                            let mut values = line().child(default_input(&field.input, format!("{caption} default"), cx));
                             if let Some(y) = &field.y {
-                                values = values.child(input(y, format!("{caption} default Y")));
+                                values = values.child(default_input(y, format!("{caption} default Y"), cx));
                             }
                             row = row.child(values);
                             if let Err(message) = field.value(cx) {

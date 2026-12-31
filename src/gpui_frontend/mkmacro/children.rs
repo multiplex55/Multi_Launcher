@@ -279,6 +279,7 @@ pub(in crate::gpui_frontend) struct Pane {
     mouse_button_menu_epoch: Rc<std::cell::Cell<u64>>,
     repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
     numeric_drag: Option<numeric_fields::NumericDrag>,
+    variable_value_epoch: Rc<()>,
     triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
     notification_preview: Option<Rc<()>>,
@@ -444,6 +445,7 @@ impl Pane {
             mouse_button_menu_epoch: Default::default(),
             repeat_form_menu_epoch: Default::default(),
             numeric_drag: None,
+            variable_value_epoch: Rc::new(()),
             triggers: std::array::from_fn(|_| cx.focus_handle()),
             catalog_trigger: action_draft::Kind::Delay,
             notification_preview: None,
@@ -2577,6 +2579,9 @@ impl Pane {
                             }
                             _ => return,
                         }
+                        if let Some(context) = editor.binding_context.as_mut() {
+                            context.retire_controls();
+                        }
                         for (index, value) in choice.initial_fields() {
                             let value = if choice == ClickTarget::Image && index == action_draft::CLICK_PROCESS {
                                 image.as_deref().unwrap_or(value)
@@ -2801,6 +2806,8 @@ impl Pane {
                                             }
                                             let values = editor.payload.values();
                                             // Type changes reuse the field entities, even on a Point round trip.
+                                            pane.numeric_drag = None;
+                                            pane.variable_value_epoch = Rc::new(());
                                             pane.position_picker = None;
                                             pane.position_capture_error = None;
                                             let fields = editor.fields
@@ -3289,13 +3296,9 @@ impl Pane {
                             .gap_1()
                             .child(Label::new("Value").id("mkmacro-variable-value-label"))
                             .child(
-                                div()
-                                    .w(px(40. + 8. * digits.saturating_sub(3) as f32))
-                                    .child(
-                                        Input::new(field)
-                                            .aria_label("Value")
-                                            .disabled(!enabled),
-                                    ),
+                                self.scalar_input(numeric_fields::Field::VariableNumber, "Value",
+                                    40. + 8. * digits.saturating_sub(3) as f32,
+                                    numeric_fields::Style::Normal, !enabled, cx),
                             )
                             .into_any_element()
                     }
@@ -3313,13 +3316,8 @@ impl Pane {
                                 .gap_1()
                                 .child(Label::new("X").id("mkmacro-variable-point-x-label"))
                                 .child(
-                                    div().w(px(88.)).child(
-                                        Input::new(
-                                            &editor.fields[action_draft::VARIABLE_POINT_X_FIELD],
-                                        )
-                                        .aria_label("X")
-                                        .disabled(!enabled),
-                                    ),
+                                    self.scalar_input(numeric_fields::Field::VariableX, "X", 88.,
+                                        numeric_fields::Style::Normal, !enabled, cx),
                                 ),
                         )
                         .child(
@@ -3329,13 +3327,8 @@ impl Pane {
                                 .gap_1()
                                 .child(Label::new("Y").id("mkmacro-variable-point-y-label"))
                                 .child(
-                                    div().w(px(88.)).child(
-                                        Input::new(
-                                            &editor.fields[action_draft::VARIABLE_POINT_Y_FIELD],
-                                        )
-                                        .aria_label("Y")
-                                        .disabled(!enabled),
-                                    ),
+                                    self.scalar_input(numeric_fields::Field::VariableY, "Y", 88.,
+                                        numeric_fields::Style::Normal, !enabled, cx),
                                 ),
                         )
                         .into_any_element(),

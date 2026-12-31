@@ -1493,7 +1493,7 @@ Normal Run and macro hotkeys ignore breakpoints."
             use super::playback::StepStatusTone;
             let palette = appearance::current(cx).palette;
             let color = match status.tone {
-                StepStatusTone::Pending | StepStatusTone::Skipped => cx.theme().muted_foreground,
+                StepStatusTone::Pending | StepStatusTone::Skipped | StepStatusTone::Stopped => cx.theme().muted_foreground,
                 StepStatusTone::Running | StepStatusTone::Breakpoint => appearance::to_hsla(palette.warning),
                 StepStatusTone::Success => appearance::to_hsla(palette.success),
                 StepStatusTone::Failed => appearance::to_hsla(palette.error),

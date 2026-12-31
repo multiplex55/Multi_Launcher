@@ -1,11 +1,13 @@
 //! Transient inputs for an editor invocation. Values never enter the macro draft.
 use super::*;
+mod number;
 use multi_launcher::mkmacro::{
     prepare_parameters, MkInvocationSubset, MkInvocationValues, MkMacroParameter, MkParameterInputKind,
     MkPoint, MkValue, MkValueType,
 };
 
 pub(super) struct Field {
+    number: number::State,
     pub(super) parameter: MkMacroParameter,
     pub(super) input: Entity<InputState>,
     pub(super) y: Option<Entity<InputState>>,
@@ -60,7 +62,7 @@ impl Field {
         };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         let y = y.map(|text| cx.new(|cx| InputState::new(window, cx).default_value(text)));
-        Self { parameter, input, y }
+        Self { parameter, input, y, number: Default::default() }
     }
 
     pub(super) fn value(&self, cx: &App) -> Result<MkValue, String> {
@@ -235,9 +237,21 @@ impl Manager {
                 }
                 row.child(Label::new(if current.is_empty() { "Choose an option…".to_owned() } else { current }))
             } else {
-                row = row.child(Input::new(&field.input).small().aria_label(field.parameter.name.clone()));
+                let numeric = |input: &Entity<InputState>, label, cx: &mut Context<Self>| {
+                    let request = token.clone();
+                    field.typed_input(input, label, true, false, token.clone(),
+                        move |view: &Manager, window, cx| {
+                            view.invocation_token_current(&request)
+                                && view.field_host == window.window_handle().window_id()
+                                && view.invocation_parameters.as_ref().is_some_and(|prompt| {
+                                    prompt.current(view, window)
+                                        && !prompt.fields.iter().any(|field| field.composing(cx))
+                                })
+                        }, cx)
+                };
+                row = row.child(numeric(&field.input, field.parameter.name.clone(), cx));
                 if let Some(y) = &field.y {
-                    row = row.child(Input::new(y).small().aria_label("Y coordinate"));
+                    row = row.child(numeric(y, "Y coordinate".into(), cx));
                 }
                 if matches!(field.parameter.input_kind, MkParameterInputKind::File | MkParameterInputKind::Folder) {
                     let folder = field.parameter.input_kind == MkParameterInputKind::Folder;

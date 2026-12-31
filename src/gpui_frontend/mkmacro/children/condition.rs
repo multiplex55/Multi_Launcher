@@ -718,6 +718,19 @@ impl Tree {
         inputs
     }
 
+    pub(super) fn numeric_input(
+        &self, node: u64, scalar: super::numeric_fields::ConditionScalar,
+    ) -> Option<&Entity<InputState>> {
+        use super::numeric_fields::ConditionScalar;
+        let NodeKind::Variable { value, .. } = &self.root.find(node)?.kind else { return None; };
+        match (value, scalar) {
+            (Value::Number(field), ConditionScalar::Number) => Some(field),
+            (Value::Point([x, _]), ConditionScalar::X) => Some(x),
+            (Value::Point([_, y]), ConditionScalar::Y) => Some(y),
+            _ => None,
+        }
+    }
+
     pub(super) fn contains_ocr(&self) -> bool {
         fn contains(node: &Node) -> bool {
             matches!(&node.kind, NodeKind::Visual { draft, .. } if !draft.is_image() && !draft.is_pixel())
@@ -1651,19 +1664,23 @@ impl Pane {
                         )),
                         Value::Number(field) => {
                             let digits = field.read(cx).value().as_str().chars().take(15).count();
+                            let width = 40. + 7. * digits.saturating_sub(3) as f32;
                             Some(condition_value_input(
-                                Styled::h(condition_input(field, "Value", enabled), px(28.)),
-                                40. + 7. * digits.saturating_sub(3) as f32,
+                                self.scalar_input(super::numeric_fields::Field::Condition(node.id, super::numeric_fields::ConditionScalar::Number),
+                                    "Value", width, super::numeric_fields::Style::Small28, !enabled, cx),
+                                width,
                             ))
                         }
-                        Value::Point([x, y]) => Some(
+                        Value::Point(_) => Some(
                             div()
                                 .id("mkmacro-if-point")
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(div().w(px(88.)).child(condition_input(x, "X", enabled)))
-                                .child(div().w(px(88.)).child(condition_input(y, "Y", enabled)))
+                                .child(self.scalar_input(super::numeric_fields::Field::Condition(node.id, super::numeric_fields::ConditionScalar::X),
+                                    "X", 88., super::numeric_fields::Style::Small24, !enabled, cx))
+                                .child(self.scalar_input(super::numeric_fields::Field::Condition(node.id, super::numeric_fields::ConditionScalar::Y),
+                                    "Y", 88., super::numeric_fields::Style::Small24, !enabled, cx))
                                 .into_any_element(),
                         ),
                         Value::Boolean(value) => {
@@ -1952,7 +1969,7 @@ fn visual_choices(
         .child(choices).into_any_element()
 }
 
-fn condition_value_input(input: Input, width: f32) -> AnyElement {
+fn condition_value_input(input: impl IntoElement, width: f32) -> AnyElement {
     div()
         .id("mkmacro-if-value")
         .flex()
