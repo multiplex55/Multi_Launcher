@@ -251,6 +251,11 @@ pub trait InputBackend: Send + Sync {
     fn paired_key_press(&self, _key: &MkKey) -> Option<ExecResult> {
         None
     }
+    /// A checked backend can own submission and cleanup of an entire chord.
+    /// Only `None` delegates to the ordinary individual-key path.
+    fn paired_hotkey(&self, _keys: &[MkKey]) -> Option<ExecResult> {
+        None
+    }
     /// Only for checked plans that have preflighted every explicit Down/Up
     /// as an adjacent zero-gap tap. Return the resolved VK already released.
     fn paired_step_down(&self, _key: &MkKey) -> Option<ExecResult<u16>> {
@@ -1603,6 +1608,11 @@ impl InputCleanupGuard {
     fn hotkey(&mut self, keys: &[MkKey]) -> ExecResult {
         if let [key] = keys
             && let Some(result) = self.backend.paired_key_press(key)
+        {
+            return result;
+        }
+        if keys.len() > 1
+            && let Some(result) = self.backend.paired_hotkey(keys)
         {
             return result;
         }

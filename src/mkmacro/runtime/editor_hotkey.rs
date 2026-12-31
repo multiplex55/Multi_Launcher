@@ -1,11 +1,35 @@
-//! One checked editing-key tap from an explicit whole-editor Run.
+//! One editing-key tap or Shift navigation chord from an explicit whole-editor Run.
 use crate::mkmacro::{
     DiagnosticKind, ExecResult, ExecutionDiagnostic, MkAction, MkCompiledProgram, MkErrorPolicy,
-    MkInvocation, MkMacro, MkMacroDocument, input::checked_tap_key,
+    MkInvocation, MkMacro, MkMacroDocument,
+    hotkeys::{compile_hotkey, primary_virtual_key},
+    input::{checked_tap_key, shift_navigation},
 };
 
 fn invalid(message: &str) -> ExecutionDiagnostic {
     ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, message)
+}
+
+fn shift_binding_conflict(document: &MkMacroDocument, navigation: u32) -> bool {
+    // Both pollers accept extra modifiers. The foreground can change before
+    // polling, so include enabled window-scoped bindings as well as global ones.
+    let settings = &document.settings;
+    document
+        .macros
+        .iter()
+        .filter(|item| item.enabled)
+        .filter_map(|item| item.hotkey.as_ref())
+        .chain(std::iter::once(&settings.record_toggle_hotkey))
+        .chain(settings.recorder.pause_resume_hotkey.as_ref())
+        .chain(settings.recorder.marker_hotkey.as_ref())
+        .filter_map(compile_hotkey)
+        .any(|(modifiers, primary)| {
+            // Physical VK identity also covers persisted raw-key aliases,
+            // including raw bindings triggered by the Shift down itself.
+            modifiers.iter().all(|modifier| modifier == "SHIFT")
+                && primary_virtual_key(&primary)
+                    .is_some_and(|vk| vk == navigation || matches!(vk, 0x10 | 0xa0 | 0xa1))
+        })
 }
 
 pub(super) fn check(document: &MkMacroDocument, id: u64) -> ExecResult {
@@ -30,11 +54,23 @@ pub(super) fn check(document: &MkMacroDocument, id: u64) -> ExecResult {
         || step.repeat != 1
         || step.delay_after_ms != 0
         || !matches!(step.on_error, MkErrorPolicy::Stop)
-        || !matches!(&step.action, MkAction::Hotkey(keys) if matches!(keys.as_slice(), [key] if checked_tap_key(key).is_some()))
+        || !matches!(&step.action, MkAction::Hotkey(keys)
+            if matches!(keys.as_slice(), [key] if checked_tap_key(key).is_some())
+                || shift_navigation(keys).is_some())
     {
         return Err(invalid(
-            "Hotkey runs require one enabled, unrepeated, untimed editing-key tap with Stop on error.",
+            "Hotkey runs require one enabled, unrepeated, untimed editing-key tap or Shift plus an arrow, Home or End, with Stop on error.",
         ));
+    }
+    if let MkAction::Hotkey(keys) = &step.action
+        && let Some(key) = shift_navigation(keys)
+    {
+        let vk = primary_virtual_key(key).ok_or_else(|| invalid("Unknown navigation key."))?;
+        if shift_binding_conflict(document, vk) {
+            return Err(invalid(
+                "Shift navigation conflicts with a configured macro or recorder shortcut.",
+            ));
+        }
     }
     Ok(())
 }
@@ -105,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_chords_modifiers_hidden_steps_and_timing() {
+    fn rejects_other_chords_modifiers_hidden_steps_and_timing() {
         let doc = document();
         assert!(compile(&doc, 1).is_ok());
         assert!(PreparedExplicitRun::required_kind(&doc, 1).is_err());
@@ -114,6 +150,22 @@ mod tests {
             vec![],
             vec![MkKey::Control],
             vec![MkKey::Control, MkKey::Character("a".into())],
+            vec![MkKey::Shift, MkKey::Character("a".into())],
+            vec![MkKey::Shift, MkKey::Control, MkKey::Right],
+            vec![MkKey::LeftShift, MkKey::Right],
+            vec![MkKey::RightShift, MkKey::Left],
+            vec![MkKey::End, MkKey::Shift],
+            vec![MkKey::Meta, MkKey::Home],
+            vec![MkKey::Alt, MkKey::Up],
+            vec![MkKey::Control, MkKey::Down],
+            vec![
+                MkKey::Shift,
+                MkKey::RawVirtualKey {
+                    vk: 0x25,
+                    scan_code: 0,
+                    extended: true,
+                },
+            ],
         ] {
             let mut doc = document();
             doc.macros[0].steps[0].action = MkAction::Hotkey(keys);
@@ -148,6 +200,109 @@ mod tests {
         fn send(&self, events: &[RawInputEvent]) -> Result<usize, String> {
             self.0.lock().unwrap().push(events.to_vec());
             Ok(events.len())
+        }
+    }
+
+    #[test]
+    fn inclusive_macro_shortcuts_block_navigation_by_vk_and_modifier_aliases() {
+        use crate::mkmacro::{MkHotkey, MkHotkeyScope, MkWindowMatcher};
+        let mut doc = document();
+        doc.macros[0].steps[0].action = MkAction::Hotkey(vec![MkKey::Shift, MkKey::Left]);
+        let mut other = doc.macros[0].clone();
+        other.id = 2;
+        other.hotkey_scope = MkHotkeyScope::ActiveWindow(MkWindowMatcher {
+            process: Some("fixture.exe".into()),
+            ..Default::default()
+        });
+        doc.macros.push(other);
+        let raw = |vk| MkKey::RawVirtualKey {
+            vk,
+            scan_code: 0,
+            extended: false,
+        };
+        for (key, modifiers) in [
+            (MkKey::Left, vec![]),
+            (MkKey::Left, vec![MkKey::Shift]),
+            (MkKey::Left, vec![MkKey::LeftShift]),
+            (raw(0x25), vec![MkKey::RightShift]),
+            (raw(0x10), vec![]),
+            (raw(0xa0), vec![]),
+            (raw(0xa1), vec![]),
+        ] {
+            doc.macros[1].hotkey = Some(MkHotkey { key, modifiers });
+            assert!(check(&doc, 1).is_err());
+            doc.macros[1].enabled = false;
+            assert!(check(&doc, 1).is_ok());
+            doc.macros[1].enabled = true;
+        }
+        doc.macros[1].hotkey = Some(MkHotkey {
+            key: MkKey::Left,
+            modifiers: vec![MkKey::Control],
+        });
+        assert!(check(&doc, 1).is_ok());
+        doc.macros[1].hotkey = Some(MkHotkey {
+            key: MkKey::Right,
+            modifiers: vec![],
+        });
+        assert!(check(&doc, 1).is_ok());
+    }
+
+    #[test]
+    fn recorder_bindings_are_checked_only_for_shift_navigation() {
+        use crate::mkmacro::MkHotkey;
+        for slot in 0..3 {
+            let mut doc = document();
+            let binding = MkHotkey {
+                key: MkKey::Home,
+                modifiers: vec![],
+            };
+            match slot {
+                0 => doc.settings.record_toggle_hotkey = binding,
+                1 => doc.settings.recorder.pause_resume_hotkey = Some(binding),
+                _ => doc.settings.recorder.marker_hotkey = Some(binding),
+            }
+            doc.macros[0].steps[0].action = MkAction::Hotkey(vec![MkKey::Shift, MkKey::Home]);
+            assert!(matches!(compile(&doc, 1), Err(error) if error.message.contains("shortcut")));
+            doc.macros[0].steps[0].action = MkAction::Hotkey(vec![MkKey::Home]);
+            assert!(check(&doc, 1).is_ok());
+        }
+    }
+
+    #[test]
+    fn shift_navigation_runs_only_through_the_explicit_editor_profile() {
+        for key in [
+            MkKey::Left,
+            MkKey::Right,
+            MkKey::Home,
+            MkKey::End,
+            MkKey::Up,
+            MkKey::Down,
+        ] {
+            let mut doc = document();
+            doc.macros[0].steps[0].action = MkAction::Hotkey(vec![MkKey::Shift, key]);
+            assert!(PreparedExplicitRun::required_kind(&doc, 1).is_err());
+            assert!(PreparedExplicitRun::required_debug_kind(&doc, 1).is_err());
+            assert!(PreparedRecordingPreview::compile(&doc, 1).is_err());
+            let (_, program) = compile(&doc, 1).unwrap();
+            let sink = Sink::default();
+            let control = Arc::new(RunControl::default());
+            control.reset();
+            let mut backends = Backends::unsupported();
+            backends.input = Arc::new(CheckedKeyboardInput::with_test_sink(
+                sink.clone(),
+                Arc::new(|| true),
+                control.clone(),
+            ));
+            Executor::new(backends, control)
+                .execute_program(
+                    &program,
+                    &Default::default(),
+                    ExecutionOptions::normal(),
+                    &|_, _| {},
+                )
+                .unwrap();
+            let batches = sink.0.lock().unwrap();
+            assert!(matches!(batches.as_slice(), [events] if events.len() == 4));
         }
     }
 

@@ -12,6 +12,62 @@ const NAME_COLUMN_MAX_WIDTH: f32 = 160.;
 const TYPE_COLUMN_MIN_WIDTH: f32 = 72.;
 const TYPE_COLUMN_MAX_WIDTH: f32 = 88.;
 
+#[derive(Debug, PartialEq, Eq)]
+struct StackRow {
+    frame_id: u64,
+    indent: usize,
+    label: String,
+    detail: Option<String>,
+}
+
+fn stack_rows(view: &RuntimeInspectorViewModel) -> Vec<StackRow> {
+    if view.call_stack.len() <= 1 {
+        return Vec::new();
+    }
+    view.call_stack.iter().map(|frame| {
+        let mut detail = Vec::new();
+        if let Some(step) = &frame.caller_step {
+            detail.push(format!("Called from {step}"));
+        }
+        if let Some(step) = &frame.current_step {
+            detail.push(format!("Current step: {step}"));
+        }
+        StackRow {
+            frame_id: frame.frame_id,
+            // Keep deeply nested calls readable in a narrow inspector.
+            indent: frame.depth.saturating_sub(1).min(4),
+            label: if frame.active { format!("▶ {}", frame.macro_name) } else { frame.macro_name.clone() },
+            detail: (!detail.is_empty()).then(|| detail.join("\n")),
+        }
+    }).collect()
+}
+
+fn call_stack_element(view: &RuntimeInspectorViewModel) -> Option<AnyElement> {
+    let rows = stack_rows(view);
+    if rows.is_empty() { return None; }
+    Some(div()
+        .id("mkmacro-runtime-call-stack")
+        .flex()
+        .flex_col()
+        .child(Label::new("Call Stack").id("mkmacro-runtime-call-stack-heading")
+            .font_weight(FontWeight::SEMIBOLD))
+        .children(rows.into_iter().map(|row| {
+            let label = Label::new(row.label)
+                .id(("mkmacro-runtime-call-stack-label", row.frame_id))
+                .text_sm();
+            div()
+                .id(("mkmacro-runtime-call-stack-frame", row.frame_id))
+                .ml(px(row.indent as f32 * 12.))
+                .when_some(row.detail, |element, detail| {
+                    element.tooltip(move |_, cx| {
+                        cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(detail.clone())).into()
+                    })
+                })
+                .child(label)
+        }))
+        .into_any_element())
+}
+
 fn outcome_lines(outcome: &LastOutcomePresentation) -> (bool, Vec<String>) {
     match outcome {
         LastOutcomePresentation::Success { detail } => {
@@ -282,6 +338,9 @@ impl Manager {
                         Label::new(format!("Macro: {} · Status: {}", view.macro_name, view.status))
                             .text_size(px(12.)),
                     );
+                if let Some(stack) = call_stack_element(&view) {
+                    body = body.child(stack);
+                }
                 if let Some(step) = view.current_step {
                     let label = Label::new(format!("Current Step: {}", step.label()));
                     body = body.child(if view.breakpoint_pause {
@@ -442,6 +501,36 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn call_stack_shows_nested_frames_in_order_with_distinct_ids_and_safe_details() {
+        use multi_launcher::mkmacro::{ExecutionFrameContext, ExecutionFrameSnapshot, RuntimeSnapshot};
+        let frame = |frame_id, macro_id, depth, caller_step_id| ExecutionFrameSnapshot {
+            context: ExecutionFrameContext { frame_id, macro_id, depth, caller_step_id },
+            macro_name: "Repeated".into(),
+            active_step_id: Some(7),
+        };
+        let mut snapshot = RuntimeSnapshot::default();
+        let document = multi_launcher::mkmacro::MkMacroDocument::default();
+        snapshot.call_stack = std::sync::Arc::new(vec![frame(1, 1, 1, None)]);
+        let view = RuntimeInspectorViewModel::from_snapshot_with_retention(&snapshot, &document, true);
+        assert!(stack_rows(&view).is_empty());
+        snapshot.call_stack = std::sync::Arc::new(vec![
+            frame(1, 1, 1, None), frame(2, 2, 2, Some(7)), frame(3, 2, 99, Some(7)),
+        ]);
+        snapshot.debug_values_redacted = true;
+        let view = RuntimeInspectorViewModel::from_snapshot_with_retention(&snapshot, &document, true);
+        assert!(view.value_redaction_notice.is_some());
+        let rows = stack_rows(&view);
+        assert_eq!(rows.iter().map(|row| row.frame_id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(rows.iter().map(|row| row.indent).collect::<Vec<_>>(), [0, 1, 4]);
+        assert_eq!(rows[0].label, "Repeated");
+        assert_eq!(rows[1].label, "Repeated");
+        assert_eq!(rows[2].label, "▶ Repeated");
+        assert!(rows[0].detail.as_deref().unwrap().contains("Current step:"));
+        assert!(rows[1].detail.as_deref().unwrap().contains("Called from"));
+        assert!(rows[2].detail.as_deref().unwrap().contains("Current step:"));
+    }
 
     #[::core::prelude::v1::test]
     fn outcome_presentation_keeps_cancelled_and_failed_diagnostics() {

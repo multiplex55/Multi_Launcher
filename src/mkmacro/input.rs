@@ -197,6 +197,8 @@ pub(crate) fn checked_tap_key(key: &MkKey) -> Option<u16> {
 
 pub(crate) type KeyboardRunGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
+mod checked_chord;
+pub(crate) use checked_chord::shift_navigation;
 mod checked_pointer;
 pub(crate) use checked_pointer::{CheckedPointerInput, PointerMode};
 
@@ -205,6 +207,7 @@ pub(crate) struct CheckedKeyboardInput<S = SystemInputSink> {
     current: KeyboardRunGuard,
     control: Arc<super::RunControl>,
     keys_clear: fn(Option<u16>) -> bool,
+    chord_key_down: fn(u16) -> bool,
 }
 
 impl CheckedKeyboardInput {
@@ -214,6 +217,7 @@ impl CheckedKeyboardInput {
             current,
             control,
             keys_clear: keyboard_keys_clear,
+            chord_key_down: checked_chord::system_key_down,
         }
     }
 }
@@ -221,7 +225,7 @@ impl CheckedKeyboardInput {
 impl<S: InputSink> CheckedKeyboardInput<S> {
     #[cfg(test)]
     pub(crate) fn with_test_sink(sink: S, current: KeyboardRunGuard, control: Arc<super::RunControl>) -> Self {
-        Self { backend: Win32InputBackend::with_sink(sink), current, control, keys_clear: |_| true }
+        Self { backend: Win32InputBackend::with_sink(sink), current, control, keys_clear: |_| true, chord_key_down: |_| false }
     }
 
     fn checked_tap(&self, key: &MkKey) -> ExecResult<u16> {
@@ -232,6 +236,10 @@ impl<S: InputSink> CheckedKeyboardInput<S> {
     }
 
     fn check_submission(&self, key: Option<u16>) -> ExecResult {
+        self.check_submission_with(|| (self.keys_clear)(key))
+    }
+
+    fn check_submission_with(&self, keys_clear: impl Fn() -> bool) -> ExecResult {
         loop {
             self.control.checkpoint()?;
             let Some(generation) = self.control.uninterrupted_generation() else {
@@ -241,7 +249,7 @@ impl<S: InputSink> CheckedKeyboardInput<S> {
             if !(self.current)() {
                 return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "The macro keyboard target changed."));
             }
-            if !(self.keys_clear)(key) {
+            if !keys_clear() {
                 return Err(ExecutionDiagnostic::new(DiagnosticKind::InputRejected, "Release the held keys and run the macro again."));
             }
             // A pause can span the native focus probe. Always recheck the
@@ -279,6 +287,10 @@ impl<S: InputSink> InputBackend for CheckedKeyboardInput<S> {
 
     fn paired_key_press(&self, key: &MkKey) -> Option<ExecResult> {
         Some(self.checked_tap(key).map(drop))
+    }
+
+    fn paired_hotkey(&self, keys: &[MkKey]) -> Option<ExecResult> {
+        Some(self.checked_shift_navigation(keys))
     }
 
     fn paired_step_down(&self, key: &MkKey) -> Option<ExecResult<u16>> {
@@ -632,6 +644,7 @@ mod tests {
             current: Arc::new(move || current.fetch_add(1, Ordering::SeqCst) == 0),
             control: Arc::new(super::super::RunControl::default()),
             keys_clear: |_| true,
+            chord_key_down: |_| false,
         };
         input.control.reset();
         let error = input.text(&MkTextPayload { text: "A😀".into(), mode: MkTextMode::Type }).unwrap_err();
@@ -656,6 +669,7 @@ mod tests {
             current: Arc::new(|| true),
             control: control.clone(),
             keys_clear: |_| true,
+            chord_key_down: |_| false,
         };
         let key = MkKey::Character("A".into());
         let error = input.paired_key_press(&key).unwrap().unwrap_err();
