@@ -301,6 +301,53 @@ fn marker_menu_entries(
     ]
 }
 
+// An unfinished opener has an editable payload but no structural range. Never
+// synthesize a closer or use an unfinished opener as a block mutation receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MarkerTarget {
+    Complete(StructuralBlock),
+    Unclosed { opener_id: u64, kind: MkBlockKind },
+}
+
+impl MarkerTarget {
+    fn resolve(steps: &[MkStep], marker: u64) -> Option<Self> {
+        block_for_exact_marker(steps, marker)
+            .map(Self::Complete)
+            .or_else(|| unclosed_opener(steps, marker)
+                .map(|kind| Self::Unclosed { opener_id: marker, kind }))
+    }
+
+    fn edit(&self) -> (u64, action_draft::Kind) {
+        let (id, kind) = match self {
+            Self::Complete(block) => (block.opener_id, block.kind),
+            Self::Unclosed { opener_id, kind } => (*opener_id, *kind),
+        };
+        (id, match kind {
+            MkBlockKind::Repeat => action_draft::Kind::Repeat,
+            MkBlockKind::While => action_draft::Kind::While,
+            MkBlockKind::If => action_draft::Kind::If,
+        })
+    }
+}
+
+pub(super) fn unclosed_opener(steps: &[MkStep], marker: u64) -> Option<MkBlockKind> {
+    use multi_launcher::mkmacro::{MkBlockMarker, StructureDiagnosticKind};
+    let mut ids = BTreeSet::new();
+    if !steps.iter().all(|step| step.id != 0 && ids.insert(step.id)) {
+        return None;
+    }
+    let index = steps.iter().position(|step| step.id == marker)?;
+    let MkBlockMarker::Open(kind) = steps[index].action.block_marker()? else {
+        return None;
+    };
+    let analysis = analyze_structure(steps);
+    (analysis.block_for_marker(marker).is_none()
+        && analysis.diagnostics.iter().any(|issue| {
+            issue.step_id == marker && issue.index == index
+                && issue.kind == StructureDiagnosticKind::UnclosedOpener
+        })).then_some(kind)
+}
+
 fn block_for_exact_marker(steps: &[MkStep], marker: u64) -> Option<StructuralBlock> {
     let mut ids = BTreeSet::new();
     if !steps.iter().all(|step| step.id != 0 && ids.insert(step.id)) {
@@ -949,14 +996,10 @@ Normal Run and macro hotkeys ignore breakpoints."
             return changed;
         }
         if command == RowCommand::Edit && item.steps[index].action.is_block_marker() {
-            let Some(block) = self.marker_block_current(receipt, window, cx) else { return false; };
-            let kind = match block.kind {
-                MkBlockKind::Repeat => action_draft::Kind::Repeat,
-                MkBlockKind::While => action_draft::Kind::While,
-                MkBlockKind::If => action_draft::Kind::If,
-            };
+            let Some(target) = self.marker_target_current(receipt, window, cx) else { return false; };
+            let (id, kind) = target.edit();
             self.prior_focus = Some(ManagerFocus::StepTable);
-            self.begin_action(Some(block.opener_id), kind, window, cx);
+            self.begin_action(Some(id), kind, window, cx);
             return true;
         }
         if !command_availability(command, &item.steps, index, &self.step_selection.ids) {
@@ -1043,6 +1086,18 @@ Normal Run and macro hotkeys ignore breakpoints."
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<StructuralBlock> {
+        match self.marker_target_current(receipt, window, cx)? {
+            MarkerTarget::Complete(block) => Some(block),
+            MarkerTarget::Unclosed { .. } => None,
+        }
+    }
+
+    fn marker_target_current(
+        &self,
+        receipt: &RowReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<MarkerTarget> {
         if !self.row_host_current(receipt, window, cx)
             || !window.is_window_active()
             || self.preserves_numeric_text(cx)
@@ -1055,11 +1110,11 @@ Normal Run and macro hotkeys ignore breakpoints."
         if self.draft.macros.iter().filter(|candidate| candidate.id == item.id).take(2).count() != 1 {
             return None;
         }
-        let block = block_for_exact_marker(&item.steps, receipt.key.1)?;
+        let target = MarkerTarget::resolve(&item.steps, receipt.key.1)?;
         self.step_folds.project(item.id, &item.steps, false)
             .iter()
             .any(|row| item.steps[row.source_index].id == receipt.key.1)
-            .then_some(block)
+            .then_some(target)
     }
 
     pub(super) fn confirm_if_unwrap(
@@ -1477,14 +1532,10 @@ Normal Run and macro hotkeys ignore breakpoints."
             }
             if !marker {
                 view.run_row_command(&receipt, RowCommand::Edit, window, cx);
-            } else if let Some(block) = view.marker_block_current(&receipt, window, cx) {
-                let kind = match block.kind {
-                    MkBlockKind::Repeat => action_draft::Kind::Repeat,
-                    MkBlockKind::While => action_draft::Kind::While,
-                    MkBlockKind::If => action_draft::Kind::If,
-                };
+            } else if let Some(target) = view.marker_target_current(&receipt, window, cx) {
+                let (id, kind) = target.edit();
                 view.prior_focus = Some(ManagerFocus::StepTable);
-                view.begin_action(Some(block.opener_id), kind, window, cx);
+                view.begin_action(Some(id), kind, window, cx);
             }
         }))
     }
@@ -2151,6 +2202,38 @@ mod tests {
         // One level of indentation, Delay, the inner gap and the full Warning button.
         assert!(action.floor() >= 4. + 44. + 2. + 52.);
         assert!(detail.floor() >= 202.);
+    }
+
+    #[test]
+    fn unclosed_openers_have_edit_targets_without_structural_authority() {
+        use super::{MarkerTarget, action_draft::Kind, block_for_exact_marker, unclosed_opener};
+        use multi_launcher::mkmacro::MkCondition;
+        let condition = || MkCondition::All { conditions: vec![] };
+        for (action, closer, expected) in [
+            (MkAction::If(condition()), MkAction::EndIf, Kind::If),
+            (MkAction::WhileStart { condition: condition() }, MkAction::WhileEnd, Kind::While),
+            (MkAction::RepeatStart { count: 2 }, MkAction::RepeatEnd, Kind::Repeat),
+        ] {
+            let mut steps = vec![row(41), row(42)];
+            steps[0].action = action;
+            let target = MarkerTarget::resolve(&steps, 41).unwrap();
+            assert_eq!(target.edit(), (41, expected));
+            assert!(block_for_exact_marker(&steps, 41).is_none());
+            assert!(MarkerTarget::resolve(&steps, 42).is_none());
+            steps[1].id = 41;
+            assert!(MarkerTarget::resolve(&steps, 41).is_none());
+            steps[1].id = 0;
+            assert!(MarkerTarget::resolve(&steps, 41).is_none());
+            steps[1].id = 42;
+            steps[1].action = closer;
+            assert!(unclosed_opener(&steps, 41).is_none());
+            assert_ne!(MarkerTarget::resolve(&steps, 41), Some(target));
+            assert_eq!(MarkerTarget::resolve(&steps, 42).unwrap().edit(), (41, expected));
+            assert!(MarkerTarget::resolve(&steps[1..], 42).is_none());
+        }
+        let mut orphan = row(42);
+        orphan.action = MkAction::Else;
+        assert!(MarkerTarget::resolve(&[orphan], 42).is_none());
     }
 
     #[test]

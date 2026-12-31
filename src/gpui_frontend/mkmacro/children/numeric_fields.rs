@@ -13,9 +13,63 @@ pub(super) enum Field {
     DelayMaximum,
     StepRepeat,
     StepDelay,
+    BindingNumber(usize),
+    BindingX(usize),
+    BindingY(usize),
 }
 
 impl Field {
+    fn binding_source(editor: &Editor, index: usize) -> Option<&multi_launcher::mkmacro::MkValueSource> {
+        match &editor.payload {
+            action_draft::Payload::CallMacro(call) => call.arguments.get(index).map(|b| &b.source),
+            action_draft::Payload::Return(payload) => payload.outputs.get(index).map(|b| &b.source),
+            _ => None,
+        }
+    }
+
+    fn binding(self) -> bool {
+        matches!(self, Self::BindingNumber(_) | Self::BindingX(_) | Self::BindingY(_))
+    }
+
+    fn scalar_limits(self) -> std::ops::RangeInclusive<f64> {
+        match self {
+            Self::BindingNumber(_) => f64::MIN..=f64::MAX,
+            Self::BindingX(_) | Self::BindingY(_) => f64::from(i32::MIN)..=f64::from(i32::MAX),
+            _ => *self.limits().start() as f64..=*self.limits().end() as f64,
+        }
+    }
+
+    fn scalar_value(self, text: &str) -> Option<f64> {
+        if matches!(self, Self::BindingNumber(_)) {
+            return text.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+        }
+        if matches!(self, Self::BindingX(_) | Self::BindingY(_)) {
+            return text.trim().parse::<i32>().ok().map(f64::from);
+        }
+        number_value(text, self).map(|n| n as f64)
+    }
+
+    fn scalar_text(self, value: f64) -> String {
+        let limits = self.scalar_limits();
+        let value = value.clamp(*limits.start(), *limits.end());
+        if matches!(self, Self::BindingNumber(_)) {
+            value.to_string()
+        } else if self.binding() {
+            (value.round() as i32).to_string()
+        } else {
+            (value as u64).to_string()
+        }
+    }
+
+    fn scalar_step(self, text: &str, up: bool) -> Option<String> {
+        if !self.binding() {
+            return step_number(text, self, up).map(|n| n.to_string());
+        }
+        let value = self.scalar_value(text)?;
+        let next = value + if up { 1. } else { -1. };
+        next.is_finite().then(|| self.scalar_text(next))
+    }
+
     fn limits(self) -> std::ops::RangeInclusive<u64> {
         match self {
             Self::BlockRepeat | Self::StepRepeat => 1..=MAX_COUNT,
@@ -28,6 +82,16 @@ impl Field {
             return None;
         }
         let index = match (self, &editor.payload) {
+            (Self::BindingNumber(i), _) => {
+                matches!(Self::binding_source(editor, i),
+                    Some(multi_launcher::mkmacro::MkValueSource::Literal(multi_launcher::mkmacro::MkValue::Number(_))))
+                    .then_some(i * 2)?
+            }
+            (Self::BindingX(i) | Self::BindingY(i), _) => {
+                matches!(Self::binding_source(editor, i),
+                    Some(multi_launcher::mkmacro::MkValueSource::Literal(multi_launcher::mkmacro::MkValue::Point(_))))
+                    .then_some(i * 2 + if matches!(self, Self::BindingY(_)) { 1 } else { 0 })?
+            }
             (Self::BlockRepeat, action_draft::Payload::Repeat(_)) => 0,
             (
                 Self::DelayFixed,
@@ -155,7 +219,7 @@ impl Control {
                 return;
             }
             let text = self.input.read(cx).value().to_string();
-            let Some(value) = number_value(&text, self.field) else {
+            let Some(value) = self.field.scalar_value(&text) else {
                 return;
             };
             let activation = cx.observe_window_activation(window, |pane, window, cx| {
@@ -168,10 +232,10 @@ impl Control {
                 control: self.clone(),
                 motion: NumberDrag::new(
                     event.position,
-                    value as f64,
+                    value,
                     1.,
-                    Precision::Whole,
-                    *self.field.limits().start() as f64..=*self.field.limits().end() as f64,
+                    if matches!(self.field, Field::BindingNumber(_)) { Precision::Fractional } else { Precision::Whole },
+                    self.field.scalar_limits(),
                 ),
                 text,
                 _activation: activation,
@@ -213,9 +277,7 @@ impl Control {
                 event.modifiers.shift,
                 window.scale_factor(),
             ) {
-                let value = (value as u64)
-                    .clamp(*self.field.limits().start(), *self.field.limits().end())
-                    .to_string();
+                let value = self.field.scalar_text(value);
                 drag.text = value.clone();
                 self.input
                     .update(cx, |input, cx| input.set_value(value, window, cx));
@@ -285,7 +347,7 @@ impl Pane {
         label: &'static str,
         compact: bool,
         disabled: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let Some(editor) = &self.editor else {
             return Empty.into_any_element();
@@ -326,12 +388,12 @@ impl Pane {
                     "down" => false,
                     _ => return,
                 };
-                let Some(value) = step_number(keys.input.read(cx).value().as_str(), field, up)
+                let Some(value) = field.scalar_step(keys.input.read(cx).value().as_str(), up)
                 else {
                     return;
                 };
                 keys.input.update(cx, |input, cx| {
-                    input.set_value(value.to_string(), window, cx)
+                    input.set_value(value, window, cx)
                 });
                 window.prevent_default();
                 cx.stop_propagation();
@@ -378,6 +440,26 @@ mod tests {
             for text in ["", "-", "1.5", "999999999999999999999999"] {
                 assert_eq!(step_number(text, field, true), None);
                 assert_eq!(step_number(text, field, false), None);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn binding_scalars_preserve_fractional_numbers_signed_axes_and_invalid_text() {
+        let number = Field::BindingNumber(0);
+        assert_eq!(number.scalar_value("-1.25"), Some(-1.25));
+        assert_eq!(number.scalar_step("-1.25", true).as_deref(), Some("-0.25"));
+        assert_eq!(number.scalar_text(3.125), "3.125");
+        for field in [Field::BindingX(1), Field::BindingY(1)] {
+            assert_eq!(field.scalar_step("-2", true).as_deref(), Some("-1"));
+            assert_eq!(field.scalar_step(&i32::MIN.to_string(), false), Some(i32::MIN.to_string()));
+            assert_eq!(field.scalar_step(&i32::MAX.to_string(), true), Some(i32::MAX.to_string()));
+            assert_eq!(field.scalar_value("1.5"), None);
+        }
+        for field in [number, Field::BindingX(0), Field::BindingY(0)] {
+            for text in ["", "-", "NaN", "inf", "invalid"] {
+                assert_eq!(field.scalar_step(text, true), None);
+                assert_eq!(field.scalar_step(text, false), None);
             }
         }
     }

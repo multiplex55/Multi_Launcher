@@ -10,7 +10,7 @@ struct Receipt {
     revision: Arc<()>,
     selection: Arc<()>,
     clipboard_epoch: Arc<()>,
-    block: StructuralBlock,
+    block: MarkerTarget,
 }
 
 impl Receipt {
@@ -23,7 +23,7 @@ impl Receipt {
         revision: &Arc<()>,
         selection: &Arc<()>,
         clipboard_epoch: &Arc<()>,
-        block: Option<&StructuralBlock>,
+        block: Option<&MarkerTarget>,
         selected_steps: &BTreeSet<u64>,
         check_clipboard: bool,
     ) -> bool {
@@ -34,6 +34,21 @@ impl Receipt {
             && (!check_clipboard || Arc::ptr_eq(&self.clipboard_epoch, clipboard_epoch))
             && block == Some(&self.block)
             && selected_steps.contains(&self.row.key.1)
+    }
+}
+
+fn entries_for_target(
+    target: &MarkerTarget,
+    breakpoint_locked: bool,
+    selection_safe: bool,
+) -> Vec<MarkerMenuEntry> {
+    match target {
+        MarkerTarget::Complete(block) => marker_menu_entries(block.kind, breakpoint_locked, selection_safe),
+        MarkerTarget::Unclosed { .. } => vec![
+            MarkerMenuEntry { label: "Edit", command: MarkerMenuCommand::EditBlock, enabled: true, separator_before: false },
+            MarkerMenuEntry { label: "Delete Block", command: MarkerMenuCommand::Delete, enabled: false, separator_before: true },
+            MarkerMenuEntry { label: "Unwrap Block", command: MarkerMenuCommand::Unwrap, enabled: false, separator_before: false },
+        ],
     }
 }
 
@@ -88,7 +103,7 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(block) = self.marker_block_current(row, window, cx) else {
+        let Some(block) = self.marker_target_current(row, window, cx) else {
             return false;
         };
         if !self.step_selection.ids.contains(&row.key.1) {
@@ -120,8 +135,8 @@ impl Manager {
         let clicked = selected.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let mut menu = menu.max_w(px(162.));
-            for entry in marker_menu_entries(
-                menu_receipt.block.kind,
+            for entry in entries_for_target(
+                &menu_receipt.block,
                 !breakpoint_enabled,
                 selection_safe,
             ) {
@@ -280,7 +295,7 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let block = self.marker_block_current(&receipt.row, window, cx);
+        let block = self.marker_target_current(&receipt.row, window, cx);
         receipt.is_current(
             self.marker_menu.serial,
             self.selected,
@@ -358,17 +373,17 @@ impl Manager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let block = receipt.block;
-        let edit_kind = match block.kind {
-            MkBlockKind::Repeat => action_draft::Kind::Repeat,
-            MkBlockKind::While => action_draft::Kind::While,
-            MkBlockKind::If => action_draft::Kind::If,
+        if command == MarkerMenuCommand::EditBlock {
+            let (id, kind) = receipt.block.edit();
+            self.prior_focus = Some(ManagerFocus::StepTable);
+            self.begin_action(Some(id), kind, window, cx);
+            return;
+        }
+        let MarkerTarget::Complete(block) = receipt.block else {
+            return;
         };
         match command {
-            MarkerMenuCommand::EditBlock => {
-                self.prior_focus = Some(ManagerFocus::StepTable);
-                self.begin_action(Some(block.opener_id), edit_kind, window, cx);
-            }
+            MarkerMenuCommand::EditBlock => return,
             MarkerMenuCommand::RunFrom => self.begin_marker_preflight(
                 playback::MarkerRunFrom::Run,
                 receipt.row.key.1,
@@ -502,6 +517,19 @@ mod tests {
     use std::{collections::BTreeSet, sync::Arc};
 
     #[test]
+    fn unclosed_marker_menu_limits_authority_to_plain_edit() {
+        use super::{MarkerMenuCommand, MarkerTarget, MkBlockKind, entries_for_target};
+        let target = MarkerTarget::Unclosed { opener_id: 41, kind: MkBlockKind::If };
+        let entries = entries_for_target(&target, false, true);
+        let enabled: Vec<_> = entries.iter().filter(|entry| entry.enabled)
+            .map(|entry| (entry.command, entry.label)).collect();
+        assert_eq!(enabled, [(MarkerMenuCommand::EditBlock, "Edit")]);
+        for command in [MarkerMenuCommand::Delete, MarkerMenuCommand::Unwrap] {
+            assert!(entries.iter().any(|entry| entry.command == command && !entry.enabled));
+        }
+    }
+
+    #[test]
     fn marker_menu_receipt_rejects_stale_row_draft_selection_mount_and_clipboard() {
         let owner = MountOwner::default();
         let mount = owner.attach();
@@ -537,6 +565,7 @@ mod tests {
             .block_for_marker(marker_id)
             .unwrap()
             .clone();
+        let block = super::MarkerTarget::Complete(block);
         let receipt = Receipt {
             serial: 6,
             row: RowReceipt {
@@ -579,6 +608,14 @@ mod tests {
             &clipboard_epoch,
             Some(&block),
             true,
+        ));
+        let unfinished = super::MarkerTarget::Unclosed {
+            opener_id: marker_id,
+            kind: super::MkBlockKind::If,
+        };
+        assert!(!receipt.is_current(
+            6, Some(macro_id), &table_epoch, &mount, &revision, &selection,
+            &clipboard_epoch, Some(&unfinished), &selected_steps, false,
         ));
         assert!(!current(
             7,

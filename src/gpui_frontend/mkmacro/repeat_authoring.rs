@@ -241,9 +241,10 @@ impl Manager {
                 || (!matches!(kind, action_draft::Kind::Break | action_draft::Kind::Continue)
                     && !analyze_structure(&item.steps)
                         .block_for_marker(id)
-                        .is_some_and(|block| block.opener_id == id))
+                        .is_some_and(|block| block.opener_id == id)
+                    && step_fields::unclosed_opener(&item.steps, id).is_none())
             {
-                return Err(format!("The selected {} opener is no longer a complete block.", kind.name()));
+                return Err(format!("The selected {} opener is missing or ambiguous.", kind.name()));
             }
             Target::Edit(id)
         } else {

@@ -27,6 +27,7 @@ mod clipboard_write;
 mod mouse_targets;
 pub(super) use binding_form::BindingContext;
 mod repeat_form;
+mod catalog_terminators;
 mod numeric_fields;
 mod position_picker;
 mod region;
@@ -337,6 +338,7 @@ enum Action {
     Open(action_draft::Kind, CatalogOffer, utility_mount::MountReceipt),
     OpenVisualWait(action_draft::VisualWaitPreset, CatalogOffer, utility_mount::MountReceipt),
     InsertElse(else_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
+    InsertTerminator(catalog_terminators::Intent, CatalogOffer, utility_mount::MountReceipt),
     InsertLoop(action_draft::Kind, repeat_authoring::Intent, CatalogOffer, utility_mount::MountReceipt),
     Close,
     Apply(
@@ -1310,6 +1312,7 @@ impl Pane {
         let entity = cx.entity_id();
         let offered = match &action {
             Action::Open(_, offer, shown) | Action::OpenVisualWait(_, offer, shown) | Action::InsertElse(_, offer, shown)
+                | Action::InsertTerminator(_, offer, shown)
                 | Action::InsertLoop(_, _, offer, shown) => {
                 if !shown.is_current() || !shown.matches(&mount) { return; }
                 Some(offer.clone())
@@ -1364,7 +1367,7 @@ impl Pane {
                 {
                     return;
                 }
-                if matches!(&action, Action::Open(_, _, _) | Action::OpenVisualWait(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _))
+                if matches!(&action, Action::Open(_, _, _) | Action::OpenVisualWait(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertTerminator(_, _, _) | Action::InsertLoop(_, _, _, _))
                     && (!window.is_window_active()
                         || window.has_active_dialog(cx)
                         || window.has_active_prompt()
@@ -1373,7 +1376,7 @@ impl Pane {
                     return;
                 }
                 let catalog_choice = receipt.catalog()
-                    && matches!(&action, Action::Open(_, _, _) | Action::OpenVisualWait(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertLoop(_, _, _, _));
+                    && matches!(&action, Action::Open(_, _, _) | Action::OpenVisualWait(_, _, _) | Action::InsertElse(_, _, _) | Action::InsertTerminator(_, _, _) | Action::InsertLoop(_, _, _, _));
                 if catalog_choice {
                     let Some(offer) = offered.as_ref() else { return; };
                     if !offer.current(manager) {
@@ -1404,6 +1407,14 @@ impl Pane {
                         let before = manager.draft.revision().clone();
                         let source = CatalogSource { entity, mount: mount.clone() };
                         manager.apply_else(receipt, intent, cx);
+                        if !Arc::ptr_eq(&before, manager.draft.revision()) {
+                            manager.rebase_catalog(source, cx);
+                        }
+                    }
+                    Action::InsertTerminator(intent, _, _) => {
+                        let before = manager.draft.revision().clone();
+                        let source = CatalogSource { entity, mount: mount.clone() };
+                        manager.apply_catalog_terminator(receipt, intent, cx);
                         if !Arc::ptr_eq(&before, manager.draft.revision()) {
                             manager.rebase_catalog(source, cx);
                         }
@@ -1848,12 +1859,14 @@ impl Pane {
                                 })));
                         }
                         if end_while {
-                            entries.push(Button::new("mkmacro-catalog-end-while")
-                                .label("End While").small().h(px(28.)).disabled(true).tab_stop(false));
+                            entries.push(self.terminator_button(
+                                multi_launcher::mkmacro::MkBlockKind::While, actions_disabled, cx,
+                            ));
                         }
                         if end_repeat {
-                            entries.insert(end_repeat_position, Button::new("mkmacro-catalog-end-repeat")
-                                .label("End Repeat").small().h(px(28.)).disabled(true).tab_stop(false));
+                            entries.insert(end_repeat_position, self.terminator_button(
+                                multi_launcher::mkmacro::MkBlockKind::Repeat, actions_disabled, cx,
+                            ));
                         }
                         if show_else {
                             let offer = self.catalog_offer.clone();
@@ -1874,8 +1887,9 @@ impl Pane {
                             );
                         }
                         if end_if {
-                            entries.insert(else_position + usize::from(show_else), Button::new("mkmacro-catalog-end-if")
-                                .label("End If").small().h(px(28.)).disabled(true).tab_stop(false));
+                            entries.insert(else_position + usize::from(show_else), self.terminator_button(
+                                multi_launcher::mkmacro::MkBlockKind::If, actions_disabled, cx,
+                            ));
                         }
                         Some(
                             div()

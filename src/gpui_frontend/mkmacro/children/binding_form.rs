@@ -262,7 +262,7 @@ impl Pane {
     pub(super) fn binding_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(editor) = &self.editor else { return Empty.into_any_element() };
         let Some(context) = &editor.binding_context else {
-            return Label::new("This action requires a macro signature.").into_any_element();
+            return Label::new("This action requires a macro signature.").id("binding-no-signature").into_any_element();
         };
         let enabled = self.interactive(cx);
         let button = |id: &'static str, index: usize, label: String, selected: bool, change: Change| {
@@ -358,12 +358,13 @@ impl Pane {
         let mut available = Vec::new();
         match &editor.payload {
             Payload::Return(payload) => {
-                form = form.child(Label::new("Return").text_size(px(18.)));
+                form = form.child(Label::new("Return").id("binding-return-heading").text_size(px(18.)));
                 if context.outputs.is_empty() {
                     form = form.child(
                         Label::new(
                             "This macro declares no outputs. Return ends the current macro immediately.",
                         )
+                        .id("binding-return-no-outputs")
                         .whitespace_normal(),
                     );
                 }
@@ -413,16 +414,16 @@ impl Pane {
                     );
                 }
                 form = form
-                    .child(Label::new("Call Macro").text_size(px(18.)))
-                    .child(Label::new(caption).whitespace_normal())
-                    .child(Label::new("Find target"))
+                    .child(Label::new("Call Macro").id("binding-call-heading").text_size(px(18.)))
+                    .child(Label::new(caption).id("binding-call-caption").whitespace_normal())
+                    .child(Label::new("Find target").id("binding-find-target"))
                     .child(Input::new(filter).aria_label("Find target").disabled(!enabled))
                     .child(list);
                 if let Some(id) = context.pending {
                     if let Some(target) = context.targets.iter().find(|t| t.id == id) {
-                        form = form.child(Label::new(target.caption.clone()).whitespace_normal());
+                        form = form.child(Label::new(target.caption.clone()).id("binding-pending-target").whitespace_normal());
                     }
-                    form = form.child(Label::new("Changing target clears all argument and output bindings so equal numeric IDs cannot be reinterpreted.").whitespace_normal())
+                    form = form.child(Label::new("Changing target clears all argument and output bindings so equal numeric IDs cannot be reinterpreted.").id("binding-target-warning").whitespace_normal())
                     .child(div().flex().flex_wrap().gap_1()
                         .child(button("replace", 0, "Replace Target & Clear Bindings".into(), false, Change::Confirm(id)))
                         .child(button("cancel-target", 0, "Cancel Target Change".into(), false, Change::Cancel)));
@@ -433,7 +434,7 @@ impl Pane {
                         Change::OpenTarget(target.id),
                     ));
                 }
-                form = form.child(Label::new("Arguments").text_size(px(18.)));
+                form = form.child(Label::new("Arguments").id("binding-arguments-heading").text_size(px(18.)));
                 let parameters = target.map(|t| t.signature.parameters.as_slice()).unwrap_or_default();
                 for binding in &call.arguments {
                     let definition = parameters.iter().find(|p| p.id == binding.parameter_id);
@@ -463,12 +464,13 @@ impl Pane {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(Label::new(title).whitespace_normal())
+                    .child(Label::new(title).id(("binding-source-title", i as u64)).whitespace_normal())
                     .child(button("remove", i, "Remove".into(), false, Change::Remove(i))),
             );
             if !seen.insert(id) {
                 row = row.child(
                     Label::new("Duplicate binding")
+                        .id(("binding-source-duplicate", i as u64))
                         .text_color(appearance::to_hsla(appearance::current(cx).palette.error)),
                 );
             }
@@ -533,13 +535,16 @@ impl Pane {
                         div()
                             .flex()
                             .gap_1()
-                            .child(Label::new("X"))
-                            .child(input(0, "X"))
-                            .child(Label::new("Y"))
-                            .child(input(1, "Y")),
+                            .child(Label::new("X").id(("binding-point-x", i as u64)))
+                            .child(self.numeric_field(numeric_fields::Field::BindingX(i), "X", false, !enabled, cx))
+                            .child(Label::new("Y").id(("binding-point-y", i as u64)))
+                            .child(self.numeric_field(numeric_fields::Field::BindingY(i), "Y", false, !enabled, cx)),
                     );
                 }
-                MkValueSource::Literal(MkValue::Null) => row = row.child(Label::new("Null")),
+                MkValueSource::Literal(MkValue::Null) => row = row.child(Label::new("Null").id(("binding-null", i as u64))),
+                MkValueSource::Literal(MkValue::Number(_)) => {
+                    row = row.child(self.numeric_field(numeric_fields::Field::BindingNumber(i), "Literal value", false, !enabled, cx));
+                }
                 MkValueSource::Literal(_) => row = row.child(input(0, "Literal value")),
             }
             form = form.child(row);
@@ -550,7 +555,7 @@ impl Pane {
             }
         }
         if let Payload::CallMacro(call) = &editor.payload {
-            form = form.child(Label::new("Output mappings").text_size(px(18.)));
+            form = form.child(Label::new("Output mappings").id("binding-output-heading").text_size(px(18.)));
             let outputs = context
                 .targets
                 .iter()
@@ -563,25 +568,25 @@ impl Pane {
                     || format!("Obsolete output #{}", mapping.output_id.0),
                     |o| format!("{} · #{} · {}", o.name, o.id.0, o.value_type.label()),
                 );
-                form = form.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(Label::new(title).whitespace_normal())
-                        .child(button("unmap", i, "Remove".into(), false, Change::Unmap(i))),
-                );
+                let mut mapping_row = div().id(("binding-output-row", i as u64))
+                    .flex().flex_col().gap_1().child(
+                        div().flex().items_center().gap_1()
+                            .child(Label::new(title).id(("binding-output-title", i as u64)).whitespace_normal())
+                            .child(button("unmap", i, "Remove".into(), false, Change::Unmap(i))),
+                    );
                 if !seen.insert(mapping.output_id) {
-                    form = form.child(
+                    mapping_row = mapping_row.child(
                         Label::new("Duplicate binding")
+                            .id(("binding-output-duplicate", i as u64))
                             .text_color(appearance::to_hsla(appearance::current(cx).palette.error)),
                     );
                 }
-                form = form.child(Label::new("Caller variable")).child(
+                mapping_row = mapping_row.child(Label::new("Caller variable").id(("binding-caller-variable", i as u64))).child(
                     Input::new(&editor.fields[call.arguments.len() * 2 + i])
                         .aria_label("Caller variable")
                         .disabled(!enabled),
                 );
+                form = form.child(mapping_row);
             }
             for (i, output) in outputs.iter().enumerate() {
                 if !seen.contains(&output.id) {
