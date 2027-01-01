@@ -327,8 +327,8 @@ fn evaluate_sample_with_inputs(request: SampleRequest, inputs: &HotFolderCapabil
                     .map_err(|_| "Rename plan is invalid".to_owned())?;
                 format!("Rename to {}", sample.with_file_name(next).display())
             }
-            RuleAction::RegisteredLauncherAction { reference, .. } =>
-                format!("Run the exact registered primary action {}", reference.action_id),
+            action @ RuleAction::RegisteredLauncherAction { .. } =>
+                format!("Run the exact registered primary action · {}", action_summary(action)),
             RuleAction::MkMacro { macro_id, .. } =>
                 format!("Run exact MkMacro ID {macro_id} with its validated defaults"),
         };
@@ -345,19 +345,34 @@ fn evaluate_sample_with_inputs(request: SampleRequest, inputs: &HotFolderCapabil
 
 struct NativeActions;
 
-/// The launcher owner publishes only canonical saved local applications. A
+/// The launcher owner publishes only canonical saved application identities. A
 /// snapshot is also the dispatch lease, so replacement revokes in-flight work.
 #[derive(Clone, Default)]
-pub(super) struct LauncherPublication(Arc<std::sync::RwLock<Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>>>>);
+pub(super) struct LauncherPublication(
+    Arc<std::sync::RwLock<Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
 
 impl LauncherPublication {
     pub(super) fn publish(&self, rows: &[Action], folders: &HashMap<String, Option<String>>, bookmarks: &HashMap<String, Option<String>>) {
         let context = ActionTargetResolverContext::new(folders, bookmarks, rows);
-        let targets = rows.iter().filter(|row| saved_application(row).is_some())
-            .map(|row| ActionTargetResolver.resolve(row, &context))
-            .filter(|target| matches!(target.target, multi_launcher::universal_actions::ActionTarget::CustomAction { .. }))
-            .collect::<Vec<_>>();
-        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(targets.into());
+        let mut targets = Vec::new();
+        let mut omitted_aliases = 0;
+        for row in rows.iter().filter(|row| saved_application(row).is_some()) {
+            let target = ActionTargetResolver.resolve(row, &context);
+            match &target.target {
+                multi_launcher::universal_actions::ActionTarget::CustomAction { .. } => targets.push(target),
+                // These identities can also occur in current results, favorites
+                // and history, which this saved-row publication cannot inspect.
+                multi_launcher::universal_actions::ActionTarget::Folder { .. }
+                | multi_launcher::universal_actions::ActionTarget::Bookmark { .. }
+                | multi_launcher::universal_actions::ActionTarget::Tempfile { .. } => omitted_aliases += 1,
+                _ => {}
+            }
+        }
+        let mut publication = self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.1.store(omitted_aliases, std::sync::atomic::Ordering::Relaxed);
+        *publication = Some(targets.into());
     }
 
     pub(super) fn revoke(&self) {
@@ -366,6 +381,11 @@ impl LauncherPublication {
 
     fn snapshot(&self) -> Option<Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>> {
         self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn picker_snapshot(&self) -> Option<(Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>, usize)> {
+        let publication = self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((publication.as_ref()?.clone(), self.1.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     #[cfg(test)]
@@ -680,6 +700,7 @@ struct LauncherPicker {
     receipt: Receipt,
     snapshot: Arc<[multi_launcher::universal_actions::ResolvedActionTarget]>,
     choices: Vec<(String, RuleAction)>,
+    omitted_aliases: usize,
 }
 
 struct MacroPicker {
@@ -1047,7 +1068,8 @@ impl HotFolderView {
 
     fn open_launcher_picker(&mut self, receipt: Receipt, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(receipt, window, cx) || !self.can_publish(window, cx) || self.pending.is_some() || self.editor.is_none() { return; }
-        let Some(snapshot) = self.launcher_snapshot(cx) else { return; };
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some((snapshot, omitted_aliases)) = root.read(cx).search_catalog.hotfolder_launcher.picker_snapshot() else { return; };
         let resolution = ActionResolutionContext::new(ActionSurface::LauncherList, "");
         let choices = snapshot.iter().filter_map(|target| {
             let action = multi_launcher::hotfolder::bind_registered_launcher_action(target).ok()?;
@@ -1058,7 +1080,7 @@ impl HotFolderView {
         self.macro_picker = None;
         // Choice indexes only identify targets inside this exact picker snapshot.
         self.jump = Default::default();
-        self.launcher_picker = Some(LauncherPicker { receipt, snapshot, choices });
+        self.launcher_picker = Some(LauncherPicker { receipt, snapshot, choices, omitted_aliases });
         cx.notify();
     }
 
@@ -1407,7 +1429,14 @@ fn action_summary(action: &RuleAction) -> String {
         RuleAction::Copy { destination } => format!("Copy → {}", destination.display()),
         RuleAction::Move { destination } => format!("Move → {}", destination.display()),
         RuleAction::RegisteredLauncherAction { reference, .. } => {
-            format!("Registered action {}", reference.action_id)
+            use multi_launcher::universal_actions::PersistableActionTargetRef;
+            match reference.target.as_ref() {
+                Some(PersistableActionTargetRef::CustomAction { action }) => {
+                    let arguments = if action.args.is_some() { " · saved arguments hidden" } else { "" };
+                    format!("Registered action {} · {} · {}{arguments}", reference.action_id, action.label, action.action)
+                }
+                _ => format!("Registered action {} · target unavailable", reference.action_id),
+            }
         }
         RuleAction::MkMacro { macro_id, .. } => format!("MkMacro ID {macro_id}"),
     }
@@ -1442,7 +1471,11 @@ fn scope_summary(rule: &HotFolderRule) -> String {
 
 fn capability_summary(capability: &ActionCapability) -> String {
     match capability {
-        ActionCapability::Supported { enablement } => format!("Available ({enablement:?})"),
+        ActionCapability::Supported { enablement } => match enablement {
+            multi_launcher::hotfolder::ActionEnablement::Standard => "Available".into(),
+            multi_launcher::hotfolder::ActionEnablement::StrongConfirmationRequired =>
+                "Available · requires explicit confirmation".into(),
+        },
         ActionCapability::Unsupported { reason }
         | ActionCapability::Unavailable { reason }
         | ActionCapability::Invalid { reason } => (*reason).to_owned(),
@@ -1648,6 +1681,9 @@ impl HotFolderView {
                 let picker_receipt = picker.receipt;
                 if picker_receipt == receipt {
                     if picker.choices.is_empty() { form = form.child(Label::new("No saved local applications available.").id("hf-empty-launchers")); }
+                    if picker.omitted_aliases > 0 {
+                        form = form.child(directory_label("Some saved process actions use shared launcher identities. They are unavailable here because the full launcher catalog cannot be checked for conflicts.".into()).id("hf-omitted-launcher-aliases"));
+                    }
                     for (index, (name, action)) in picker.choices.iter().enumerate() {
                         let action = action.clone();
                         form = form.child(self.jump.button(Button::new(SharedString::from(format!("hf-launcher-choice-{index}")))
@@ -1678,12 +1714,7 @@ impl HotFolderView {
                     .child(directory_label(destination.display().to_string()).id("hf-draft-destination"))
                     .child(self.button("hf-destination", "Choose destination…", Intent::ChooseDestination, cx))));
             } else {
-                let description = match &editor.rule.action {
-                    RuleAction::MkMacro { macro_id, .. } => format!("MkMacro ID {macro_id}"),
-                    RuleAction::RegisteredLauncherAction { reference, .. } => format!("Saved application: {:?}", reference.target),
-                    _ => format!("Preserved external action: {}", editor.rule.action.kind_name()),
-                };
-                form = form.child(Label::new(description).id("hf-draft-action"));
+                form = form.child(directory_label(action_summary(&editor.rule.action)).id("hf-draft-action"));
             }
             form = form.child(row("Sample file", div().flex().flex_wrap().gap_1()
                 .child(directory_label(editor.sample.as_ref().map_or_else(|| "No sample selected".into(), |p| p.display().to_string())).id("hf-draft-sample"))
@@ -2283,8 +2314,49 @@ mod tests {
         assert!(matches!(inputs.evaluate_rule(&request.rule, &adapter), ActionCapability::Supported { .. }));
         let result = evaluate_sample_with_inputs(request.clone(), &inputs, adapter);
         assert!(result.description.contains("exact registered primary action"));
+        assert!(result.description.contains(r"C:\Tools\tool.exe"));
+        assert!(!result.description.contains("--test"));
         assert!(!matches!(inputs.evaluate_rule(&request.rule, &SampleActions { launcher_available: false, ..adapter }), ActionCapability::Supported { .. }));
         assert_eq!(std::fs::read(sample).unwrap(), b"unchanged");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_process_aliases_are_reported_and_remain_unavailable() {
+        use super::*;
+        use multi_launcher::universal_actions::ActionTarget;
+        let publication = LauncherPublication::default();
+        let admission = Arc::new(RestartAdmission::default());
+        let row = |name: &str, desc: &str| Action {
+            label: name.into(), desc: desc.into(), action: format!("{name}.exe"), args: None,
+        };
+        let folder = row("folder", "Application");
+        let bookmark = row("bookmark", "Application");
+        let tempfile = row("tempfile", "Tempfile");
+        let custom = row("custom", "Application");
+        let folders = HashMap::from([(folder.action.clone(), None)]);
+        let bookmarks = HashMap::from([(folder.action.clone(), None), (bookmark.action.clone(), None)]);
+        let rows = [folder.clone(), bookmark, tempfile, custom.clone()];
+        let context = ActionTargetResolverContext::new(&folders, &bookmarks, &rows);
+        let alias = ActionTargetResolver.resolve(&folder, &context);
+        assert!(matches!(alias.target, ActionTarget::Folder { .. }));
+        let RuleAction::RegisteredLauncherAction { reference, configuration_fingerprint } =
+            multi_launcher::hotfolder::bind_registered_launcher_action(&alias).unwrap() else { panic!("expected launcher binding") };
+        publication.publish(&rows, &folders, &bookmarks);
+        let (snapshot, omitted) = publication.picker_snapshot().unwrap();
+        assert_eq!(omitted, 3);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].selected_action, custom);
+        let adapter = SampleActions { macro_available: false, launcher_available: true };
+        assert!(!adapter.supports(&RuleAction::RegisteredLauncherAction {
+            reference: reference.clone(), configuration_fingerprint: configuration_fingerprint.clone(),
+        }));
+        assert!(launch_registered_application(&publication, &admission, &reference, &configuration_fingerprint, &|| false,
+            |_| panic!("unpublished alias preparation"), |_, _| panic!("unpublished alias launch")).is_err());
+        publication.revoke();
+        assert!(publication.picker_snapshot().is_none());
+        publication.publish(&[Action { action: "https://example.com/tool.exe".into(), ..folder }], &folders, &bookmarks);
+        assert_eq!(publication.picker_snapshot().unwrap().1, 0);
     }
 
     #[test]
@@ -2508,6 +2580,8 @@ mod tests {
         };
         let summary = action_summary(&registered);
         assert!(summary.contains("Registered action"));
+        assert!(summary.contains("Tool · tool.exe · saved arguments hidden"));
+        assert!(!summary.contains("CustomAction"));
         assert!(!summary.contains(&"a".repeat(64)));
         assert!(!summary.contains("--private-argument"));
         assert_eq!(capability_summary(&ActionCapability::Unavailable { reason: "Unavailable" }), "Unavailable");

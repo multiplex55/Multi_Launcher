@@ -1037,6 +1037,7 @@ pub(super) struct GuardedFolder {
     command: ExternalCommand,
     store_path: String,
     competing_apps: Option<std::path::PathBuf>,
+    named_directory: Option<Arc<std::fs::File>>,
 }
 
 impl GuardedFolder {
@@ -1047,7 +1048,7 @@ impl GuardedFolder {
         checked_association_with(
             AssociationKind::Folder, &row, &command, store_path, "", |_| Ok(()),
         )?;
-        Ok(Self { row, command, store_path: store_path.to_owned(), competing_apps: None })
+        Ok(Self { row, command, store_path: store_path.to_owned(), competing_apps: None, named_directory: None })
     }
 
     pub(super) fn prepare_named(
@@ -1066,6 +1067,65 @@ impl GuardedFolder {
         Ok(folder)
     }
 
+    pub(super) fn pin_for_sequence(mut self) -> anyhow::Result<Self> {
+        self.named_directory = Some(Arc::new(self.open_named_directory()?));
+        Ok(self)
+    }
+
+    // A named step can wait behind other launches and delays. Keep the original
+    // directory open so replacing it under the same spelling cannot reuse its ID.
+    fn open_named_directory(&self) -> anyhow::Result<std::fs::File> {
+        let path = std::path::Path::new(&self.command.target);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            multi_launcher::actions::exec::checked_local_directory(path)?;
+            let file = std::fs::OpenOptions::new().read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(path)?;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+                "The saved Folder is no longer an ordinary directory");
+            multi_launcher::actions::exec::checked_local_directory(path)?;
+            Ok(file)
+        }
+        #[cfg(unix)]
+        {
+            anyhow::ensure!(path.is_absolute() && !self.command.target.starts_with("//"),
+                "Expected a local directory");
+            for parent in path.ancestors() {
+                anyhow::ensure!(std::fs::symlink_metadata(parent)?.is_dir(), "Invalid saved Folder path");
+            }
+            let file = std::fs::File::open(path)?;
+            anyhow::ensure!(file.metadata()?.is_dir(), "The saved Folder changed");
+            Ok(file)
+        }
+        #[cfg(not(any(windows, unix)))]
+        anyhow::bail!("Saved Folder identity checks are unavailable")
+    }
+
+    fn named_directory_current(&self) -> bool {
+        let Some(original) = &self.named_directory else { return true; };
+        let Ok(current) = self.open_named_directory() else { return false; };
+        #[cfg(windows)]
+        { multi_launcher::file_operations::same_open_file(original, &current).unwrap_or(false) }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            matches!((original.metadata(), current.metadata()), (Ok(a), Ok(b))
+                if a.dev() == b.dev() && a.ino() == b.ino())
+        }
+        #[cfg(not(any(windows, unix)))]
+        { false }
+    }
+
+    fn claim_current(&self, claim: impl FnOnce() -> bool) -> bool {
+        self.assignment_current() && self.named_directory_current() && claim()
+    }
+
     fn assignment_current(&self) -> bool {
         use multi_launcher::common::persistence::LoadState;
         let Some(path) = &self.competing_apps else { return true; };
@@ -1082,7 +1142,7 @@ impl GuardedFolder {
         checked_folder_effect_with(
             &self.row, &self.command, &self.store_path,
             || guard.current() && live(), canonical,
-            || self.assignment_current() && guard.effect_current_while(&live),
+            || self.claim_current(|| guard.effect_current_while(&live)),
             |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
         )
     }
@@ -10720,7 +10780,7 @@ mod tests {
         let gate = EffectGate::default();
         let result = checked_folder_effect_with(
             &receipt.row, &receipt.command, &receipt.store_path, || true, || true,
-            || receipt.assignment_current() && gate.claim(|| true),
+            || receipt.claim_current(|| gate.claim(|| true)),
             |_, verify| {
                 let app = Action { desc: "Saved App".into(), ..row.clone() };
                 std::fs::write(&catalog.path, serde_json::to_vec(&[app])?)?;
@@ -10736,6 +10796,51 @@ mod tests {
         assert!(prepare().is_err());
         std::fs::write(&catalog.path, "[]").unwrap();
         assert!(prepare().is_ok());
+    }
+
+    #[test]
+    fn named_folder_replacement_after_preflight_refuses_the_launch_claim() {
+        use super::{EffectGate, GuardedFolder, checked_folder_effect_with};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("folders.json");
+        let target = dir.path().join("Reports");
+        let previous = dir.path().join("Original");
+        std::fs::create_dir(&target).unwrap();
+        let literal = target.to_str().unwrap();
+        let row = Action { label: "Reports".into(), desc: literal.into(), action: literal.into(), args: None };
+        std::fs::write(&store, serde_json::json!([{ "label": row.label, "path": literal }]).to_string()).unwrap();
+        let single = || GuardedFolder::prepare_named(store.to_str().unwrap(), row.clone(), None);
+        assert!(single().unwrap().named_directory.is_none());
+        let prepare = || single()?.pin_for_sequence();
+        let receipt = prepare().unwrap();
+        assert!(receipt.named_directory_current());
+        let gate = EffectGate::default();
+        let result = checked_folder_effect_with(
+            &receipt.row, &receipt.command, &receipt.store_path, || true, || true,
+            || receipt.claim_current(|| gate.claim(|| true)),
+            |_, verify| {
+                std::fs::rename(&target, &previous).unwrap();
+                std::fs::create_dir(&target).unwrap();
+                assert!(!verify());
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!gate.is_entered());
+        assert!(prepare().unwrap().named_directory_current());
+        std::fs::remove_dir(&target).unwrap();
+        // Even a redirect to the original directory must fail.
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&previous, &target).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&previous, &target).is_ok();
+        #[cfg(any(windows, unix))]
+        if linked {
+            assert!(!receipt.claim_current(|| gate.claim(|| true)));
+            assert!(!gate.is_entered());
+            assert!(prepare().is_err());
+            assert!(single().is_ok(), "the original single Folder route still accepts directory links");
+        }
     }
 
     #[test]

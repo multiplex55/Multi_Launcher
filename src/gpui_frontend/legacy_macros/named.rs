@@ -15,6 +15,28 @@ fn step_count(total: usize) -> String {
     format!("{total} {unit}")
 }
 
+struct Progress {
+    completed: usize,
+    total: usize,
+}
+
+impl Progress {
+    fn record_success(&mut self) -> SharedString {
+        self.completed += 1;
+        tracing::info!(step = self.completed, total = self.total, "Legacy macro step completed");
+        format!("Macro running · {}/{}", self.completed, step_count(self.total)).into()
+    }
+
+    fn terminal(&self) -> SharedString {
+        if self.completed == self.total {
+            format!("Macro completed · {}", step_count(self.completed))
+        } else {
+            format!("Macro interrupted · {}/{}", self.completed, step_count(self.total))
+        }
+        .into()
+    }
+}
+
 #[derive(Default)]
 pub(in crate::gpui_frontend) struct NamedRun {
     active: Option<Arc<()>>,
@@ -109,40 +131,49 @@ impl Plan {
         saved_files: Option<&external_launch::SavedFileCatalog>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!entry.steps.is_empty(), "This macro has no steps.");
+        let mut has_target = false;
+        let mut literal_prefix = true;
         let steps = entry.steps.iter().enumerate().map(|(index, step)| {
             let action = resolve_legacy_macro_step(step, |_| None);
-            let step = if missing_enabled && step.command.trim() == "missing:status:complete"
-                && action.action == "missing:status:complete" && action.args.is_none()
-            {
+            let inert = missing_enabled && step.command.trim() == "missing:status:complete"
+                && action.action == "missing:status:complete" && action.args.is_none();
+            let sequential = has_target || index + 1 < entry.steps.len();
+            has_target |= !inert;
+            let step = if inert {
+                anyhow::ensure!(!has_target, "Status steps must precede saved targets. The macro did not run.");
+                literal_prefix &= step.args.is_none() && step.command.trim() == step.command;
                 Step::MissingScanComplete
             } else if let Some(catalog) = saved_files
-                && index + 1 == entry.steps.len()
                 && step.command == action.action && step.args.is_none() && action.args.is_none()
                 && catalog.rows.iter().any(|row| row.label == action.label && row.action == action.action && row.args.is_none())
                 && crate::gpui_frontend::saved_folder::candidate(&action).is_some()
             {
-                anyhow::ensure!(entry.steps[..index].iter().all(|step| step.args.is_none() && step.command.trim() == step.command),
+                anyhow::ensure!(literal_prefix,
                     "Saved directory macros require literal prefixes without arguments.");
                 Step::AppDirectory(external_launch::GuardedSavedFile::prepare_directory(catalog, &action, folder_store)
                     .map_err(|error| anyhow::anyhow!("Step {} could not open the saved App directory. The macro did not run: {error}", index + 1))?)
             } else if let Some(saved_files) = saved_files
-                && index + 1 == entry.steps.len()
                 && step.command == action.action && step.args == action.args
                 && (external_launch::saved_document(&action).is_some()
                     || external_launch::saved_local_application(&action).is_some())
+                && (index + 1 == entry.steps.len() || (step.args.is_none()
+                    && external_launch::saved_local_application(&action).is_none()))
                 && saved_files.rows.iter().any(|row| row.action == action.action)
                 && !(folder_store.is_some() && local_directory(&action.action))
             {
-                anyhow::ensure!(entry.steps[..index].iter().all(|step| step.args.is_none() && step.command.trim() == step.command),
+                anyhow::ensure!(literal_prefix,
                     "Saved file macros require literal prefixes without arguments.");
                 Step::SavedFile(external_launch::GuardedSavedFile::prepare(saved_files, &action)
                     .map_err(|error| anyhow::anyhow!("Step {} could not open the saved file. The macro did not run: {error}", index + 1))?)
             } else if let Some(store) = folder_store
-                && index + 1 == entry.steps.len()
                 && step.command == action.action && step.args.is_none() && action.args.is_none()
             {
+                anyhow::ensure!(literal_prefix || index + 1 == entry.steps.len(),
+                    "Sequential Folder macros require literal prefixes without arguments.");
                 let row = Action { desc: action.action.clone(), ..action };
                 Step::Folder(external_launch::GuardedFolder::prepare_named(store, row, saved_files)
+                    // Preserve the original final-only Folder route, including network shares.
+                    .and_then(|folder| if sequential { folder.pin_for_sequence() } else { Ok(folder) })
                     .map_err(|error| anyhow::anyhow!("Step {} could not open the saved Folder. The macro did not run: {error}", index + 1))?)
             } else {
                 anyhow::bail!("Step {} is unavailable in GPUI. The macro did not run.", index + 1);
@@ -158,22 +189,50 @@ impl Plan {
             .any(|(step, _)| matches!(step, Step::MissingScanComplete))
     }
 
-    fn effect(&self) -> Option<&Step> {
-        self.steps.last().map(|(step, _)| step).filter(|step| !matches!(step, Step::MissingScanComplete))
+    fn effects(&self) -> impl Iterator<Item = &Step> {
+        self.steps.iter().map(|(step, _)| step).filter(|step| !matches!(step, Step::MissingScanComplete))
+    }
+
+    fn requires_folders(&self) -> bool {
+        self.effects().any(|step| matches!(step, Step::Folder(_)))
+    }
+}
+
+// UI-owned slot keeps revocation connected to the current worker even between
+// launches. A claimed gate never becomes pending again.
+#[derive(Clone)]
+struct Sequence {
+    gate: std::rc::Rc<std::cell::RefCell<Arc<external_launch::EffectGate>>>,
+    live: Arc<AtomicBool>,
+}
+
+impl Sequence {
+    fn new(gate: Arc<external_launch::EffectGate>, live: Arc<AtomicBool>) -> Self {
+        Self { gate: std::rc::Rc::new(std::cell::RefCell::new(gate)), live }
+    }
+
+    fn next_gate(&self) -> Option<Arc<external_launch::EffectGate>> {
+        if !self.live.load(Ordering::Acquire) { return None; }
+        let next = Arc::new(external_launch::EffectGate::default());
+        self.gate.replace(next.clone()).revoke_pending();
+        Some(next)
+    }
+
+    fn revoke(&self) {
+        self.live.store(false, Ordering::Release);
+        self.gate.borrow().revoke_pending();
     }
 }
 
 struct EffectLease {
-    gate: Arc<external_launch::EffectGate>,
-    live: Arc<AtomicBool>,
+    sequence: Sequence,
     _blur: Subscription,
     _query_change: Subscription,
 }
 
 impl Drop for EffectLease {
     fn drop(&mut self) {
-        self.gate.revoke_pending();
-        self.live.store(false, Ordering::Release);
+        self.sequence.revoke();
     }
 }
 
@@ -318,28 +377,26 @@ impl RootWindow {
             native,
             admission: self.restart_admission.clone(),
         };
-        let blur_gate = guard.effect_gate.clone();
-        let blur_lease = guard.lease.clone();
-        let blur = cx.on_blur(focus, window, move |_, _, _| {
-            if blur_gate.revoke_pending() {
-                blur_lease.store(false, Ordering::Release);
-            }
+        let sequence = Sequence::new(guard.effect_gate.clone(), guard.lease.clone());
+        let blurred = sequence.clone();
+        let blur = cx.on_blur(focus, window, move |_, _, _| blurred.revoke());
+        let inactive = sequence.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() { inactive.revoke(); }
         });
-        let query_gate = guard.effect_gate.clone();
-        let query_lease = guard.lease.clone();
+        let changed = sequence.clone();
         let query_change = cx.subscribe_in(
             &self.query,
             window,
             move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
-                if matches!(event, InputEvent::Change) && query_gate.revoke_pending() {
-                    query_lease.store(false, Ordering::Release);
+                if matches!(event, InputEvent::Change) {
+                    changed.revoke();
                 }
             },
         );
         self.legacy_macro_run.effect_lease = Some(EffectLease {
-            gate: guard.effect_gate.clone(),
-            live: guard.lease.clone(),
-            _blur: blur,
+            sequence,
+            _blur: Subscription::join(blur, activation),
             _query_change: query_change,
         });
         Some(EffectAuthority {
@@ -419,9 +476,9 @@ impl RootWindow {
                         folder_store.as_deref(),
                         saved_files.as_ref(),
                     )?;
-                    if let Some(effect) = plan.effect() {
+                    if plan.effects().next().is_some() {
                         anyhow::ensure!(preflight.is_some_and(|authority| authority.guard.current()
-                            && authority.saved_sources_are_current(&document, plan.requires_missing(), matches!(effect, Step::Folder(_)))),
+                            && authority.saved_sources_are_current(&document, plan.requires_missing(), plan.requires_folders())),
                             "The saved macro or its permissions changed. The macro did not run.");
                     }
                     Ok::<_, anyhow::Error>((document, plan))
@@ -450,8 +507,8 @@ impl RootWindow {
                     }
                     match prepared {
                         Ok((document, plan)) if !plan.requires_missing() || root.legacy_macro_provider_enabled("missing") => {
-                            if let Some(effect) = plan.effect()
-                                && (!root.legacy_effect_source_current(effect)
+                            if plan.effects().next().is_some()
+                                && (plan.effects().any(|effect| !root.legacy_effect_source_current(effect))
                                 || !root.external_owner_is_current(focus.as_ref(), window, cx)
                                 || effect_authority.as_ref().is_none_or(|authority|
                                     !authority.guard.lease.load(Ordering::Acquire)
@@ -485,9 +542,11 @@ impl RootWindow {
             if let Some((document, plan)) = plan {
                 let document = Arc::new(document);
                 let requires_missing = plan.requires_missing();
-                let mut completed = 0;
+                let requires_folders = plan.requires_folders();
+                let has_effects = plan.effects().next().is_some();
+                let mut progress = Progress { completed: 0, total: plan.steps.len() };
                 let mut failure = None;
-                for (step, delay) in plan.steps.iter() {
+                'steps: for (step, delay) in plan.steps {
                     let admitted = root.update_in(cx, |root, window, cx| {
                         if !root.legacy_macro_run.owns(&token)
                             || !root.legacy_macro_provider_enabled(PROVIDER)
@@ -495,9 +554,15 @@ impl RootWindow {
                         {
                             return None;
                         }
+                        let mut issued = None;
                         if !matches!(step, Step::MissingScanComplete) {
-                            let authority = effect_authority.as_ref()?;
-                            if root.search_command_epoch != epoch || !root.legacy_effect_source_current(step)
+                            let mut authority = effect_authority.clone()?;
+                            if root.search_command_epoch != epoch || !root.legacy_effect_source_current(&step)
+                                || root.launcher_results.generation != generation
+                                || root.query.read(cx).value().as_str() != query
+                                || !Arc::ptr_eq(&root.search_catalog.providers.legacy_macro_projection(), &projected)
+                                || (requires_folders && !root.legacy_macro_provider_enabled("folders"))
+                                || window.window_handle().window_id() != host
                                 || !window.is_window_active() || window.has_active_dialog(cx)
                                 || !root.external_owner_is_current(focus.as_ref(), window, cx)
                                 || !authority.guard.lease.load(Ordering::Acquire)
@@ -505,32 +570,32 @@ impl RootWindow {
                             {
                                 return None;
                             }
+                            authority.guard.effect_gate = root.legacy_macro_run.effect_lease.as_ref()?.sequence.next_gate()?;
+                            issued = Some(authority);
                         }
-                        root.restart_admission.admit()
+                        Some((root.restart_admission.admit()?, issued))
                     }).ok().flatten();
-                    let Some(permit) = admitted else { break; };
-                    if !matches!(step, Step::MissingScanComplete) {
-                        let Some(authority) = effect_authority.clone() else { break; };
-                        let effect = step.clone();
+                    let Some((permit, issued)) = admitted else { break; };
+                    if let Some(authority) = issued {
+                        let kind = match &step {
+                            Step::Folder(_) => "Folder",
+                            Step::AppDirectory(_) => "App directory",
+                            _ => "file",
+                        };
                         let document = document.clone();
                         let result = cx.background_executor().spawn(async move {
                             let _permit = permit;
-                            match effect {
+                            match step {
                                 Step::Folder(folder) => folder.run(&authority.guard,
                                     || authority.saved_sources_are_current(&document, requires_missing, true),
                                     || authority.epoch_current()),
                                 Step::SavedFile(saved) | Step::AppDirectory(saved) => saved.run(&authority.guard,
-                                    || authority.saved_sources_are_current(&document, requires_missing, false),
+                                    || authority.saved_sources_are_current(&document, requires_missing, requires_folders),
                                     || authority.epoch_current()),
                                 Step::MissingScanComplete => unreachable!(),
                             }
                         }).await;
                         if let Err(error) = result {
-                            let kind = match step {
-                                Step::Folder(_) => "Folder",
-                                Step::AppDirectory(_) => "App directory",
-                                _ => "file",
-                            };
                             failure = Some(format!("Could not open the saved {kind}: {error}"));
                             break;
                         }
@@ -539,16 +604,12 @@ impl RootWindow {
                     }
                     let recorded = root.update(cx, |root, cx| {
                         if !root.legacy_macro_run.owns(&token) { return false; }
-                        completed += 1;
-                        tracing::info!(step = completed, total = plan.steps.len(), "Legacy macro step completed");
-                        root.legacy_macro_run.status = Some((epoch, query.clone(), format!(
-                            "Macro running · {completed}/{}", step_count(plan.steps.len())
-                        ).into()));
+                        root.legacy_macro_run.status = Some((epoch, query.clone(), progress.record_success()));
                         cx.notify();
                         true
                     }).unwrap_or(false);
                     if !recorded { break; }
-                    if let Some(mut remaining) = *delay {
+                    if let Some(mut remaining) = delay {
                             // Check retirement even for long delays in hand-authored documents.
                             while !remaining.is_zero() {
                                 let interval = remaining.min(Duration::from_secs(1));
@@ -557,13 +618,15 @@ impl RootWindow {
                                 if !root
                                     .update(cx, |root, _| {
                                         root.legacy_macro_run.owns(&token)
+                                            && (!has_effects || effect_authority.as_ref().is_some_and(|authority|
+                                                authority.epoch_current() && authority.guard.current()))
                                             && !root.restart_admission.is_fenced()
                                             && root.legacy_macro_provider_enabled(PROVIDER)
                                             && (!requires_missing || root.legacy_macro_provider_enabled("missing"))
                                     })
                                     .unwrap_or(false)
                                 {
-                                    break;
+                                    break 'steps;
                                 }
                             }
                     }
@@ -578,16 +641,7 @@ impl RootWindow {
                     {
                         root.launcher_search_error = Some(error);
                     }
-                    root.legacy_macro_run.status = Some((
-                        epoch,
-                        query.clone(),
-                        if completed == plan.steps.len() {
-                            format!("Macro completed · {}", step_count(completed))
-                        } else {
-                            format!("Macro interrupted · {completed}/{}", step_count(plan.steps.len()))
-                        }
-                        .into(),
-                    ));
+                    root.legacy_macro_run.status = Some((epoch, query.clone(), progress.terminal()));
                     cx.notify();
                 });
             } else {
@@ -621,7 +675,7 @@ mod tests {
         let mut run = NamedRun {
             active: Some(token.clone()),
             effect_lease: Some(EffectLease {
-                gate: gate.clone(), live: live.clone(),
+                sequence: super::Sequence::new(gate.clone(), live.clone()),
                 _blur: Subscription::new(|| {}), _query_change: Subscription::new(|| {}),
             }),
             status: Some((1, "macro list".into(), "Macro running".into())),
@@ -634,6 +688,46 @@ mod tests {
         assert!(run.status.is_none());
         run.active = Some(Arc::new(()));
         assert!(!run.owns(&token));
+    }
+
+    #[test]
+    fn saved_sequence_claims_each_launch_once_and_never_rearms_after_blur() {
+        use super::{Arc, AtomicBool, Ordering, Sequence};
+        for after_claim in [false, true] {
+            let live = Arc::new(AtomicBool::new(true));
+            let sequence = Sequence::new(Default::default(), live.clone());
+            let blur = sequence.clone();
+            let first = sequence.next_gate().unwrap();
+            assert!(first.claim(|| true));
+            assert!(!first.claim(|| true));
+            let second = sequence.next_gate().unwrap();
+            assert!(!Arc::ptr_eq(&first, &second));
+            if after_claim {
+                assert!(second.claim(|| true));
+            }
+            blur.revoke();
+            assert!(!live.load(Ordering::Acquire));
+            assert!(!second.claim(|| true));
+            assert!(sequence.next_gate().is_none());
+        }
+    }
+
+    #[test]
+    fn foreground_transfer_counts_only_the_successful_saved_launch() {
+        use super::{Arc, AtomicBool, Progress, Sequence};
+        let sequence = Sequence::new(Default::default(), Arc::new(AtomicBool::new(true)));
+        let mut progress = Progress { completed: 0, total: 3 };
+        let mut launches = 0;
+        for _ in 0..progress.total {
+            let Some(gate) = sequence.next_gate() else { break; };
+            assert!(gate.claim(|| true));
+            launches += 1;
+            // The association takes foreground before its success returns.
+            sequence.revoke();
+            let _ = progress.record_success();
+        }
+        assert_eq!(launches, 1);
+        assert_eq!(progress.terminal().as_str(), "Macro interrupted · 1/3 steps");
     }
 
     #[test]
@@ -710,6 +804,52 @@ mod tests {
             [row.clone()]
         );
         assert!(prepare_canonical(&path, "macro list", &row, &projected, true, None, None).is_err());
+    }
+
+    #[test]
+    fn saved_sequence_preflights_all_targets_and_preserves_mixed_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Report.txt");
+        let folder = dir.path().join("Work");
+        std::fs::write(&file, "fixture").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let target = file.to_str().unwrap();
+        let folder = folder.to_str().unwrap();
+        let folders = dir.path().join("folders.json");
+        std::fs::write(&folders, serde_json::json!([{ "label": "Work", "path": folder }]).to_string()).unwrap();
+        let row = Action { label: "Report".into(), desc: "Original".into(), action: target.into(), args: None };
+        let catalog = super::external_launch::SavedFileCatalog {
+            path: dir.path().join("actions.json"), rows: vec![row].into(),
+            revision: 1, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        };
+        std::fs::write(&catalog.path, serde_json::to_vec(&catalog.rows.as_ref()).unwrap()).unwrap();
+        let mut program = entry("Sequence", &["missing:status:complete", target, folder, target]);
+        program.steps[1].label = "Report".into();
+        program.steps[2].label = "Work".into();
+        program.steps[3].label = "Report".into();
+        program.auto_delay_ms = Some(9);
+        let prepare = |entry: &MacroEntry| Plan::prepare(entry, true, folders.to_str(), Some(&catalog));
+        let plan = prepare(&program).unwrap();
+        assert!(plan.requires_folders() && plan.requires_missing());
+        assert_eq!(plan.effects().count(), 3);
+        assert!(matches!(plan.steps.as_slice(), [
+            (Step::MissingScanComplete, Some(_)), (Step::SavedFile(_), Some(_)),
+            (Step::Folder(_), Some(_)), (Step::SavedFile(_), None)
+        ]));
+        assert!(plan.steps[..3].iter().all(|(_, delay)| *delay == Some(Duration::from_millis(9))));
+        for index in [1, 2, 3] {
+            let mut changed = program.clone();
+            changed.steps[index].args = Some("--unexpected".into());
+            assert!(prepare(&changed).is_err());
+        }
+        let mut invalid = program.clone();
+        invalid.steps[3].label = "Renamed".into();
+        assert!(prepare(&invalid).is_err());
+        invalid.steps[3].command = "shell:unsupported".into();
+        assert!(prepare(&invalid).is_err());
+        catalog.epoch.store(2, super::Ordering::Release);
+        assert!(prepare(&program).is_err());
+        assert!(matches!(&plan.steps[3].0, Step::SavedFile(saved) if !saved.projection_current()));
     }
 
     #[test]
@@ -824,12 +964,15 @@ mod tests {
         program.steps.remove(0);
         program.steps[0].args = None;
         assert!(Plan::prepare(&program, false, None, Some(&catalog)).is_ok());
+        let mut repeated = program.clone();
+        repeated.steps.push(program.steps[0].clone());
+        assert!(Plan::prepare(&repeated, false, None, Some(&catalog)).is_err());
         std::fs::rename(&file, dir.path().join("old.exe")).unwrap();
         std::fs::create_dir(&file).unwrap();
         let folders = dir.path().join("folders.json");
         std::fs::write(&folders, serde_json::json!([{ "label": "Tool", "path": literal }]).to_string()).unwrap();
         assert!(Plan::prepare(&program, false, None, Some(&catalog)).is_err());
-        assert!(matches!(Plan::prepare(&program, false, folders.to_str(), Some(&catalog)).unwrap().effect(), Some(Step::Folder(_))));
+        assert!(matches!(Plan::prepare(&program, false, folders.to_str(), Some(&catalog)).unwrap().effects().next(), Some(Step::Folder(_))));
     }
 
     #[cfg(windows)]
@@ -857,7 +1000,11 @@ mod tests {
             [(Step::MissingScanComplete, Some(_)), (Step::AppDirectory(_), None)]));
         let mut only = program.clone();
         only.steps.remove(0);
-        assert!(matches!(Plan::prepare(&only, false, None, Some(&catalog)).unwrap().effect(), Some(Step::AppDirectory(_))));
+        assert!(matches!(Plan::prepare(&only, false, None, Some(&catalog)).unwrap().effects().next(), Some(Step::AppDirectory(_))));
+        let mut repeated = only.clone();
+        repeated.steps.push(only.steps[0].clone());
+        assert!(matches!(prepare(&repeated, &catalog).unwrap().steps.as_slice(),
+            [(Step::AppDirectory(_), Some(_)), (Step::AppDirectory(_), None)]));
         let mut changed = program.clone();
         changed.steps[1].label = "Other".into();
         assert!(prepare(&changed, &catalog).is_err());
@@ -904,7 +1051,7 @@ mod tests {
         let mut program = entry("Macro", &[literal]);
         program.steps[0].label = "Reports".into();
         let prepare = || Plan::prepare(&program, false, folders.to_str(), Some(&catalog));
-        assert!(matches!(prepare().unwrap().effect(), Some(Step::Folder(_))));
+        assert!(matches!(prepare().unwrap().effects().next(), Some(Step::Folder(_))));
         assert!(Plan::prepare(&program, false, None, Some(&catalog)).is_err());
         std::fs::rename(&target, dir.path().join("old")).unwrap();
         std::fs::write(&target, "document").unwrap();
