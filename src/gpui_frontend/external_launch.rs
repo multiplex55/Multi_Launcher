@@ -173,6 +173,25 @@ fn checked_calculator_gesture_copy_with(
     copy(text, &current).map_err(anyhow::Error::msg)
 }
 
+fn checked_dashboard_calculator_copy_with(
+    scalar: &super::calculator_search::DashboardScalar,
+    action: &Action, source: ActivationSource, text: &str,
+    current: impl Fn() -> bool, claim_history: impl FnOnce() -> bool,
+    append: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+    copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(source == ActivationSource::Dashboard && scalar.action == *action
+        && scalar.result == text && !text.contains('\0'), "Invalid Dashboard Calculator result.");
+    anyhow::ensure!(current(), "The Calculator result was superseded.");
+    if scalar.save_on_enter {
+        // Claim before the best-effort history write, then recheck before copy.
+        anyhow::ensure!(claim_history(), "The Calculator result was superseded.");
+        let _ = append(&scalar.expression, text);
+    }
+    anyhow::ensure!(current(), "The Calculator result was superseded.");
+    copy(text, &current).map_err(anyhow::Error::msg)
+}
+
 fn checked_copy_payload_with(
     action: &Action, text: &str, current: impl Fn() -> bool,
     copy: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<(), String>,
@@ -251,8 +270,10 @@ fn dashboard_copy_origin_current(
     provider: &str, receipt: Option<&(String, super::dashboard::PinnedResultOrigin)>,
     root: &RootWindow, window: &Window, cx: &gpui_kit::App, action: &Action, text: &str,
 ) -> bool {
-    provider != "dashboard_query" || receipt.is_some_and(|(_, origin)|
-        origin.action() == action && origin.static_copy_text() == Some(text) && origin.current(root, window, cx))
+    provider != "dashboard_query" || receipt.is_some_and(|(query, origin)|
+        origin.action() == action && origin.static_copy_text() == Some(text)
+            && (origin.calculator_scalar().is_none() || origin.calculator_query_matches(query))
+            && origin.current(root, window, cx))
 }
 
 #[cfg(test)]
@@ -3127,7 +3148,7 @@ fn execute_request_with_password_copy(
                 }, effect,
             )
         }
-        RunCommand::CheckedProviderCopy { provider, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture, .. } => {
+        RunCommand::CheckedProviderCopy { provider, dashboard_query, text, authority, guard, generation, generation_signal, input_epoch, input_epoch_signal, gesture } => {
             let live = || guard.current()
                 && generation_signal.load(Ordering::Acquire) == *generation
                 && input_epoch_signal.load(Ordering::Acquire) == *input_epoch
@@ -3138,6 +3159,10 @@ fn execute_request_with_password_copy(
             let source = if *provider == "dashboard_favorite" && request.source == ActivationSource::Dashboard {
                 ActivationSource::Click
             } else { request.source };
+            let dashboard_scalar = if *provider == "dashboard_query" {
+                dashboard_query.as_ref().and_then(|(query, origin)|
+                    origin.calculator_scalar().map(|scalar| (query, origin, scalar)))
+            } else { None };
             // Save on Enter commits the history entry first. Its gate remains owned
             // by this invocation while the independently stamped clipboard is acquired.
             let history_entered = AtomicBool::new(false);
@@ -3163,7 +3188,18 @@ fn execute_request_with_password_copy(
                 if gesture.is_some() { copy_at_stamped_write_boundary(backend, text, &claim) }
                 else { copy_at_write_boundary(backend, text, &claim) }
             };
-            let effect = if gesture.is_some() {
+            let effect = if let Some((query, origin, scalar)) = dashboard_scalar {
+                checked_dashboard_calculator_copy_with(scalar, &request.action, source, text,
+                    || current() && origin.calculator_query_matches(query), || {
+                        let claimed = guard.effect_gate.claim(|| live() && origin.calculator_query_matches(query));
+                        if claimed { history_entered.store(true, Ordering::Release); }
+                        claimed
+                    }, |expression, result| multi_launcher::plugins::calc_history::append_entry(
+                        multi_launcher::plugins::calc_history::CALC_HISTORY_FILE,
+                        multi_launcher::plugins::calc_history::CalcHistoryEntry { expr: expression.to_owned(), result: result.to_owned() },
+                        multi_launcher::plugins::calc_history::MAX_ENTRIES,
+                    ), copy)
+            } else if gesture.is_some() {
                 match *provider {
                     "timestamp" => checked_timestamp_gesture_copy_with(&request.action, source, text, current, copy),
                     "ip" => checked_ip_gesture_copy_with(&request.action, source, text, current, copy),
@@ -3189,7 +3225,14 @@ fn execute_request_with_password_copy(
                 clear_query_after_run: request.settings.clear_query_after_run,
                 hide_after_run: request.settings.hide_after_run, refocus: true,
             };
-            if *provider == "calculator" && gesture.is_some() {
+            if let Some((_, _, scalar)) = dashboard_scalar {
+                CommandBus.complete_checked_calculator_result(
+                    multi_launcher::commands::CalculatorCommand::CopyResult {
+                        result: scalar.result.clone(),
+                        expression: scalar.save_on_enter.then(|| scalar.expression.clone()),
+                    }, &request.action, request.source, effect, preferences,
+                )
+            } else if *provider == "calculator" && gesture.is_some() {
                 let scalar = super::calculator_search::classify("calculator", &request.query, &request.action)
                     .ok_or_else(|| CommandError::new("calculator", "Invalid checked Calculator result"))?;
                 CommandBus.complete_checked_calculator_result(
@@ -8686,6 +8729,73 @@ mod tests {
             assert!(checked_provider_copy_with(&action, ActivationSource::Gesture, value, || true,
                 |_, _| panic!("Generic Copy must reject Gesture")).is_err());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_calculator_copy_claims_history_then_rechecks_before_copy() {
+        use std::cell::{Cell, RefCell};
+        use super::super::calculator_search::DashboardScalar;
+
+        for save in [false, true] {
+            for superseded_after_history in [false, true] {
+                let action = Action { label: "6 * 7 = 42".into(), desc: "Calculator".into(),
+                    action: "calc:42".into(), args: save.then(|| "6 * 7".into()) };
+                let scalar = DashboardScalar { action: action.clone(), result: "42".into(),
+                    expression: "6 * 7".into(), save_on_enter: save };
+                let live = Cell::new(true);
+                let calls = RefCell::new(Vec::new());
+                let gate = EffectGate::default();
+                let history_entered = Cell::new(false);
+                let invoke = || checked_dashboard_calculator_copy_with(&scalar, &action, ActivationSource::Dashboard, "42",
+                    || live.get(), || {
+                        let claimed = gate.claim(|| live.get());
+                        history_entered.set(claimed);
+                        claimed
+                    }, |expr, result| {
+                        calls.borrow_mut().push(format!("history:{expr}:{result}"));
+                        if superseded_after_history { live.set(false); }
+                        // History is best effort even when persistence fails.
+                        Err(anyhow::anyhow!("fake history failure"))
+                    }, |text, current| {
+                        if !current() || !(history_entered.get() && gate.is_entered() || gate.claim(current)) {
+                            return Err("superseded".into());
+                        }
+                        calls.borrow_mut().push(format!("copy:{text}"));
+                        Ok(())
+                    });
+                let succeeds = !save || !superseded_after_history;
+                assert_eq!(invoke().is_ok(), succeeds);
+                let mut expected = Vec::new();
+                if save { expected.push("history:6 * 7:42".to_owned()); }
+                if succeeds { expected.push("copy:42".to_owned()); }
+                assert_eq!(*calls.borrow(), expected);
+                assert!(invoke().is_err());
+                assert_eq!(*calls.borrow(), expected);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_calculator_copy_rejects_wrong_source_action_text_and_stale_receipt() {
+        use super::super::calculator_search::DashboardScalar;
+        let action = Action { label: "6 * 7 = 42".into(), desc: "Calculator".into(),
+            action: "calc:42".into(), args: Some("6 * 7".into()) };
+        let scalar = DashboardScalar { action: action.clone(), result: "42".into(),
+            expression: "6 * 7".into(), save_on_enter: true };
+        let forged = Action { args: Some("7 * 6".into()), ..action.clone() };
+        for (candidate, source, text, current) in [
+            (&action, ActivationSource::Click, "42", true),
+            (&forged, ActivationSource::Dashboard, "42", true),
+            (&action, ActivationSource::Dashboard, "41", true),
+            (&action, ActivationSource::Dashboard, "42\0", true),
+            (&action, ActivationSource::Dashboard, "42", false),
+        ] {
+            assert!(checked_dashboard_calculator_copy_with(&scalar, candidate, source, text, || current,
+                || panic!("Rejected history claim"), |_, _| panic!("Rejected history append"),
+                |_, _| panic!("Rejected clipboard write")).is_err());
+        }
+        assert!(checked_dashboard_calculator_copy_with(&scalar, &action, ActivationSource::Dashboard, "42", || true,
+            || false, |_, _| panic!("Rejected history append"), |_, _| panic!("Rejected clipboard write")).is_err());
     }
 
     #[::core::prelude::v1::test]

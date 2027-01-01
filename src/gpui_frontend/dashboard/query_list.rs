@@ -2,7 +2,7 @@
 use super::*;
 use multi_launcher::common::query::{QueryFilters, apply_action_filters, split_action_filters};
 
-const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, case, conv/convert, ts/tsm, date, emoji, ascii, g, red, rs/osrs, weather, wiki and yt.";
+const UNSUPPORTED: &str = "Query List supports f list, bm list, o list, note list/open/search/backlinks/mentions, todo edit, = expressions, case, conv/convert, ts/tsm, date, emoji, ascii, g, red, rs/osrs, weather, wiki and yt.";
 const BOOKMARKS_DISABLED: &str = "Bookmarks search is disabled in plugin settings.";
 const BOOKMARKS_UNAVAILABLE: &str = "Bookmarks search is unavailable.";
 const DISABLED: &str = "Folders search is disabled in plugin settings.";
@@ -63,6 +63,9 @@ impl Route {
 
 fn parse(query: &str) -> Option<(Route, String, QueryFilters)> {
     let (clean, filters) = split_action_filters(query.trim());
+    if clean.starts_with('=') && super::super::calculator_search::scalar_expression(&clean).is_some() {
+        return Some((Route::Static("calculator"), clean, filters));
+    }
     let mut tokens = clean.split_whitespace();
     let provider = tokens.next()?;
     let web = match provider.to_ascii_lowercase().as_str() {
@@ -295,6 +298,8 @@ mod tests {
     #[::core::prelude::v1::test]
     fn additional_static_prefixes_keep_literal_terms_and_filters() {
         for (input, engine, wire) in [
+            (" =12+3 kind:calculator ", "calculator", "=12+3"),
+            (" = 12 + 3 !kind:other ", "calculator", "= 12 + 3"),
             (" Ts 1700000000 kind:timestamp ", "timestamp", "Ts 1700000000"),
             ("tSm 12345", "timestamp", "tSm 12345"),
             (" DaTe 2026-10-05 + 30 days ", "date_arithmetic", "DaTe 2026-10-05 + 30 days"),
@@ -308,7 +313,7 @@ mod tests {
             }).unwrap();
             assert_eq!(config.query, input);
         }
-        for input in ["tsx 12", "tsmfoo 12", "dates today", "emojiX smile", "asciiart Hello", "unknown ts 12"] {
+        for input in ["=", "= history", "=list", "calc list", "calc pad", "tsx 12", "tsmfoo 12", "dates today", "emojiX smile", "asciiart Hello", "unknown ts 12"] {
             assert!(super::route(input).is_none(), "{input}");
         }
     }

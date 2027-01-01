@@ -37,6 +37,9 @@ pub(super) struct TableUtilityView {
     rehosting: bool,
     transfer_source: Option<(WindowId, hash_dock::Gesture, bool)>,
     focus: FocusHandle,
+    overwrite_cancel_focus: FocusHandle,
+    save_json_focus: FocusHandle,
+    overwrite_focus_request: Option<OverwriteFocus>,
     pub(super) resize_focus: FocusHandle,
     _jump_observers: Option<(Subscription, Subscription, Subscription)>,
     admission: Arc<RestartAdmission>,
@@ -141,6 +144,9 @@ struct TransferBlockers {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseKeyIntent { CancelOverwrite, Close, Blocked }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverwriteFocus { Confirm(TableExportOperation), Return }
 
 impl TransferBlockers {
     fn any(self) -> bool {
@@ -262,11 +268,18 @@ pub(super) enum Action {
     Paste,
     OpenFile(bool),
     SaveJson,
-    ConfirmOverwrite(bool),
+    ConfirmOverwrite(TableExportOperation, bool),
     Copy(TableExportKind),
     CopyPreviousCsv,
     Headers(bool),
     JsonShape(TableJsonShape),
+}
+
+pub(super) fn main_action_allowed(pending: Option<(Basis, TableExportOperation)>, basis: Basis, action: &Action) -> bool {
+    match action {
+        Action::ConfirmOverwrite(operation, _) => pending == Some((basis, *operation)),
+        _ => pending.is_none(),
+    }
 }
 
 #[derive(Clone)]
@@ -363,6 +376,8 @@ impl TableUtilityView {
         self.editors = Some(self.make_editors(receipt.clone(), window, cx));
         self.native = native;
         self.focus = cx.focus_handle();
+        self.overwrite_cancel_focus = cx.focus_handle();
+        self.save_json_focus = cx.focus_handle();
         self.resize_focus = cx.focus_handle();
         self._jump_observers = Some(self.observe_jump(receipt, window, cx));
         cx.notify();
@@ -393,8 +408,11 @@ impl TableUtilityView {
         });
     }
 
-    fn cancel_overwrite_from_key(&mut self, cx: &mut Context<Self>) {
-        if self.pending_overwrite.take().is_some() {
+    fn cancel_overwrite_from_key(&mut self, operation: TableExportOperation, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_overwrite.as_ref().is_some_and(|(_, _, receipt)| receipt.operation == operation) {
+            self.pending_overwrite = None;
+            self.overwrite_focus_request = Some(OverwriteFocus::Return);
+            self.focus.focus(window, cx);
             self.session.set_message("JSON replacement cancelled or table changed.");
             cx.notify();
         }
@@ -413,12 +431,17 @@ impl TableUtilityView {
             e.receipt.is_current() && e.host == window.window_handle().window_id()
         ).map(|e| Presentation::capture(&e.receipt)) else { return false; };
         let intent = self.transfer_blockers().close_key_intent();
-        if intent != CloseKeyIntent::Blocked && !self.current(presentation, window, cx) {
+        if intent != CloseKeyIntent::Blocked && !self.owner_current(presentation, window, cx) {
             return false;
         }
         if !event.is_held {
             match intent {
-                CloseKeyIntent::CancelOverwrite => self.cancel_overwrite_from_key(cx),
+                CloseKeyIntent::CancelOverwrite => {
+                    let operation = self.pending_overwrite.as_ref().map(|(_, _, receipt)| receipt.operation);
+                    if let Some(operation) = operation {
+                        self.cancel_overwrite_from_key(operation, window, cx);
+                    }
+                }
                 CloseKeyIntent::Close => self.request_close(window, cx),
                 CloseKeyIntent::Blocked => {}
             }
@@ -476,11 +499,11 @@ impl TableUtilityView {
         let Some(editors) = &self.editors else { return self.leave_jump_context(receipt, cx); };
         let snapshot = self.session.snapshot();
         let basis = Basis::capture(&snapshot, &editors.receipt);
-        if !self.current(basis.presentation, window, cx) || !self.owns_focus(window, cx) {
+        if !self.owner_current(basis.presentation, window, cx) || !self.owns_focus(window, cx) {
             return self.leave_jump_context(receipt, cx);
         }
         if !self.jump.core.controller.should_process_key_down(receipt) { return false; }
-        let scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.is_some(), page: snapshot.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
+        let scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.as_ref().map(|(_, _, receipt)| receipt.operation), page: snapshot.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
         if self.jump.scope != Some(scope) {
             self.jump.core.controller.retire();
             if self.jump.core.controller.owns_key(receipt.virtual_key) && receipt.held { return true; }
@@ -560,6 +583,9 @@ impl TableUtilityView {
             rehosting: false,
             transfer_source: None,
             focus: cx.focus_handle(),
+            overwrite_cancel_focus: cx.focus_handle(),
+            save_json_focus: cx.focus_handle(),
+            overwrite_focus_request: None,
             resize_focus: cx.focus_handle(),
             _jump_observers: None,
             admission,
@@ -619,6 +645,7 @@ impl TableUtilityView {
         self.picker = None;
         self.pending_save = None;
         self.pending_overwrite = None;
+        self.overwrite_focus_request = None;
         self.return_jump_keys(cx);
         self.owner.retire();
         self._jump_observers = None;
@@ -648,7 +675,9 @@ impl TableUtilityView {
             && !window.has_active_prompt()
             && !window.has_active_dialog(cx)
         {
-            if source_editor_visible(&self.session.snapshot()) {
+            if self.pending_overwrite.is_some() {
+                self.overwrite_cancel_focus.focus(window, cx);
+            } else if source_editor_visible(&self.session.snapshot()) {
                 e.source.focus_handle(cx).focus(window, cx);
             } else {
                 self.focus.focus(window, cx);
@@ -687,6 +716,17 @@ impl TableUtilityView {
     // Only event delivery may read the root. Opening, focusing and rendering can
     // run under an existing mutable lease of the root entity.
     fn current(
+        &self,
+        presentation: Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.pending_overwrite.is_none() && self.owner_current(presentation, window, cx)
+    }
+
+    // The confirmation owns input while it is present. Only its explicit
+    // decision and cancellation paths may use this broader owner check.
+    fn owner_current(
         &self,
         presentation: Presentation,
         window: &mut Window,
@@ -876,7 +916,9 @@ impl TableUtilityView {
     }
 
     fn apply(&mut self, basis: Basis, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(basis.presentation, window, cx)
+        let pending = self.pending_overwrite.as_ref().map(|(basis, _, receipt)| (*basis, receipt.operation));
+        let permitted = main_action_allowed(pending, basis, &action);
+        if !permitted || !self.owner_current(basis.presentation, window, cx)
             || !self
                 .editors
                 .as_ref()
@@ -887,8 +929,10 @@ impl TableUtilityView {
         match action {
             Action::OpenFile(large) => self.choose_file(basis, Some(large), window, cx),
             Action::SaveJson => self.choose_file(basis, None, window, cx),
-            Action::ConfirmOverwrite(confirm) => {
+            Action::ConfirmOverwrite(_, confirm) => {
                 if let Some((captured, target, receipt)) = self.pending_overwrite.take() {
+                    self.overwrite_focus_request = Some(OverwriteFocus::Return);
+                    self.focus.focus(window, cx);
                     if confirm && captured == basis && self.session.export_receipt_is_current(&receipt) {
                         self.publish_json(captured, target, receipt, true, cx);
                     } else { self.session.set_message("JSON replacement cancelled or table changed."); }
@@ -1024,6 +1068,7 @@ impl TableUtilityView {
         if self.pending_overwrite.as_ref().is_some_and(|(basis, _, receipt)| !copy_basis_current(*basis, &snapshot, mount, fenced)
             || !self.session.export_receipt_is_current(receipt)) {
             self.pending_overwrite = None;
+            self.overwrite_focus_request = Some(OverwriteFocus::Return);
             self.session.set_message("The table changed; the captured JSON export was discarded.");
         }
         let history_basis = (snapshot.source_revision, snapshot.view_revision);
@@ -1154,6 +1199,7 @@ impl TableUtilityView {
                     match result {
                         Ok((SaveOutcome::Saved, _)) => view.session.set_message("Saved the selected table as JSON."),
                         Ok((SaveOutcome::OverwriteRequired, target)) => {
+                            view.overwrite_focus_request = Some(OverwriteFocus::Confirm(receipt.operation));
                             view.pending_overwrite = Some((basis, target, receipt));
                             view.session.set_message("The file exists. Confirm replacement to continue.");
                         }
@@ -1220,6 +1266,9 @@ impl TableUtilityView {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.apply(basis, click_action.clone(), window, cx);
                 }));
+            let element = if id == "table-save-json" {
+                element.track_focus(&self.save_json_focus).tab_stop(true)
+            } else { element };
             if enabled && !self.admission.is_fenced() {
                 self.jump_action(element, id.into(), label, action, cx)
             } else {
@@ -1286,11 +1335,6 @@ impl TableUtilityView {
                 Action::JsonShape(shape),
             ));
         }
-        if self.pending_overwrite.is_some() {
-            controls = controls.child("Destination exists. Replace?")
-                .child(button("table-replace-json", "Replace JSON", true, Action::ConfirmOverwrite(true)))
-                .child(button("table-cancel-json", "Cancel", true, Action::ConfirmOverwrite(false)));
-        }
         let output = controls
             .child(button("table-save-json", "Save JSON As", ready && (self.json_shape != TableJsonShape::Objects || objects_available), Action::SaveJson))
             .child(button(
@@ -1301,6 +1345,49 @@ impl TableUtilityView {
             ))
             .into_any_element();
         (source.into_any_element(), output)
+    }
+
+    fn overwrite_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((basis, target, receipt)) = &self.pending_overwrite else { return div().into_any_element(); };
+        let basis = *basis;
+        let operation = receipt.operation;
+        let button = |id: &'static str, label: &'static str, confirm: bool| {
+            let action = Action::ConfirmOverwrite(operation, confirm);
+            let click_action = action.clone();
+            let element = Button::new(id).small().label(label).tab_stop(true)
+                .disabled(self.admission.is_fenced())
+                .on_click(cx.listener(move |view, _, window, cx| view.apply(basis, click_action.clone(), window, cx)));
+            let element = if !confirm { element.track_focus(&self.overwrite_cancel_focus) } else { element };
+            self.jump_action(element, id.into(), label, action, cx)
+        };
+        div().flex().flex_col().gap_2().p_2()
+            .child("The destination already exists. Replace it with this captured export?")
+            .child(Label::new(format!("Destination: {}", target.display())).id("table-overwrite-destination")
+                .w_full().min_w(px(0.)).whitespace_normal())
+            .child(div().flex().gap_2()
+                .child(button("table-replace-json", "Replace JSON", true))
+                .child(button("table-cancel-json", "Cancel", false)))
+            .into_any_element()
+    }
+
+    fn finish_overwrite_focus(&mut self, request: OverwriteFocus, presentation: Presentation, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overwrite_focus_request != Some(request) || self.composing(cx)
+            || !self.owner_current(presentation, window, cx) { return; }
+        match request {
+            OverwriteFocus::Confirm(operation) if self.pending_overwrite.as_ref().is_some_and(|(_, _, receipt)| receipt.operation == operation) => {
+                self.overwrite_cancel_focus.focus(window, cx);
+            }
+            OverwriteFocus::Return if self.pending_overwrite.is_none() => {
+                let snapshot = self.session.snapshot();
+                if snapshot.can_export() && (self.json_shape != TableJsonShape::Objects || json_object_availability(&snapshot) == Some(TableObjectShapeAvailability::Available))
+                    && self.active_picker.is_none() && self.picker.is_none() && self.pending_save.is_none()
+                {
+                    self.save_json_focus.focus(window, cx);
+                } else { self.focus.focus(window, cx); }
+            }
+            _ => {}
+        }
+        self.overwrite_focus_request = None;
     }
 }
 
@@ -1994,8 +2081,8 @@ impl Render for TableUtilityView {
         let lifetime = s.lifetime;
         let receipt = e.receipt.clone();
         let composing = self.composing(cx);
-        if source_focus_handoff_required(source_editor_visible(&s), e.source.focus_handle(cx).is_focused(window), composing)
-            || source_focus_handoff_required(!file_backed(&s), e.filter.focus_handle(cx).is_focused(window), composing)
+        if self.pending_overwrite.is_none() && (source_focus_handoff_required(source_editor_visible(&s), e.source.focus_handle(cx).is_focused(window), composing)
+            || source_focus_handoff_required(!file_backed(&s), e.filter.focus_handle(cx).is_focused(window), composing))
         {
             let view = cx.weak_entity();
             let presentation = Presentation::capture(&receipt);
@@ -2004,7 +2091,7 @@ impl Render for TableUtilityView {
             });
         }
         let basis = Basis::capture(&s, &receipt);
-        let jump_scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.is_some(), page: s.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
+        let jump_scope = super::table_jump::Scope { basis, overwrite: self.pending_overwrite.as_ref().map(|(_, _, receipt)| receipt.operation), page: s.file_page.as_ref().map(|page| page.start_row()), blocked: self.saving || self.active_picker.is_some() || self.picker.is_some() || self.pending_save.is_some() };
         self.jump.begin(jump_scope);
         let jump_publisher = self.jump.draft.clone().map(|draft| {
             let mount = receipt.clone();
@@ -2029,6 +2116,30 @@ impl Render for TableUtilityView {
             })
         });
         let presentation = basis.presentation;
+        if let Some(request) = self.overwrite_focus_request {
+            if !self.owns_focus(window, cx) && !self.saving {
+                // A different utility acquired focus while the save was running.
+                self.overwrite_focus_request = None;
+            } else {
+                let view = cx.weak_entity();
+                window.defer(cx, move |window, app| {
+                    let _ = view.update(app, |view, cx| view.finish_overwrite_focus(request, presentation, window, cx));
+                });
+            }
+        }
+        if self.pending_overwrite.is_some() {
+            return div().id("table-body").size_full().min_h(px(0.))
+                .when(self.popout, |element| element.track_focus(&self.focus).key_context("TableUtilityPane"))
+                .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    if view.handle_close_key(event, window, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(self.overwrite_panel(cx))
+                .children(jump_publisher)
+                .into_any_element();
+        }
         let border = cx.theme().border;
         let mode = match s.projection.as_ref().and_then(|p| p.effective_sort_mode()) {
             Some(EffectiveSortMode::Numeric) => "AutoNumeric: numeric values",
@@ -2633,19 +2744,19 @@ impl RootWindow {
         if table_close_key_is_initial(held, escape, self.pane_escape_latched) {
             match view.transfer_blockers().close_key_intent() {
                 CloseKeyIntent::CancelOverwrite => {
-                    let expected = view.pending_overwrite.as_ref().map(|(basis, path, _)| (*basis, path.clone()));
+                    let expected = view.pending_overwrite.as_ref().map(|(_, _, receipt)| receipt.operation);
                     let presentation = Presentation::capture(&receipt);
                     // The root owns this dispatch. Recheck the view after the root lease ends.
                     window.defer(cx, move |window, app| {
                         let _ = entity.update(app, |view, cx| {
                             let contexts = window.context_stack();
-                            if view.current(presentation, window, cx) && view.owns_focus(window, cx)
+                            if view.owner_current(presentation, window, cx) && view.owns_focus(window, cx)
                                 && !view.composing(cx)
                                 && !context_stack_has_primary(&contexts, "List")
                                 && !context_stack_has_primary(&contexts, "PopupMenu")
-                                && view.pending_overwrite.as_ref().map(|(basis, path, _)| (*basis, path.clone())) == expected
+                                && let Some(operation) = expected
                             {
-                                view.cancel_overwrite_from_key(cx);
+                                view.cancel_overwrite_from_key(operation, window, cx);
                             }
                         });
                     });

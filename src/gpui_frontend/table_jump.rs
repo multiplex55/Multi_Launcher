@@ -2,12 +2,13 @@
 use super::*;
 use super::table_utility::{Action, Basis};
 use multi_launcher::launcher::jump_mode::{SemanticTargetId, TargetId, TargetKind};
+use multi_launcher::table_utility_session::TableExportOperation;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
     pub basis: Basis,
-    pub overwrite: bool,
+    pub overwrite: Option<TableExportOperation>,
     pub page: Option<u64>,
     pub blocked: bool,
 }
@@ -23,7 +24,12 @@ pub(super) enum Target {
 }
 
 fn allowed_in_scope(scope: Scope, target: Target) -> bool {
-    !scope.blocked && (!scope.overwrite || matches!(target, Target::Action(Action::ConfirmOverwrite(_))))
+    if scope.blocked { return false; }
+    match (scope.overwrite, target) {
+        (Some(expected), Target::Action(Action::ConfirmOverwrite(actual, _))) => expected == actual,
+        (Some(_), _) | (None, Target::Action(Action::ConfirmOverwrite(..))) => false,
+        (None, _) => true,
+    }
 }
 
 pub(super) struct TableJump {
@@ -115,7 +121,7 @@ mod tests {
         let owner = MountOwner::default();
         let mount = owner.attach();
         let session = TableUtilitySession::new();
-        jump.begin(Scope { basis: Basis::capture(&session.snapshot(), &mount), overwrite: false, page: None, blocked: false });
+        jump.begin(Scope { basis: Basis::capture(&session.snapshot(), &mount), overwrite: None, page: None, blocked: false });
         jump.core.controller.held_owned_vkeys.extend([0x41, 0x1b]);
         let held = jump.take_owned_keys();
         assert_eq!(held, [0x41, 0x1b].into_iter().collect());
@@ -144,7 +150,7 @@ mod tests {
         let mut session = TableUtilitySession::new();
         let scope = Scope {
             basis: Basis::capture(&session.snapshot(), &mount),
-            overwrite: false,
+            overwrite: None,
             page: None,
             blocked: false,
         };
@@ -154,11 +160,50 @@ mod tests {
         let remounted = owner.attach();
         assert!(changed != Scope { basis: Basis::capture(&session.snapshot(), &remounted), ..changed });
         assert!(changed != Scope { page: Some(10), ..changed });
-        let confirm = Scope { overwrite: true, ..changed };
-        assert!(!allowed_in_scope(confirm, Target::Source));
-        assert!(!allowed_in_scope(confirm, Target::Action(Action::Parse)));
-        assert!(allowed_in_scope(confirm, Target::Action(Action::ConfirmOverwrite(true))));
-        assert!(allowed_in_scope(confirm, Target::Action(Action::ConfirmOverwrite(false))));
         assert!(!allowed_in_scope(Scope { blocked: true, ..changed }, Target::Action(Action::Parse)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn overwrite_owns_actions_and_jump_until_its_exact_export_is_retired() {
+        use multi_launcher::table_utility_session::TableExportKind;
+        use super::super::table_utility::main_action_allowed;
+        use std::{sync::{Arc, mpsc}, time::Duration};
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut session = TableUtilitySession::new();
+        session.open_with_wake(Arc::new(move || { let _ = sender.try_send(()); })).unwrap();
+        session.replace_source("name,value\nA,1".into()).unwrap();
+        session.request_parse();
+        for _ in 0..20 {
+            session.poll();
+            if session.snapshot().can_export() { break; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert!(session.snapshot().can_export());
+        let first = session.request_export(TableExportKind::Tsv, false).unwrap();
+        loop {
+            if session.take_export_receipt(first).is_some() { break; }
+            receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            session.poll();
+        }
+        let second = session.request_export(TableExportKind::Tsv, false).unwrap();
+        assert_ne!(first, second);
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let basis = Basis::capture(&session.snapshot(), &mount);
+        let normal = Scope { basis, overwrite: None, page: None, blocked: false };
+        let confirm = Scope { overwrite: Some(first), ..normal };
+        assert!(allowed_in_scope(normal, Target::Source));
+        assert!(!allowed_in_scope(normal, Target::Action(Action::ConfirmOverwrite(first, true))));
+        assert!(!allowed_in_scope(confirm, Target::Source));
+        assert!(!allowed_in_scope(confirm, Target::Filter));
+        assert!(!allowed_in_scope(confirm, Target::Action(Action::Parse)));
+        assert!(allowed_in_scope(confirm, Target::Action(Action::ConfirmOverwrite(first, true))));
+        assert!(allowed_in_scope(confirm, Target::Action(Action::ConfirmOverwrite(first, false))));
+        assert!(!allowed_in_scope(confirm, Target::Action(Action::ConfirmOverwrite(second, true))));
+        assert!(main_action_allowed(None, basis, &Action::Parse));
+        assert!(!main_action_allowed(Some((basis, first)), basis, &Action::Parse));
+        assert!(main_action_allowed(Some((basis, first)), basis, &Action::ConfirmOverwrite(first, true)));
+        assert!(!main_action_allowed(Some((basis, first)), basis, &Action::ConfirmOverwrite(second, true)));
+        assert!(!main_action_allowed(None, basis, &Action::ConfirmOverwrite(first, false)));
     }
 }

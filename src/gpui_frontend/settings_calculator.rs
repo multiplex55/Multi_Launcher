@@ -490,6 +490,9 @@ impl RootWindow {
 
     pub(super) fn apply_calculator_preview(&mut self, save_on_enter: bool, cx: &mut Context<Self>) {
         if self.search_catalog.calculator_settings.as_ref().and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false) != save_on_enter {
+            // A dashboard result can outlive a preview and its rollback. Revoke
+            // its pending history and copy permissions even if the mode returns.
+            self.favorite_effect_settings_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.radial_runtime.invalidate_query_configuration();
         }
         self.search_catalog.calculator_settings =

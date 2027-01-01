@@ -962,7 +962,9 @@ impl multi_launcher::plugin::Plugin for SnippetsBare {
     fn description(&self) -> &str { "Search saved text snippets (prefix: `cs`)" }
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["cs"] }
+    fn always_search(&self) -> bool { true }
     fn search(&self, query: &str) -> Vec<Action> {
+        if !snippet_query(query) { return Vec::new(); }
         if let Some(action) = multi_launcher::plugins::snippets::bare_dialog_opener(query) { return vec![action]; }
         let Some(owner) = self.owner.lock().ok().and_then(|owner| owner.clone()) else { return Vec::new(); };
         let snapshot = owner.snapshot();
@@ -983,10 +985,12 @@ impl multi_launcher::plugin::Plugin for SnippetsBare {
         rows
     }
     fn commands(&self) -> Vec<Action> {
-        multi_launcher::plugins::snippets::stock_search_commands().into_iter()
-            .filter(|action| matches!(action.action.as_str(), "query:cs" | "query:cs add " | "query:cs edit"))
-            .collect()
+        multi_launcher::plugins::snippets::stock_search_commands()
     }
+}
+
+pub(super) fn snippet_query(query: &str) -> bool {
+    multi_launcher::common::strip_prefix_ci(query.trim(), "cs").is_some()
 }
 
 fn snippet_without_prompt(entry: &multi_launcher::plugins::snippets::SnippetEntry) -> bool {
@@ -997,10 +1001,15 @@ fn snippet_without_prompt(entry: &multi_launcher::plugins::snippets::SnippetEntr
 }
 
 fn projected_snippet_actions(query: &str, entries: &[multi_launcher::plugins::snippets::SnippetEntry], plain: Option<&HashSet<String>>) -> Vec<Action> {
+    if !snippet_query(query) { return Vec::new(); }
+    if let Some(opener) = multi_launcher::plugins::snippets::bare_dialog_opener(query) {
+        return vec![opener];
+    }
     filter_projected_snippet_actions(multi_launcher::plugins::snippets::search_with_entries(query, entries), entries, plain)
 }
 
 fn filter_projected_snippet_actions(actions: Vec<Action>, entries: &[multi_launcher::plugins::snippets::SnippetEntry], plain: Option<&HashSet<String>>) -> Vec<Action> {
+    if actions.is_empty() { return actions; }
     let mut counts = std::collections::HashMap::<&str, usize>::new();
     for entry in entries { *counts.entry(&entry.alias).or_default() += 1; }
     actions.into_iter()
@@ -1011,6 +1020,12 @@ fn filter_projected_snippet_actions(actions: Vec<Action>, entries: &[multi_launc
             }
             Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetEdit(alias))) => {
                 counts.get(alias.as_str()) == Some(&1)
+            }
+            Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetRemove(alias))) => {
+                !alias.trim().is_empty() && counts.get(alias.as_str()) == Some(&1)
+                    && action.desc == "Snippet" && action.args.is_none()
+                    && action.label == format!("Remove snippet {alias}")
+                    && action.action == format!("snippet:remove:{alias}")
             }
             Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(alias))) => {
                 counts.get(alias.as_str()) == Some(&1) && plain.is_none_or(|plain| plain.contains(&alias))
@@ -1026,6 +1041,7 @@ impl multi_launcher::plugin::Plugin for SnippetsProjection<'_> {
     fn description(&self) -> &str { "Search saved text snippets (prefix: `cs`)" }
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["cs"] }
+    fn always_search(&self) -> bool { true }
     fn search(&self, query: &str) -> Vec<Action> {
         projected_snippet_actions(query, self.0, None)
     }
@@ -1276,7 +1292,7 @@ impl InstalledLauncherProviders {
                     filter.map(|filter| multi_launcher::plugins::todo::project_todo_list(&snapshot.entries, filter))
                         .unwrap_or_default()
                 }
-                "snippets" => self.snippets.owner.lock().ok().and_then(|owner| owner.clone())
+                "snippets" if snippet_query(query) => self.snippets.owner.lock().ok().and_then(|owner| owner.clone())
                     .map(|owner| owner.snapshot()).filter(|snapshot| snapshot.healthy)
                     .map(|snapshot| multi_launcher::plugins::snippets::search_with_entries(query, &snapshot.entries))
                     .unwrap_or_default(),
@@ -1294,6 +1310,18 @@ impl InstalledLauncherProviders {
     ) -> Result<Vec<Action>, String> {
         use multi_launcher::plugin::Plugin;
         let name = plugin.name();
+        if name == "snippets" {
+            if !snippet_query(query) { return Ok(Vec::new()); }
+            if let Some(action) = multi_launcher::plugins::snippets::bare_dialog_opener(query) {
+                return Ok(vec![action]);
+            }
+            let owner = self.snippets_owner().ok_or_else(|| "The snippet catalog has not loaded".to_owned())?;
+            let snapshot = owner.snapshot();
+            if !snapshot.healthy && !owner.allows_initial_create(&snapshot) {
+                return Err("The snippet catalog is unavailable".to_owned());
+            }
+            return Ok(projected_snippet_actions(query, &snapshot.entries, None));
+        }
         // These providers construct results from immutable configuration and
         // query text. Stateful providers use their snapshot APIs below.
         macro_rules! stateless {
@@ -3024,7 +3052,74 @@ mod tests {
         assert!(commands.iter().any(|action| action.action == "query:cs"));
         assert!(commands.iter().any(|action| action.action == "query:cs add "));
         assert!(commands.iter().any(|action| action.action == "query:cs edit"));
-        assert!(!commands.iter().any(|action| action.action == "query:cs rm " || action.action == "query:cs list"));
+        assert!(commands.iter().any(|action| action.action == "query:cs rm "));
+        assert!(commands.iter().any(|action| action.action == "query:cs list"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn snippets_snapshot_preserves_stock_adjacent_prefix_and_filters() {
+        use multi_launcher::plugins::snippets::{SnippetEntry, search_with_entries};
+        let entry = |alias: &str| SnippetEntry {
+            alias: alias.into(), text: "body".into(), hide_contents: false,
+            prompt_for_fields: false, fields: Vec::new(), tags: vec!["work".into()],
+        };
+        let entries = vec![entry("foo"), entry("bar")];
+        let enabled = HashSet::from(["snippets".to_owned()]);
+        let caps = HashMap::from([("snippets".to_owned(), vec!["search".to_owned()])]);
+        let no_search = HashMap::from([("snippets".to_owned(), Vec::new())]);
+        for query in ["cs", "csfoo", "CSfoo", "cs list foo", "cs edit foo", "cs rm foo", "id:snippet:run:foo csfoo"] {
+            let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+            let expected = multi_launcher::common::query::apply_action_filters(search_with_entries(&effective, &entries), &filters);
+            let rows = super::snippets_named_rows(query, &entries, Some(&enabled), Some(&caps));
+            assert_eq!(rows, expected, "{query}");
+            assert!(super::snippets_named_rows(query, &entries, Some(&HashSet::new()), None).is_empty());
+            assert!(super::snippets_named_rows(query, &entries, Some(&enabled), Some(&no_search)).is_empty());
+        }
+        assert_eq!(super::snippets_named_rows("csfoo", &entries, None, None)[0].action, "snippet:run:foo");
+        assert!(super::snippets_named_rows("unrelated", &entries, None, None).is_empty());
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        assert!(providers.retained_projection(&super::SnippetsBare::default(), "unrelated").unwrap().is_empty());
+        assert!(providers.retained_projection(&super::SnippetsBare::default(), "csfoo").is_err());
+        assert_eq!(providers.retained_projection(&super::SnippetsBare::default(), "cs").unwrap()[0].action, "snippet:dialog");
+    }
+
+    #[::core::prelude::v1::test]
+    fn snippets_remove_projection_requires_a_unique_exact_stock_row() {
+        use multi_launcher::plugins::snippets::{SnippetEntry, search_with_entries};
+        let entry = SnippetEntry { alias: "foo".into(), text: "body".into(), hide_contents: false,
+            prompt_for_fields: false, fields: Vec::new(), tags: Vec::new() };
+        let entries = vec![entry.clone()];
+        let stock = search_with_entries("cs rm foo", &entries);
+        assert_eq!(super::filter_projected_snippet_actions(stock.clone(), &entries, None), stock);
+        let mut forged = stock[0].clone();
+        forged.label = "Remove snippet other".into();
+        assert!(super::filter_projected_snippet_actions(vec![forged], &entries, None).is_empty());
+        assert!(super::filter_projected_snippet_actions(stock, &[entry.clone(), entry], None).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn snippets_saved_provider_refreshes_adjacent_queries_without_unrelated_publication() {
+        use multi_launcher::plugins::snippets::{SnippetEntry, SnippetSearchOwner, search_with_entries};
+        use std::sync::Arc;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let entries = vec![SnippetEntry { alias: "foo".into(), text: "body".into(), hide_contents: false,
+            prompt_for_fields: false, fields: Vec::new(), tags: Vec::new() }];
+        std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let owner = SnippetSearchOwner::open(&path, Arc::new(|| {}));
+        assert!(owner.snapshot().healthy);
+        let provider = super::SnippetsBare::default();
+        *provider.owner.lock().unwrap() = Some(owner);
+        let enabled = HashSet::from(["snippets".to_owned()]);
+        let no_search = HashMap::from([("snippets".to_owned(), Vec::new())]);
+        assert!(super::search_routed([&provider as &dyn multi_launcher::plugin::Plugin], "unrelated", Some(&enabled), None).is_empty());
+        assert!(provider.projected.lock().unwrap().is_none());
+        for query in ["csfoo", "CSfoo", "cs list foo", "cs rm foo"] {
+            let rows = super::search_routed([&provider as &dyn multi_launcher::plugin::Plugin], query, Some(&enabled), None);
+            assert_eq!(rows.into_iter().map(|(_, action)| action).collect::<Vec<_>>(), search_with_entries(query, &entries));
+            assert!(super::search_routed([&provider as &dyn multi_launcher::plugin::Plugin], query, Some(&HashSet::new()), None).is_empty());
+            assert!(super::search_routed([&provider as &dyn multi_launcher::plugin::Plugin], query, Some(&enabled), Some(&no_search)).is_empty());
+        }
     }
 
     #[test]

@@ -11,9 +11,10 @@ use multi_launcher::plugins::folders::{self, FolderEntry};
 use multi_launcher::plugins::omni_search::OmniSource;
 use std::time::Instant;
 use super::super::search_providers;
+use super::super::calculator_search::DashboardScalar;
 
 /// A result card's full typed settings are part of its publication authority.
-/// Query List admits only checked documents, folders, bookmarks and Calendar searches, never Fill.
+/// Query List runs checked provider rows and never offers Fill.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Spec {
     Pinned(PinnedQueryResultsConfig),
@@ -208,6 +209,7 @@ impl StaticEngine {
 
 #[derive(Clone)]
 enum Engine {
+    Calculator { settings: Option<serde_json::Value>, epoch: Arc<AtomicU64>, revision: u64 },
     Static(StaticEngine),
     QueryWeb(search_providers::WebProvider),
     QueryStatic { primary: &'static str, engines: Vec<StaticEngine>, panel: bool, settings: Arc<AtomicU64>, revision: u64 },
@@ -232,6 +234,7 @@ enum Engine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stamp {
+    Calculator(u64, bool),
     Static,
     QueryStatic(u8, u64),
     Calendar(u64),
@@ -335,6 +338,14 @@ impl Provider {
             && multi_launcher::settings::provider_search_capability_enabled(
                 root.enabled_capabilities.as_ref(), id), |engines| !engines.is_empty() || query_panel);
         let engine = match id {
+            "calculator" if enabled && matches!(cfg, Spec::Pinned(_) | Spec::QueryList(_))
+                && !root.plugin_membership_uncertain && !root.pending_search_save.pending_for(id)
+                && providers.plugins().filter(|plugin| plugin.name() == id).count() == 1 =>
+                Engine::Calculator {
+                    settings: root.search_catalog.calculator_settings.clone(),
+                    epoch: root.favorite_effect_settings_epoch.clone(),
+                    revision: root.favorite_effect_settings_epoch.load(Ordering::Acquire),
+                },
             _ if query_web.is_some() => query_web
                 .filter(|provider| enabled && !root.plugin_membership_uncertain
                     && !root.pending_search_save.pending_for(id)
@@ -402,6 +413,10 @@ impl Provider {
         }
         let folders = || self.watch.folders_revision.load(Ordering::Acquire);
         match &self.engine {
+            Engine::Calculator { settings, epoch, revision } if epoch.load(Ordering::Acquire) == *revision =>
+                Stamp::Calculator(*revision, settings.as_ref().and_then(|value| value.get("save_on_enter"))
+                    .and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Engine::Calculator { .. } => Stamp::Unavailable,
             Engine::Static(_) => Stamp::Static,
             Engine::QueryWeb(_) => Stamp::Static,
             Engine::QueryStatic { engines, panel, settings, revision, .. } if settings.load(Ordering::Acquire) == *revision =>
@@ -481,6 +496,11 @@ impl Provider {
     }
 
     fn query_with_stores(&self, config: &Spec, store: &str, bookmark_store: &str) -> Result<Vec<Arc<Row>>, String> {
+        self.project(config, store, bookmark_store, &mut None)
+    }
+
+    fn project(&self, config: &Spec, store: &str, bookmark_store: &str,
+        scalar: &mut Option<DashboardScalar>) -> Result<Vec<Arc<Row>>, String> {
         // Keep the raw records from the very same provider read. An alias can
         // conceal a changed label even before the catalog watcher catches up.
         let mut folders = None;
@@ -492,6 +512,14 @@ impl Provider {
         let mut panel_row = None;
         let (actions, projection) =
             config.query_results(self.enabled, |id, query| match &self.engine {
+                Engine::Calculator { settings, epoch, revision } if id == "calculator"
+                    && matches!(config, Spec::Pinned(_) | Spec::QueryList(_))
+                    && epoch.load(Ordering::Acquire) == *revision => {
+                    // The card filters after projection. Stock history still records
+                    // a successful evaluation when the filter hides its row.
+                    *scalar = DashboardScalar::project(query, settings.as_ref());
+                    Ok((scalar.iter().map(|value| value.action.clone()).collect(), None))
+                }
                 Engine::Static(engine) if engine.name() == id => Ok((engine.search(query), None)),
                 Engine::QueryWeb(provider) if matches!(config, Spec::QueryList(_)) && provider.plugin().name() == id =>
                     Ok((provider.plugin().search(query), None)),
@@ -616,6 +644,9 @@ impl Provider {
                     query_web_source(*provider, list, index, &action)
                 });
                 let source = source.or_else(|| {
+                    scalar.as_ref().filter(|value| value.action == action).cloned().map(RowSource::Calculator)
+                });
+                let source = source.or_else(|| {
                     let Engine::Static(engine) = self.engine else { return None; };
                     static_engine_copy(engine, &action).map(RowSource::StaticCopy)
                 });
@@ -728,6 +759,7 @@ impl std::fmt::Debug for QueryCalendar {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RowSource {
+    Calculator(DashboardScalar),
     StaticCopy(String),
     QueryWeb { provider: search_providers::WebProvider, command: ExternalCommand },
     QueryStaticCopy(StaticEngine, String),
@@ -971,6 +1003,16 @@ impl Card {
         self.last = Instant::now();
         true
     }
+
+    fn publish_refresh(&mut self, ticket: &Arc<Ticket>, result: Publication, installed: Stamp,
+        scalar: Option<DashboardScalar>, append: impl FnOnce(DashboardScalar)) -> bool {
+        let record = result.rows.is_ok() && matches!(installed, Stamp::Calculator(_, false));
+        if !self.publish(ticket, result, installed) { return false; }
+        if record && let Some(value) = scalar.filter(|value| !value.save_on_enter) {
+            append(value);
+        }
+        true
+    }
 }
 
 impl Drop for Card {
@@ -1198,6 +1240,7 @@ impl Origin {
     }
 
     pub(in crate::gpui_frontend) fn dashboard_static_copy_query(&self) -> Option<&str> {
+        if self.calculator_scalar().is_some() { return Some(&self.action().label); }
         self.static_copy_text()?;
         let engine = match (&self.publication.provider.engine, self.row.source.as_ref()?) {
             (Engine::Static(engine), RowSource::StaticCopy(_)) => *engine,
@@ -1354,7 +1397,27 @@ impl Origin {
             && self.web_query_matches_slots(&snapshot.slots)
     }
 
+    pub(in crate::gpui_frontend) fn calculator_scalar(&self) -> Option<&DashboardScalar> {
+        let RowSource::Calculator(scalar) = self.row.source.as_ref()? else { return None; };
+        let Stamp::Calculator(_, save_on_enter) = self.publication.stamp else { return None; };
+        (self.authority.load(Ordering::Acquire)
+            && self.published_row() && self.index == 0
+            && self.publication.provider.stamp() == self.publication.stamp
+            && matches!(self.scope.config.as_ref(), Spec::Pinned(_) | Spec::QueryList(_))
+            && self.scope.config.engine() == Some("calculator")
+            && self.scope.config.click() == ClickBehavior::RunAction
+            && scalar.save_on_enter == save_on_enter && &scalar.action == self.action()
+            && super::super::calculator_search::scalar_expression(self.scope.config.query()).as_deref()
+                == Some(scalar.expression.as_str()))
+            .then_some(scalar)
+    }
+
+    pub(in crate::gpui_frontend) fn calculator_query_matches(&self, query: &str) -> bool {
+        self.scope.config.query() == query && self.calculator_scalar().is_some()
+    }
+
     pub(in crate::gpui_frontend) fn static_copy_text(&self) -> Option<&str> {
+        if let Some(scalar) = self.calculator_scalar() { return Some(&scalar.result); }
         let (engine, text) = match (self.row.source.as_ref()?, &self.publication.provider.engine) {
             (RowSource::StaticCopy(text), Engine::Static(engine)) => (*engine, text),
             (RowSource::QueryStaticCopy(engine, text), Engine::QueryStatic { engines, .. })
@@ -1686,17 +1749,18 @@ impl RootWindow {
         card.requested = false;
         let config = scope.config.clone();
         let work = cx.background_executor().spawn(async move {
-            let rows = provider.query(&config);
-            Publication {
+            let mut scalar = None;
+            let rows = provider.project(&config, folders::FOLDERS_FILE, bookmarks::BOOKMARKS_FILE, &mut scalar);
+            (Publication {
                 config,
                 provider,
                 stamp,
                 rows,
-            }
+            }, scalar)
         });
         let scope = scope.clone();
         cx.spawn(async move |root, cx| {
-            let publication = work.await;
+            let (publication, scalar) = work.await;
             let _ = root.update(cx, |root, cx| {
                 let live = !root.restart_admission.is_fenced()
                     && Arc::ptr_eq(&root.dashboard_source, &scope.source)
@@ -1724,7 +1788,8 @@ impl RootWindow {
                     card.retire();
                 } else {
                     let prior = card.publication.clone();
-                    if card.publish(&ticket, publication, installed)
+                    let mut history = None;
+                    if card.publish_refresh(&ticket, publication, installed, scalar, |value| history = Some(value))
                         && matches!(scope.config.as_ref(), Spec::QueryList(_))
                         && let Some(prior) = prior
                         && !prior.visible().is_empty()
@@ -1735,6 +1800,9 @@ impl RootWindow {
                             &scope.slot,
                             prior.visible().iter().map(|row| row.key.as_str()),
                         );
+                    }
+                    if let Some(value) = history {
+                        root.record_dashboard_calculation(value, cx);
                     }
                 }
                 cx.notify();
@@ -2317,6 +2385,110 @@ mod tests {
             engine: Engine::Unavailable,
             watch: Arc::new(omni_search::AssociationWatch::default()),
             actions: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn calculator_provider(save_on_enter: bool, epoch: &Arc<AtomicU64>) -> Provider {
+        Provider {
+            engine: Engine::Calculator {
+                settings: Some(serde_json::json!({ "save_on_enter": save_on_enter })),
+                epoch: epoch.clone(),
+                revision: epoch.load(Ordering::Acquire),
+            },
+            ..provider()
+        }
+    }
+
+    #[test]
+    fn calculator_refresh_records_once_only_after_acceptance_even_when_filtered() {
+        use std::cell::Cell;
+        for save in [false, true] {
+            for spec in [
+                Spec::Pinned(Config { engine: "calculator".into(), query: "=2+3 kind:folder".into(), ..Default::default() }),
+                Spec::QueryList(super::QueryListConfig { query: "=2+3 kind:folder".into(), ..Default::default() }),
+            ] {
+                let epoch = Arc::new(AtomicU64::new(7));
+                let owner = calculator_provider(save, &epoch);
+                let stamp = owner.stamp();
+                assert_ne!(stamp, calculator_provider(!save, &epoch).stamp());
+                let mut card = Card::new(1, &spec);
+                let ticket = Arc::new(Ticket { stamp, generation: 1 });
+                card.pending = Some(ticket.clone());
+                let config = card.config.clone();
+                let refresh = |card: &mut Card, ticket: &Arc<Ticket>, append: &dyn Fn(super::DashboardScalar)| {
+                    let mut scalar = None;
+                    let rows = owner.project(&config, "", "", &mut scalar).unwrap();
+                    assert!(rows.is_empty());
+                    assert_eq!(scalar.as_ref().unwrap().result, "5");
+                    let result = Publication { config: config.clone(), provider: owner.clone(), stamp, rows: Ok(rows) };
+                    card.publish_refresh(ticket, result, owner.stamp(), scalar, append)
+                };
+                let records = Cell::new(0);
+                let count = |_| records.set(records.get() + 1);
+                let stale = Arc::new(Ticket { stamp, generation: 1 });
+                assert!(!refresh(&mut card, &stale, &count));
+                assert_eq!(records.get(), 0);
+                assert!(refresh(&mut card, &ticket, &count));
+                assert!(!refresh(&mut card, &ticket, &count));
+                assert_eq!(records.get(), if save { 0 } else { 1 });
+            }
+        }
+    }
+
+    #[test]
+    fn calculator_rows_bind_run_copy_and_fill_to_exact_settings_and_query() {
+        use super::{Origin, Scope, SlotIdentity, Source};
+        use crate::gpui_frontend::wake::HashWakeSignal;
+        let dir = tempfile::tempdir().unwrap();
+        let mut dashboard = multi_launcher::settings::DashboardSettings::default();
+        dashboard.enabled = false;
+        dashboard.config_path = Some(dir.path().join("dashboard.json").to_string_lossy().into_owned());
+        let source = Arc::new(Source::start(dashboard, true, dir.path().join("clipboard.json"),
+            Arc::new(HashWakeSignal::default())));
+        let query = "= 7 + 5 !kind:folder";
+        for spec in [
+            Spec::Pinned(Config { engine: "calculator".into(), query: query.into(),
+                click_behavior: ClickBehavior::FillQuery, ..Default::default() }),
+            Spec::Pinned(Config { engine: "calculator".into(), query: query.into(),
+                click_behavior: ClickBehavior::RunAction, ..Default::default() }),
+            Spec::QueryList(super::QueryListConfig { query: query.into(), count: 1, ..Default::default() }),
+        ] {
+            let epoch = Arc::new(AtomicU64::new(3));
+            let provider = calculator_provider(true, &epoch);
+            let stamp = provider.stamp();
+            let config = Arc::new(spec);
+            let rows = provider.query(&config).unwrap();
+            let row = rows[0].clone();
+            let origin = Origin {
+                scope: Scope {
+                    source: source.clone(),
+                    slot: SlotIdentity::Id { id: "calc".into(), widget: "query_list".into(), occurrence: 0 },
+                    config: config.clone(), generation: 1, epoch: 1, revision: 1,
+                },
+                authority: Arc::new(super::AtomicBool::new(true)),
+                index: 0, row,
+                publication: Arc::new(Publication { config: config.clone(), provider: provider.clone(), stamp, rows: Ok(rows) }),
+            };
+            assert!(origin.offered(true, stamp, || false));
+            assert_eq!(origin.action().label, "7 + 5 = 12");
+            if config.click() == ClickBehavior::FillQuery {
+                assert_eq!(query_set_outcome_text(&fill_query(origin.action())), Some("7 + 5 = 12"));
+                assert!(origin.static_copy_text().is_none());
+                assert!(origin.calculator_scalar().is_none());
+            } else {
+                assert_eq!(origin.static_copy_text(), Some("12"));
+                assert_eq!(origin.dashboard_static_copy_query(), Some("7 + 5 = 12"));
+                assert!(origin.calculator_query_matches(query));
+                assert!(!origin.calculator_query_matches("= 7 + 5"));
+                let mut stale = origin.clone();
+                stale.index = 1;
+                assert!(stale.calculator_scalar().is_none());
+            }
+            epoch.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(provider.stamp(), Stamp::Unavailable);
+            assert!(!origin.offered(true, provider.stamp(), || false));
+            assert!(origin.static_copy_text().is_none());
+            assert!(provider.query(&config).is_err());
         }
     }
 

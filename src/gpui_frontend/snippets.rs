@@ -81,6 +81,7 @@ fn mask_after_privacy_change(kind: DraftKind, was_hidden: bool, hidden: bool) ->
 }
 
 const PLACEHOLDER_EXAMPLE: &str = "Example — Hello {{name}}. Your appointment is on {{date}}. Today is {{sys.date}}.";
+const AUTOMATIC_HELP: &str = "Automatic values: {{sys.date}}, {{sys.time}}, {{sys.clipboard}}, {{sys.window_title}}. Date/time default to %Y-%m-%d and %H:%M:%S. Add :<format> to customize. Unavailable clipboard/title values are empty. {{date}} remains an ordinary prompted field.";
 
 fn row_tags(tags: &[String]) -> String {
     tags.iter().map(|tag| format!("#{tag}")).collect::<Vec<_>>().join("  ")
@@ -126,12 +127,21 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
 
 #[derive(Default)]
 pub(super) struct SearchState {
+    pending_enter_remove: std::sync::Weak<AtomicBool>,
     pub pending: bool,
     pub membership_epoch: Arc<AtomicU64>,
     pub wake: Arc<HashWakeSignal>,
     pub projection: Option<(String, String, snippets::SnippetSearchSnapshot)>,
     pub published: Option<(String, String, u64, snippets::SnippetSearchSnapshot)>,
     pub request_epoch: Arc<AtomicU64>,
+}
+
+impl SearchState {
+    pub(super) fn selection_changed(&mut self) {
+        if let Some(lease) = std::mem::take(&mut self.pending_enter_remove).upgrade() {
+            lease.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl RootWindow {
@@ -2566,8 +2576,7 @@ impl SnippetsView {
         panel = panel.child(div().text_sm().whitespace_normal().child(
             r"Turn on Prompt for Fields to request values for {{field}} before copying. Use \{{field}} for literal braces."))
             .child(div().text_sm().whitespace_normal().child(PLACEHOLDER_EXAMPLE))
-            .child(div().text_sm().whitespace_normal().child(
-                "{{date}} asks for input. Automatic values include {{sys.date}}, {{sys.time}}, {{sys.clipboard}} and {{sys.window_title}}."));
+            .child(div().text_sm().whitespace_normal().child(AUTOMATIC_HELP));
         panel = panel.child(Label::new(tag_heading(edit.tags.len())))
             .child(div().text_sm().whitespace_normal().child(
                 "Tags are searchable labels. Adding or removing them leaves the snippet text unchanged."));
@@ -2929,7 +2938,7 @@ impl RootWindow {
                 root.search_catalog.providers.install_snippets_owner(owner);
                 let query = root.query.read(cx).value().to_string();
                 let (effective, _) = multi_launcher::common::query::split_action_filters(&query);
-                if effective.split_whitespace().next().is_some_and(|head| head.eq_ignore_ascii_case("cs")) {
+                if search_providers::snippet_query(&effective) {
                     root.refresh_launcher_results_with_viewport(query, false, cx);
                 }
                 cx.notify();
@@ -2939,7 +2948,7 @@ impl RootWindow {
                 if weak.update(cx, |root, cx| {
                     let query = root.query.read(cx).value().to_string();
                     let (effective, _) = multi_launcher::common::query::split_action_filters(&query);
-                    if effective.split_whitespace().next().is_some_and(|head| head.eq_ignore_ascii_case("cs")) {
+                    if search_providers::snippet_query(&effective) {
                         root.refresh_launcher_results_with_viewport(query, false, cx);
                         cx.notify();
                     } else if root.dashboard_needs_clipboard_snippets(cx) {
@@ -3595,7 +3604,7 @@ mod tests {
     }
     #[test]
     fn snippet_browser_authoring_hints_match_tag_limits_and_placeholder_behavior() {
-        use super::{MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, PLACEHOLDER_EXAMPLE};
+        use super::{AUTOMATIC_HELP, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TAGS, PLACEHOLDER_EXAMPLE};
         assert_eq!(super::tag_heading(2), "Tags (2/16)");
         assert_eq!(super::tag_placeholder(), "Add a tag (up to 64 characters)");
         let mut tags: Vec<_> = (1..MAX_SNIPPET_TAGS).map(|i| i.to_string()).collect();
@@ -3605,6 +3614,10 @@ mod tests {
         assert!(super::add_normalized_tag(&mut tags, "extra").is_err());
         let fields = super::discover_template(PLACEHOLDER_EXAMPLE, &[]).unwrap();
         assert_eq!(fields.keys, ["name", "date"]);
+        for hint in ["{{sys.date}}", "{{sys.time}}", "{{sys.clipboard}}", "{{sys.window_title}}",
+            "%Y-%m-%d", "%H:%M:%S", ":<format>", "Unavailable clipboard/title values are empty", "{{date}} remains an ordinary prompted field"] {
+            assert!(AUTOMATIC_HELP.contains(hint));
+        }
     }
 
     #[test]

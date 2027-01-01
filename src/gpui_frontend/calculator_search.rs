@@ -16,6 +16,12 @@ pub(super) fn enabled(plugins: Option<&HashSet<String>>, caps: Option<&HashMap<S
 }
 
 impl RootWindow {
+    pub(super) fn record_dashboard_calculation(&mut self, value: DashboardScalar, cx: &mut Context<Self>) {
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.calculator_search.dashboard_writes.push_back((value, permit));
+        self.start_pending_calculator_search(cx);
+    }
+
     pub(super) fn retire_calculator_membership(&mut self) {
         self.calculator_search.retire_membership();
         self.retire_dashboard_pending_quick_tool();
@@ -23,6 +29,26 @@ impl RootWindow {
 
     pub(super) fn start_pending_calculator_search(&mut self, cx: &mut Context<Self>) {
         if self.calculator_search.active {
+            return;
+        }
+        // Serialize accepted card publications with Search so an immediate
+        // history read cannot overtake a write or reorder two cards.
+        if let Some((value, permit)) = self.calculator_search.begin_dashboard_write() {
+            let task = cx.background_executor().spawn(async move {
+                let _permit = permit;
+                value.append_on_refresh();
+            });
+            cx.spawn(async move |root, cx| {
+                task.await;
+                let _ = root.update(cx, |root, cx| {
+                    root.calculator_search.active = false;
+                    if root.restart_status.as_deref() == Some(SEARCH_PENDING_STATUS) {
+                        root.restart_status = None;
+                    }
+                    root.start_pending_calculator_search(cx);
+                    cx.notify();
+                });
+            }).detach();
             return;
         }
         let Some(pending) = self.calculator_search.pending.take() else {
@@ -140,6 +166,7 @@ impl RootWindow {
 #[derive(Default)]
 pub(super) struct SearchOwner {
     pub active: bool,
+    dashboard_writes: std::collections::VecDeque<(DashboardScalar, super::EffectPermit)>,
     active_request: Option<SearchRequest>,
     pub pending: Option<PendingSearch>,
     history: Option<HistoryReceipt>,
@@ -201,6 +228,13 @@ struct SearchRequest {
 }
 
 impl SearchOwner {
+    fn begin_dashboard_write(&mut self) -> Option<(DashboardScalar, super::EffectPermit)> {
+        if self.active { return None; }
+        let write = self.dashboard_writes.pop_front()?;
+        self.active = true;
+        Some(write)
+    }
+
     pub(super) fn defer_saved_query(&mut self, pending: super::saved_query::Pending) {
         self.saved_query = Some(pending);
     }
@@ -257,7 +291,7 @@ impl SearchOwner {
     fn pending_current(&self, pending: &PendingSearch) -> bool { pending.membership_revision == self.membership_revision }
 
     fn begin(&mut self, pending: &PendingSearch) -> Option<SearchRequest> {
-        if self.active || !self.pending_current(pending) { return None; }
+        if self.active || !self.dashboard_writes.is_empty() || !self.pending_current(pending) { return None; }
         let issued = SearchRequest { generation: pending.generation, query: pending.query.clone(), membership_revision: pending.membership_revision };
         self.active = true;
         self.active_request = Some(issued.clone());
@@ -427,6 +461,41 @@ fn configured_calculator(settings: Option<&serde_json::Value>) -> CalculatorPlug
         plugin.apply_settings(settings);
     }
     plugin
+}
+
+/// A read-only Dashboard projection of one stock Calculator result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DashboardScalar {
+    pub(super) action: Action,
+    pub(super) result: String,
+    pub(super) expression: String,
+    pub(super) save_on_enter: bool,
+}
+
+impl DashboardScalar {
+    pub(super) fn project(query: &str, settings: Option<&serde_json::Value>) -> Option<Self> {
+        let expression = scalar_expression(query)?;
+        let (effective, filters) = multi_launcher::common::query::split_action_filters(query);
+        let calculator = configured_calculator(settings);
+        let (action, _) = calculator.project_scalar(&effective)?;
+        let metadata = multi_launcher::common::query::ActionFilterMetadata::from_action(&action);
+        if !multi_launcher::common::query::action_matches_filters(&metadata, &filters) {
+            return None;
+        }
+        let result = classify("calculator", query, &action)?.result;
+        Some(Self { action, result, expression, save_on_enter: calculator.save_on_enter() })
+    }
+
+    /// The caller owns publication admission and performs this work off the UI thread.
+    pub(super) fn append_on_refresh(&self) {
+        self.append_on_refresh_with(|entry| append_entry(CALC_HISTORY_FILE, entry, MAX_ENTRIES));
+    }
+
+    fn append_on_refresh_with(&self, append: impl FnOnce(HistoryEntry) -> anyhow::Result<()>) {
+        if !self.save_on_enter {
+            let _ = append(HistoryEntry { expr: self.expression.clone(), result: self.result.clone() });
+        }
+    }
 }
 
 /// A terminal, read-only Calculator result. The stock search normally appends
@@ -758,6 +827,63 @@ mod tests {
     use super::{classify, classify_dropcalc, explicit_dropcalc_copy, scalar_expression};
     use multi_launcher::actions::Action;
     use multi_launcher::commands::ActivationSource;
+
+    #[::core::prelude::v1::test]
+    fn dashboard_history_writes_precede_immediate_search_in_publication_order() {
+        let admission = std::sync::Arc::new(crate::gpui_restart::RestartAdmission::default());
+        let mut owner = super::SearchOwner::default();
+        for query in ["= 6 * 7", "= 10 + 1"] {
+            let scalar = super::DashboardScalar::project(query, None).unwrap();
+            owner.dashboard_writes.push_back((scalar, admission.admit().unwrap()));
+        }
+        owner.enqueue("= history".into(), 8, Vec::new(), 0);
+        let pending = owner.pending.take().unwrap();
+        for result in ["42", "11"] {
+            assert!(owner.begin(&pending).is_none());
+            let (scalar, _permit) = owner.begin_dashboard_write().unwrap();
+            assert_eq!(scalar.result, result);
+            assert!(owner.begin_dashboard_write().is_none());
+            assert!(owner.begin(&pending).is_none());
+            owner.active = false;
+        }
+        assert!(owner.begin(&pending).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_scalar_projects_stock_actions_and_filters_without_history_effects() {
+        use super::{DashboardScalar, configured_calculator};
+        for save in [false, true] {
+            let settings = serde_json::json!({"save_on_enter": save});
+            for query in ["= 6 * 7", "id:calc:42 = 6 * 7", "kind:calculator = 6 * 7"] {
+                let projected = DashboardScalar::project(query, Some(&settings)).unwrap();
+                let (effective, _) = multi_launcher::common::query::split_action_filters(query);
+                let (stock, _) = configured_calculator(Some(&settings)).project_scalar(&effective).unwrap();
+                assert_eq!(projected.action, stock);
+                assert_eq!(projected.result, "42");
+                assert_eq!(projected.expression, "6 * 7");
+                assert_eq!(projected.save_on_enter, save);
+            }
+        }
+        for query in ["id:calc:43 = 6 * 7", "!kind:calculator = 6 * 7", "= history", "calc pad", "= ("] {
+            assert!(DashboardScalar::project(query, None).is_none(), "{query}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn dashboard_history_is_best_effort_and_only_immediate_mode_writes() {
+        use super::{DashboardScalar, HistoryEntry};
+        use std::cell::RefCell;
+        let entries = RefCell::new(Vec::new());
+        for save in [false, true] {
+            let settings = serde_json::json!({"save_on_enter": save});
+            let scalar = DashboardScalar::project("= 6 * 7", Some(&settings)).unwrap();
+            scalar.append_on_refresh_with(|entry| {
+                entries.borrow_mut().push(entry);
+                anyhow::bail!("simulated history failure")
+            });
+        }
+        assert_eq!(*entries.borrow(), [HistoryEntry { expr: "6 * 7".into(), result: "42".into() }]);
+    }
 
     #[test]
     fn gesture_scalar_requires_exact_first_terminal_calculator_and_save_mode() {

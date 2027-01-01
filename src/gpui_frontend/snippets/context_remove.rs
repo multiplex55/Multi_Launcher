@@ -3,10 +3,12 @@ use super::*;
 use multi_launcher::universal_actions::{ActionSafety, ActionTarget, action_ids};
 
 #[derive(Clone)]
-pub(in crate::gpui_frontend) struct ContextSnippetRemoveTarget(NamedEditWitness);
+pub(in crate::gpui_frontend) struct ContextSnippetRemoveTarget {
+    witness: NamedEditWitness,
+}
 
 impl PartialEq for ContextSnippetRemoveTarget {
-    fn eq(&self, other: &Self) -> bool { self.0.same(&other.0) }
+    fn eq(&self, other: &Self) -> bool { self.witness.same(&other.witness) }
 }
 impl Eq for ContextSnippetRemoveTarget {}
 impl std::fmt::Debug for ContextSnippetRemoveTarget {
@@ -36,16 +38,71 @@ fn capture_remove_key(key: &str, held: bool) -> bool {
 }
 
 impl RootWindow {
+    fn direct_snippet_remove_witness(&self, receipt: &ContextFavoriteReceipt, cx: &App) -> Option<NamedEditWitness> {
+        let query = &receipt.invocation.history_query;
+        if !self.snippets_membership_enabled() || self.plugin_membership_uncertain
+            || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending)
+            || !receipt.matches(&self.launcher_results, self.query.read(cx).value().as_str(),
+                self.root_visibility.request_revision.load(Ordering::Acquire))
+            || !matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
+        { return None; }
+        let (raw, effective, generation, snapshot) = self.snippets_search.published.as_ref()?;
+        let owner = self.search_catalog.providers.snippets_owner()?;
+        let action = &receipt.result.action;
+        let Command::Storage(multi_launcher::commands::StorageCommand::SnippetRemove(alias)) = parse_action(action).ok()? else { return None; };
+        if raw != query || *generation != receipt.generation
+            || *effective != multi_launcher::common::query::split_action_filters(query).0
+            || action.args.is_some() || action.desc != "Snippet" || action.label != format!("Remove snippet {alias}")
+            || action.action != format!("snippet:remove:{alias}")
+            || self.launcher_results.actions.iter().filter(|row| &row.action == action).count() != 1
+            || !named_row_is_current(query, action, snapshot, Some(&owner), self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+        { return None; }
+        let index = exact_named_index(&snapshot.entries, &snapshot.entries, &alias)?;
+        Some(NamedEditWitness { entry: snapshot.entries[index].clone(), snapshot: snapshot.clone(), owner })
+    }
+
+    pub(in crate::gpui_frontend) fn start_direct_snippet_remove(&mut self, generation: u64, row: usize,
+        source: ActivationSource, origin: LauncherResultActivationOrigin, query: String, result: LauncherSearchResult,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if !ordinary_result_activation_is_supported(origin, source)
+            || !self.launcher_result_activation_is_live(origin, window, cx)
+            || (source == ActivationSource::Enter && self.launcher_results.enter_target(&query) != Some((generation, row)))
+        { return; }
+        let previous_focus = window.focused(cx).filter(|focus| self.focus_handle.contains(focus, window));
+        self.retire_context_favorite();
+        let receipt = ContextFavoriteReceipt {
+            serial: self.context_favorite_serial, generation, row,
+            invocation: UniversalActionInvocationContext {
+                history_query: query,
+                root_policy: RootLauncherPolicy::PreserveOrdinaryState,
+                ..UniversalActionInvocationContext::legacy(
+                    if self.launcher_results.layout.grid { ActionSurface::LauncherGrid } else { ActionSurface::LauncherList }, source)
+            },
+            result, host: window.window_handle().window_id(), native: self.native_window,
+            visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            previous_focus, initiating_focus: window.focused(cx), timer_watch: None,
+        };
+        let Some(witness) = self.direct_snippet_remove_witness(&receipt, cx) else { return; };
+        let target = ContextSnippetRemoveTarget { witness };
+        self.start_context_snippet_remove(receipt, target, window, cx);
+    }
+
     pub(in crate::gpui_frontend) fn context_snippet_remove_choice(&self,
         item: &multi_launcher::universal_actions::UniversalAction, receipt: &ContextFavoriteReceipt, cx: &App,
     ) -> Option<context_authoring::Choice> {
         let alias = remove_operation(item, &receipt.result.action)?;
         let witness = self.context_snippet_witness(receipt, &alias, cx)?;
-        Some(context_authoring::Choice::RemoveSnippet(ContextSnippetRemoveTarget(witness)))
+        Some(context_authoring::Choice::RemoveSnippet(ContextSnippetRemoveTarget { witness }))
     }
 
     fn context_snippet_remove_current(&self, receipt: &ContextFavoriteReceipt, target: &ContextSnippetRemoveTarget, cx: &App) -> bool {
-        self.context_snippet_witness(receipt, &target.0.entry.alias, cx).is_some_and(|current| target.0.same(&current))
+        let current = if matches!(receipt.invocation.surface, ActionSurface::LauncherList | ActionSurface::LauncherGrid) {
+            self.direct_snippet_remove_witness(receipt, cx)
+        } else {
+            self.context_snippet_witness(receipt, &target.witness.entry.alias, cx)
+        };
+        current.is_some_and(|current| target.witness.same(&current))
             && self.snippets_view.as_ref().is_none_or(|view| {
                 let view = view.read(cx);
                 !view.loading && !view.pending && !view.rehosting && !view.preview_pending && view.preview_child.is_none()
@@ -123,7 +180,7 @@ impl RootWindow {
                     })
                     .flex().flex_col().gap_2()
                     .child(Label::new(if valid {
-                        format!("Remove {}? This action cannot be undone.", target.0.entry.alias)
+                        format!("Remove {}? This action cannot be undone.", target.witness.entry.alias)
                     } else {
                         "The snippet result changed. Cancel and search again.".into()
                     }))
@@ -179,19 +236,22 @@ impl RootWindow {
     fn submit_context_snippet_remove(&mut self, receipt: ContextFavoriteReceipt, target: ContextSnippetRemoveTarget,
         window: &mut Window, cx: &mut Context<Self>) {
         if !self.context_snippet_remove_current(&receipt, &target, cx) || !self.context_favorite_is_live(&receipt, window, cx) { return; }
-        let Some(candidate) = remove_unique(&target.0.snapshot.entries, &target.0.entry.alias) else { return; };
+        let Some(candidate) = remove_unique(&target.witness.snapshot.entries, &target.witness.entry.alias) else { return; };
         let Some(native) = receipt.native else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let Some(focus) = window.focused(cx) else { return; };
         let lease = Arc::new(AtomicBool::new(true));
+        if receipt.invocation.source == ActivationSource::Enter {
+            self.snippets_search.pending_enter_remove = Arc::downgrade(&lease);
+        }
         let blur = lease.clone();
         let focus_guard = cx.on_blur(&focus, window, move |_, _, _| blur.store(false, Ordering::Release));
         let epoch = self.context_favorite_epoch.clone();
         let admission = self.restart_admission.clone();
         let visibility = self.root_visibility.clone();
         let membership = self.snippet_membership_guard();
-        let owner = target.0.owner.clone();
-        let snapshot = target.0.snapshot.clone();
+        let owner = target.witness.owner.clone();
+        let snapshot = target.witness.snapshot.clone();
         let serial = receipt.serial;
         let revision = receipt.visibility_revision;
         #[cfg(windows)]
@@ -233,6 +293,16 @@ mod tests {
     use super::*;
     use multi_launcher::universal_actions::{ActionAvailability, ActionPresentationOverride, ActionResolutionContext,
         ActionTargetResolver, ActionTargetResolverContext, UniversalActionRegistry};
+
+    #[::core::prelude::v1::test]
+    fn snippet_selection_change_revokes_waiting_enter_removal() {
+        let mut state = SearchState::default();
+        let lease = Arc::new(AtomicBool::new(true));
+        state.pending_enter_remove = Arc::downgrade(&lease);
+        state.selection_changed();
+        assert!(!lease.load(Ordering::Acquire));
+        assert!(state.pending_enter_remove.upgrade().is_none());
+    }
 
     #[::core::prelude::v1::test]
     fn context_snippet_remove_suppresses_held_confirmation_keys() {

@@ -3753,10 +3753,22 @@ fn result_menu_return_focus<T>(
 }
 
 impl ContextFavoriteReceipt {
+    fn is_direct_snippet_remove(&self) -> bool {
+        let action = &self.result.action;
+        let Ok(Command::Storage(StorageCommand::SnippetRemove(alias))) = parse_action(action) else { return false; };
+        matches!(&self.result.origin, LauncherResultOrigin::Provider(name) if name == "snippets")
+            && !alias.trim().is_empty() && action.args.is_none() && action.desc == "Snippet"
+            && action.label == format!("Remove snippet {alias}") && action.action == format!("snippet:remove:{alias}")
+    }
+
     fn matches(&self, results: &LauncherSearchResults, query: &str, revision: u64) -> bool {
         self.visibility_revision == revision
             && match (self.invocation.surface, self.invocation.source) {
                 (ActionSurface::ContextMenu, ActivationSource::Click) => true,
+                (ActionSurface::LauncherList | ActionSurface::LauncherGrid, source @ (ActivationSource::Click | ActivationSource::Enter)) =>
+                    self.is_direct_snippet_remove()
+                        && (self.invocation.surface == ActionSurface::LauncherGrid) == results.layout.grid
+                        && (source != ActivationSource::Enter || results.enter_target(query) == Some((self.generation, self.row))),
                 (ActionSurface::ActionSheet, ActivationSource::Click | ActivationSource::Enter) =>
                     results.enter_target(query) == Some((self.generation, self.row)),
                 _ => false,
@@ -14717,7 +14729,7 @@ impl RootWindow {
                 cx.notify();
                 return true;
             }
-            SearchNavigationDispatch::SelectionChanged => {}
+            SearchNavigationDispatch::SelectionChanged => self.snippets_search.selection_changed(),
         }
 
         self.reconcile_ocr_source(cx);
@@ -17339,6 +17351,12 @@ impl RootWindow {
                 if let Some((entry, snapshot, _)) = self.named_snippet_run_current(&query, &result.action, self.launcher_results.generation) {
                     self.start_plain_snippet_run(result.action, entry, snapshot, query, source, window, cx);
                 }
+            }
+            return;
+        }
+        if result.action.action.starts_with("snippet:remove:") {
+            if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "snippets") {
+                self.start_direct_snippet_remove(generation, index, source, origin, query, result, window, cx);
             }
             return;
         }
@@ -34360,6 +34378,60 @@ mod tests {
             assert!(!receipt.matches(&results, "hash", 4));
             results.replace_test_actions("hash".into(), vec![first, clicked], layout, 2);
             assert!(!receipt.matches(&results, "hash", 4));
+        }
+    }
+
+    #[test]
+    fn direct_snippet_remove_receipt_requires_exact_provider_row_and_enter_selection() {
+        use super::{ActionSurface, ContextFavoriteReceipt, UniversalActionInvocationContext};
+
+        let row = |alias: &str| multi_launcher::actions::Action {
+            label: format!("Remove snippet {alias}"), desc: "Snippet".into(),
+            action: format!("snippet:remove:{alias}"), args: None,
+        };
+        for layout in [ResolvedQueryResultsLayout::new(false, 1), ResolvedQueryResultsLayout::new(true, 3)] {
+            let mut results = LauncherSearchResults::default();
+            results.replace_test_actions("cs rm".into(), vec![row("alpha"), row("beta")], layout, 2);
+            for result in &mut results.actions {
+                result.origin = super::LauncherResultOrigin::Provider("snippets".into());
+            }
+            results.selected = Some(0);
+            let surface = if layout.grid { ActionSurface::LauncherGrid } else { ActionSurface::LauncherList };
+            let mut receipt = ContextFavoriteReceipt {
+                serial: 1, generation: results.generation, row: 1,
+                invocation: UniversalActionInvocationContext {
+                    history_query: "cs rm".into(),
+                    ..UniversalActionInvocationContext::legacy(surface, ActivationSource::Click)
+                },
+                result: results.actions[1].clone(), host: gpui_kit::WindowId::from(1), native: None,
+                visibility_revision: 4, previous_focus: None, initiating_focus: None, timer_watch: None,
+            };
+            assert!(receipt.matches(&results, "cs rm", 4));
+            receipt.invocation.source = ActivationSource::Enter;
+            assert!(!receipt.matches(&results, "cs rm", 4));
+            results.selected = Some(1);
+            assert!(receipt.matches(&results, "cs rm", 4));
+            assert!(!receipt.matches(&results, "cs rm beta", 4));
+            assert!(!receipt.matches(&results, "cs rm", 5));
+            receipt.invocation.source = ActivationSource::Gesture;
+            assert!(!receipt.matches(&results, "cs rm", 4));
+            receipt.invocation.source = ActivationSource::Click;
+            receipt.invocation.surface = if layout.grid { ActionSurface::LauncherList } else { ActionSurface::LauncherGrid };
+            assert!(!receipt.matches(&results, "cs rm", 4));
+            receipt.invocation.surface = surface;
+            receipt.result.origin = super::LauncherResultOrigin::Provider("folders".into());
+            results.actions[1].origin = receipt.result.origin.clone();
+            assert!(!receipt.matches(&results, "cs rm", 4));
+            receipt.result.origin = super::LauncherResultOrigin::Provider("snippets".into());
+            results.actions[1].origin = receipt.result.origin.clone();
+            receipt.result.action.args = Some("unexpected".into());
+            results.actions[1].action = receipt.result.action.clone();
+            assert!(!receipt.matches(&results, "cs rm", 4));
+            receipt.result.action = row("beta");
+            results.actions[1].action = receipt.result.action.clone();
+            assert!(receipt.matches(&results, "cs rm", 4));
+            results.replace_test_actions("cs rm".into(), vec![row("alpha"), row("beta")], layout, 2);
+            assert!(!receipt.matches(&results, "cs rm", 4));
         }
     }
 
