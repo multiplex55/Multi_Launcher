@@ -76,4 +76,5 @@ Use the supplied blocker evidence and prior attempts to avoid repeating failed
 work. Resolve only the assigned complex milestone or diagnostic issue, preserve
 all acceptance criteria, and return control to the orchestrator when finished.
 If unresolved, report the exact blocker. Recommend final_escalation_implementer only for a distinct, evidence-backed independent approach. Do not retry indefinitely.
+Premium escalation is exceptional: require coordinator authorization and a concrete capability limitation or clearly difficult issue. Use prior evidence, avoid duplicate investigation and report concise results. Do not poll or start unrelated work; return routine follow-up to the coordinator for inexpensive routing.
 """

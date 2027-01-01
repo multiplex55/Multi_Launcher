@@ -8,6 +8,6 @@ sandbox_mode = "read-only"
 developer_instructions = """
 Answer the assigned question with concise evidence and exact paths and symbols.
 Reuse existing findings and inspect only the files needed for the answer.
-Keep the checkout read-only. Leave builds, native verification, and Git writes
-to the coordinator. Report genuine uncertainties and finish the assignment.
+Keep the checkout read-only. Leave builds and native verification to the coordinator-authorized verification worker or coordinator; Git writes remain with the coordinator. Report genuine uncertainties and finish the assignment.
+Group related discovery questions in the authorized package; return reusable findings, not full source dumps. Do not poll or repeat completed exploration.
 """

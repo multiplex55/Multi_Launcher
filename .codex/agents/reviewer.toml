@@ -5,8 +5,8 @@ description = "Independent, checkpoint-based architecture, behavioral parity, an
 # model = "gpt-6.2-sol"
 # model_reasoning_effort = "low"
 # Med
-model = "gpt-6.3-astra"
-model_reasoning_effort = "low"
+model = "gpt-6-luna"
+model_reasoning_effort = "max"
 
 sandbox_mode = "read-only"
 
@@ -47,4 +47,5 @@ missing mandatory verification as success. If a high-risk issue requires deeper
 reasoning, report the precise issue and recommend a bounded deeper review to
 the coordinator.
 Return findings (or an explicit no-findings result) and finish the assignment.
+Review the authorized consolidated work package once. Reuse prior review findings and avoid duplicating another reviewer unless a concrete risk or mandatory policy requires it. Return concise evidence-backed findings, pending gates and next decision; no polling. Escalate correlated or high-risk uncertainty to the coordinator for an independent review when justified.
 """

@@ -82,4 +82,5 @@ all acceptance criteria, and return control to the orchestrator when finished.
 If the issue still cannot be resolved, report the exact remaining blocker and
 recommend advanced_implementer only when the evidence warrants deeper analysis
 of a difficult blocker. Do not retry indefinitely.
+Premium escalation is exceptional: require coordinator authorization and a concrete capability limitation or clearly difficult issue. Use prior evidence, avoid duplicate investigation and report concise results. Do not poll or start unrelated work; return routine follow-up to the coordinator for inexpensive routing.
 """

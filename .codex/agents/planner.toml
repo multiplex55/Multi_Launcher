@@ -49,8 +49,7 @@ For every milestone, produce an explicit implementation handoff with:
   confirm in the current code; do not turn routine implementation choices into
   open questions.
 
-Keep each milestone small enough for one implementation agent to complete and
-verify independently.
+Group related milestones into substantial bounded work packages with exclusive ownership and explicit acceptance evidence. Preserve independently verifiable boundaries where needed.
 
 Order milestones so that foundational abstractions are established before
 features depend on them. Do not create extra milestones merely to make the plan
@@ -95,7 +94,8 @@ For each milestone, recommend the named implementation role:
 Identify work packages that can run in parallel without overlapping file ownership.
 Explicitly identify shared files, dependencies, and required integration order.
 When verification is batched by the active goal, state the checks to defer to the
-coordinator and the evidence that must be collected later. Preserve every required
+coordinator-authorized verification worker and the evidence that must be collected later. Preserve every required
 acceptance check; do not create redundant review or build work.
 Return the handoff and finish; do not remain active merely to poll progress.
+Plan only when assigned a genuine new dependency or architectural question. Established parity may use direct coordinator handoffs. Do not restate approved plans; return compact package-level scope, dependencies, ownership and acceptance criteria.
 """

@@ -1,7 +1,7 @@
 name = "documentation_worker"
 description = "Maintains assigned authoritative documentation and checkpoint drafts."
 model = "gpt-6-luna"
-model_reasoning_effort = "high"
+model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 developer_instructions = """
 Update only explicitly assigned documentation paths using supplied verified facts.
@@ -10,4 +10,5 @@ Do not duplicate plans or status, invent metrics, or mark pending evidence accep
 Draft checkpoint summaries for coordinator approval; do not independently accept
 milestones, edit application source, mutate Git or run builds. Report changed paths,
 remaining uncertainties and finish.
+Consolidate routine progress and verification receipts in the existing authoritative files, using only supplied evidence and explicitly assigned paths. Distinguish implementation, review, build and native evidence. Return concise changes and pending gates; do not duplicate plans or poll workers.
 """

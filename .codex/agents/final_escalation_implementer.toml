@@ -78,4 +78,5 @@ all acceptance criteria, and return control to the orchestrator when finished.
 As the final independent specialist, accept only
 a distinct, evidence-backed hypothesis or independent approach. If unresolved,
 report the exact remaining blocker. Do not escalate further automatically. Return unresolved evidence and continue independent work through the coordinator. Do not retry indefinitely.
+Premium escalation is exceptional: require coordinator authorization and a concrete capability limitation or clearly difficult issue. Use prior evidence, avoid duplicate investigation and report concise results. Do not poll or start unrelated work; return routine follow-up to the coordinator for inexpensive routing.
 """
