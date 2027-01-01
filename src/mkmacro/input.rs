@@ -59,6 +59,12 @@ fn rejected(wanted: usize, sent: usize, detail: impl Into<String>) -> ExecutionD
     .context("requested", wanted.to_string())
     .context("sent", sent.to_string())
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupReport {
+    Ignore,
+    Include,
+}
 #[derive(Clone)]
 pub struct Win32InputBackend<S = SystemInputSink> {
     sink: S,
@@ -99,10 +105,14 @@ impl<S: InputSink> Win32InputBackend<S> {
     fn key_event(&self, key: &MkKey, up: bool) -> ExecResult {
         self.emit(&[keyboard_event(key, up)?])
     }
-    fn tap(&self, key: &MkKey) -> ExecResult {
-        self.emit_pairs(&[keyboard_event(key, false)?, keyboard_event(key, true)?], "the operating system rejected the key tap")
+    fn checked_tap(&self, key: &MkKey) -> ExecResult {
+        self.emit_pairs(&[keyboard_event(key, false)?, keyboard_event(key, true)?],
+            "the operating system rejected the key tap", CleanupReport::Include)
     }
     pub fn unicode_text(&self, text: &str) -> ExecResult {
+        self.unicode_text_with_cleanup(text, CleanupReport::Ignore)
+    }
+    fn unicode_text_with_cleanup(&self, text: &str, report: CleanupReport) -> ExecResult {
         let mut e = Vec::new();
         for unit in text.encode_utf16() {
             e.push(RawInputEvent::Keyboard {
@@ -118,18 +128,32 @@ impl<S: InputSink> Win32InputBackend<S> {
                 extra: MKMACRO_EXTRA_INFO,
             });
         }
-        self.emit_pairs(&e, "the operating system rejected Unicode input")
+        self.emit_pairs(&e, "the operating system rejected Unicode input", report)
     }
-    fn emit_pairs(&self, e: &[RawInputEvent], reason: &str) -> ExecResult {
+    fn emit_pairs(&self, e: &[RawInputEvent], reason: &str, report: CleanupReport) -> ExecResult {
         let sent = self.sink.send(e).map_err(|error| rejected(e.len(), 0, error))?;
         if sent == e.len() { return Ok(()); }
         // A partial prefix owns only the unmatched down from the last pair.
+        let mut error = rejected(e.len(), sent, reason);
         if sent < e.len() && sent % 2 == 1
             && let RawInputEvent::Keyboard { vk, scan, flags, extra } = e[sent - 1]
         {
-            let _ = self.sink.send(&[RawInputEvent::Keyboard { vk, scan, flags: flags | KEYEVENTF_KEYUP_, extra }]);
+            let release = self.sink.send(&[RawInputEvent::Keyboard { vk, scan, flags: flags | KEYEVENTF_KEYUP_, extra }]);
+            if report == CleanupReport::Include && !matches!(release, Ok(1)) {
+                let detail = match release {
+                    Ok(count) => format!("SendInput accepted {count} of 1 cleanup event(s)"),
+                    Err(detail) => detail,
+                };
+                let key = if flags & KEYEVENTF_UNICODE_ != 0 { "Unicode key packet" } else { "key" };
+                error.message.push_str(if flags & KEYEVENTF_UNICODE_ != 0 {
+                    " Cleanup failed to release the Unicode key packet."
+                } else {
+                    " Cleanup failed to release the key. Release it before continuing."
+                });
+                error = error.context("unreleased_keys", key).context("cleanup_error", detail);
+            }
         }
-        Err(rejected(e.len(), sent, reason))
+        Err(error)
     }
     pub fn key_press(&self, key: &MkKey) -> ExecResult {
         self.key_event(key, false)?;
@@ -231,7 +255,7 @@ impl<S: InputSink> CheckedKeyboardInput<S> {
     fn checked_tap(&self, key: &MkKey) -> ExecResult<u16> {
         let Some(vk) = checked_tap_key(key) else { return unsupported_checked_input(); };
         self.check_submission(Some(vk))?;
-        self.backend.tap(key)?;
+        self.backend.checked_tap(key)?;
         Ok(vk)
     }
 
@@ -301,7 +325,7 @@ impl<S: InputSink> InputBackend for CheckedKeyboardInput<S> {
         if payload.mode != MkTextMode::Type { return unsupported_checked_input(); }
         for letter in payload.text.chars() {
             self.check_submission(None)?;
-            self.backend.unicode_text(letter.encode_utf8(&mut [0; 4]))?;
+            self.backend.unicode_text_with_cleanup(letter.encode_utf8(&mut [0; 4]), CleanupReport::Include)?;
         }
         Ok(())
     }
@@ -560,6 +584,21 @@ mod tests {
             Ok(if calls.len() == 1 { 1 } else { events.len() })
         }
     }
+    struct ScriptedSink {
+        calls: Mutex<Vec<Vec<RawInputEvent>>>,
+        results: Mutex<std::collections::VecDeque<Result<usize, String>>>,
+    }
+    impl ScriptedSink {
+        fn new(results: Vec<Result<usize, String>>) -> Self {
+            Self { calls: Mutex::new(Vec::new()), results: Mutex::new(results.into()) }
+        }
+    }
+    impl InputSink for &ScriptedSink {
+        fn send(&self, events: &[RawInputEvent]) -> Result<usize, String> {
+            self.calls.lock().unwrap().push(events.to_vec());
+            self.results.lock().unwrap().pop_front().expect("unexpected input submission")
+        }
+    }
     impl InputSink for &FailingSink {
         fn send(&self, events: &[RawInputEvent]) -> Result<usize, String> {
             let mut calls = self.calls.lock().unwrap();
@@ -680,6 +719,79 @@ mod tests {
         ]);
         control.stop();
         assert_eq!(input.paired_key_press(&key).unwrap().unwrap_err().kind, DiagnosticKind::Cancelled);
+        assert_eq!(sink.calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn checked_pairs_report_failed_compensation_without_changing_primary_or_retrying() {
+        let key = MkKey::Character("A".into());
+        let tap_events = vec![keyboard_event(&key, false).unwrap(), keyboard_event(&key, true).unwrap()];
+        let unicode_events: Vec<_> = "😀".encode_utf16().flat_map(|scan| [
+            RawInputEvent::Keyboard { vk: 0, scan, flags: KEYEVENTF_UNICODE_, extra: MKMACRO_EXTRA_INFO },
+            RawInputEvent::Keyboard { vk: 0, scan, flags: KEYEVENTF_UNICODE_ | KEYEVENTF_KEYUP_, extra: MKMACRO_EXTRA_INFO },
+        ]).collect();
+        for (unicode, events, sent, reason, label) in [
+            (false, tap_events, 1, "the operating system rejected the key tap", "key"),
+            (true, unicode_events, 3, "the operating system rejected Unicode input", "Unicode key packet"),
+        ] {
+            for release in [Ok(1), Ok(0), Err("fixture cleanup failure".to_owned())] {
+                let release_succeeded = release == Ok(1);
+                let sink = ScriptedSink::new(vec![Ok(sent), release]);
+                let control = Arc::new(super::super::RunControl::default());
+                control.reset();
+                let input = CheckedKeyboardInput::with_test_sink(&sink, Arc::new(|| true), control);
+                let error = if unicode {
+                    input.text(&MkTextPayload { text: "😀".into(), mode: MkTextMode::Type }).unwrap_err()
+                } else {
+                    input.paired_key_press(&key).unwrap().unwrap_err()
+                };
+                let primary = rejected(events.len(), sent, reason);
+                assert_eq!(error.kind, primary.kind);
+                assert!(error.message.starts_with(&primary.message));
+                assert_eq!(error.context["requested"], events.len().to_string());
+                assert_eq!(error.context["sent"], sent.to_string());
+                if release_succeeded {
+                    assert_eq!(error, primary);
+                } else {
+                    assert_eq!(error.context["unreleased_keys"], label);
+                    assert!(error.context.contains_key("cleanup_error"));
+                    assert!(error.message.contains("Cleanup failed"));
+                    if unicode { assert!(!error.message.contains("Release it before continuing")); }
+                }
+                let RawInputEvent::Keyboard { vk, scan, flags, extra } = events[sent - 1] else { unreachable!() };
+                assert_eq!(*sink.calls.lock().unwrap(), vec![events.clone(), vec![RawInputEvent::Keyboard {
+                    vk, scan, flags: flags | KEYEVENTF_KEYUP_, extra,
+                }]]);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_pairs_do_not_compensate_unaccepted_or_complete_submissions() {
+        for unicode in [false, true] {
+            let count = if unicode { 4 } else { 2 };
+            for result in [Ok(0), Err("fixture primary failure".to_owned()), Ok(count)] {
+                let success = result == Ok(count);
+                let sink = ScriptedSink::new(vec![result]);
+                let control = Arc::new(super::super::RunControl::default());
+                control.reset();
+                let input = CheckedKeyboardInput::with_test_sink(&sink, Arc::new(|| true), control);
+                let result = if unicode {
+                    input.text(&MkTextPayload { text: "😀".into(), mode: MkTextMode::Type })
+                } else {
+                    input.paired_key_press(&MkKey::Left).unwrap()
+                };
+                assert_eq!(result.is_ok(), success);
+                assert_eq!(sink.calls.lock().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn standard_unicode_input_keeps_its_existing_cleanup_diagnostic() {
+        let sink = ScriptedSink::new(vec![Ok(1), Err("fixture cleanup failure".into())]);
+        let error = Win32InputBackend::with_sink(&sink).unicode_text("A").unwrap_err();
+        assert_eq!(error, rejected(2, 1, "the operating system rejected Unicode input"));
         assert_eq!(sink.calls.lock().unwrap().len(), 2);
     }
     #[test]

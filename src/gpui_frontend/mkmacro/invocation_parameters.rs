@@ -18,6 +18,11 @@ pub(super) struct Prompt {
     selected: u64,
     revision: Arc<()>,
     mount: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    field_host: WindowId,
+    selection: Arc<()>,
+    selected_steps: std::collections::BTreeSet<u64>,
+    focus: FocusHandle,
     macro_name: String,
     macro_description: String,
     debug: bool,
@@ -94,7 +99,11 @@ impl Prompt {
     fn current(&self, view: &Manager, window: &Window) -> bool {
         self.mount.is_current() && self.mount.matches(&view.mount)
             && view.live(&self.mount, window) && window.is_window_active()
+            && view.host == self.host && window.window_handle() == self.host
+            && view.field_host == self.field_host && window.window_handle().window_id() == self.field_host
             && view.selected == Some(self.selected)
+            && view.step_selection.ids == self.selected_steps
+            && Arc::ptr_eq(&view.step_selection_epoch, &self.selection)
             && Arc::ptr_eq(view.draft.revision(), &self.revision)
             && !view.fenced()
     }
@@ -109,6 +118,15 @@ impl Prompt {
         }
         prepare_parameters(&parameters, &[], &values)
             .map(|prepared| prepared.values).map_err(|error| error.to_string())
+    }
+
+    fn initial_focus(&self, cx: &App) -> FocusHandle {
+        match self.fields.first() {
+            Some(field) if field.parameter.value_type != MkValueType::Boolean
+                && !matches!(field.parameter.input_kind, MkParameterInputKind::Choice(_)) =>
+                field.input.focus_handle(cx),
+            _ => self.focus.clone(),
+        }
     }
 }
 
@@ -126,6 +144,7 @@ impl Manager {
         let parameters = item.signature.parameters.clone();
         let fields: Vec<_> = parameters.into_iter().map(|parameter| Field::new(parameter, window, cx)).collect();
         let token = Arc::new(());
+        let focus_token = token.clone();
         let subscriptions = fields.iter()
             .flat_map(|field| std::iter::once(&field.input).chain(field.y.iter()))
             .map(|input| {
@@ -141,9 +160,20 @@ impl Manager {
         self.invocation_parameters = Some(Prompt {
             token, macro_name, macro_description, _subscriptions: subscriptions,
             selected: id, revision: self.draft.revision().clone(), mount: self.mount.clone(),
-            debug, subset, fields,
+            host: self.host, field_host: self.field_host, selection: self.step_selection_epoch.clone(),
+            selected_steps: self.step_selection.ids.clone(), focus: cx.focus_handle(), debug, subset, fields,
         });
         cx.notify();
+        let owner = cx.weak_entity();
+        window.on_next_frame(move |window, app| {
+            let _ = owner.update(app, |view, cx| {
+                let Some(prompt) = view.invocation_parameters.as_ref() else { return; };
+                if !view.invocation_token_current(&focus_token) || !prompt.current(view, window)
+                    || window.has_active_dialog(cx) || window.has_active_prompt() || cx.has_active_drag()
+                { return; }
+                prompt.initial_focus(cx).focus(window, cx);
+            });
+        });
     }
 
     fn browse_invocation_parameter(&mut self, token: Arc<()>, id: multi_launcher::mkmacro::MkSignatureId,
@@ -177,12 +207,15 @@ impl Manager {
     fn finish_invocation_parameters(&mut self, token: &Arc<()>, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.invocation_token_current(token) { return; }
         let Some(prompt) = self.invocation_parameters.as_ref() else { return; };
+        let current = prompt.current(self, window) && !window.has_active_dialog(cx)
+            && !window.has_active_prompt() && !cx.has_active_drag();
         if !submit {
             self.invocation_parameters = None;
+            if current { self.focus.focus(window, cx); }
             cx.notify();
             return;
         }
-        if !prompt.current(self, window) || window.has_active_dialog(cx) || window.has_active_prompt() {
+        if !current {
             self.invocation_parameters = None;
             self.status = Some("The macro parameter request changed.".into());
             cx.notify();
@@ -194,8 +227,23 @@ impl Manager {
         };
         let prompt = self.invocation_parameters.take().unwrap();
         self.status = None;
-        self.start_run_mode_with_arguments(prompt.debug, prompt.subset, Some(values), window, cx);
+        self.focus.focus(window, cx);
+        if prompt.debug && prompt.subset != MkInvocationSubset::Whole {
+            self.begin_debug_subset_preflight(prompt.subset, Some(values), window, cx);
+        } else {
+            self.start_run_mode_with_arguments(prompt.debug, prompt.subset, Some(values), window, cx);
+        }
         cx.notify();
+    }
+
+    fn escape_invocation_parameters(&mut self, token: &Arc<()>, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.invocation_token_current(token) || window.has_active_dialog(cx) || window.has_active_prompt()
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            || self.invocation_parameters.as_ref().is_some_and(|prompt| prompt.fields.iter().any(|field| field.composing(cx)))
+        { return; }
+        window.prevent_default();
+        cx.stop_propagation();
+        if !held { self.finish_invocation_parameters(token, false, window, cx); }
     }
 
     pub(super) fn invocation_parameters_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -223,7 +271,7 @@ impl Manager {
                     let value = choice.clone();
                     let input = input.clone();
                     let token = token.clone();
-                    row = row.child(Button::new(choice_id(id, index)).selected(current == choice).label(choice).small()
+                    row = row.child(Button::new(choice_id(id, index)).selected(current == choice).label(choice).small().tab_stop(true)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.invocation_token_current(&token)
                                 || !view.invocation_parameters.as_ref().is_some_and(|prompt| prompt.current(view, window))
@@ -269,7 +317,9 @@ impl Manager {
         let valid = validation.is_none();
         let submit_token = token.clone();
         let cancel_token = token.clone();
-        div().id("mkmacro-invocation-parameters").flex().flex_col().size_full().gap_2().p_2()
+        let escape_action = token.clone();
+        let escape_input = token.clone();
+        div().id("mkmacro-invocation-parameters").track_focus(&prompt.focus).flex().flex_col().size_full().gap_2().p_2()
             .child(Label::new("Macro parameters"))
             .child(div().id("mkmacro-invocation-fields").flex().flex_col().gap_2()
                 .min_h(px(0.)).flex_1().overflow_y_scroll()
@@ -279,15 +329,20 @@ impl Manager {
             .children(validation.map(|error| Label::new(error).text_color(cx.theme().danger)))
             .children(self.status.clone().map(|error| Label::new(error).text_color(cx.theme().danger)))
             .child(div().flex().gap_2()
-                .child(Button::new("mkmacro-invocation-submit").label("Run").disabled(!valid)
+                .child(Button::new("mkmacro-invocation-submit").label("Run").tab_stop(valid).disabled(!valid)
                     .on_click(cx.listener(move |view, _, window, cx| view.finish_invocation_parameters(&submit_token, true, window, cx))))
-                .child(Button::new("mkmacro-invocation-cancel").label("Cancel")
+                .child(Button::new("mkmacro-invocation-cancel").label("Cancel").tab_stop(true)
                     .on_click(cx.listener(move |view, _, window, cx| view.finish_invocation_parameters(&cancel_token, false, window, cx)))))
             .capture_action(cx.listener(move |view, _: &gpui_kit::base::actions::Cancel, window, cx| {
-                if !view.invocation_token_current(&token) { return; }
-                window.prevent_default();
-                cx.stop_propagation();
-                view.finish_invocation_parameters(&token, false, window, cx);
+                view.escape_invocation_parameters(&token, false, window, cx);
+            }))
+            .capture_action(cx.listener(move |view, _: &gpui_kit::base::input::Escape, window, cx| {
+                view.escape_invocation_parameters(&escape_input, false, window, cx);
+            }))
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default() {
+                    view.escape_invocation_parameters(&escape_action, event.is_held, window, cx);
+                }
             }))
             .into_any_element()
     }
@@ -339,12 +394,23 @@ mod tests {
                 value_type: MkValueType::Point, default_value: None,
                 input_kind: MkParameterInputKind::Text,
             }, window, cx);
-            let prompt = Prompt {
+            let mut prompt = Prompt {
                 token: Arc::new(()), selected: 1, revision: Arc::new(()), mount: owner.attach(),
+                host: window.window_handle(), field_host: window.window_handle().window_id(),
+                selection: Arc::new(()), selected_steps: Default::default(), focus: cx.focus_handle(),
                 macro_name: "Paint".into(), macro_description: String::new(),
                 debug: false, subset: MkInvocationSubset::Whole, fields: vec![mode, position],
                 _subscriptions: Vec::new(),
             };
+            assert_eq!(prompt.initial_focus(cx), prompt.focus);
+            prompt.fields[0].parameter.input_kind = MkParameterInputKind::Text;
+            prompt.fields[0].parameter.value_type = MkValueType::Boolean;
+            assert_eq!(prompt.initial_focus(cx), prompt.focus);
+            prompt.fields.swap(0, 1);
+            assert_eq!(prompt.initial_focus(cx), prompt.fields[0].input.focus_handle(cx));
+            prompt.fields.swap(0, 1);
+            prompt.fields[0].parameter.input_kind = MkParameterInputKind::Choice(vec!["blue".into(), "red".into()]);
+            prompt.fields[0].parameter.value_type = MkValueType::String;
             assert!(prompt.values(cx).is_err());
             prompt.fields[0].input.update(cx, |input, cx| input.set_value("blue", window, cx));
             assert!(prompt.values(cx).is_ok());

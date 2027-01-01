@@ -515,6 +515,7 @@ pub(super) struct MarkerPreflight {
     pub(super) step_id: u64,
     pub(super) command: MarkerRunFrom,
     pub(super) subset: MkInvocationSubset,
+    arguments: multi_launcher::mkmacro::MkInvocationValues,
     subset_positions: StepSubsetPositions,
     selected_steps: std::collections::BTreeSet<u64>,
     marker_refusal_check: bool,
@@ -649,6 +650,10 @@ fn marker_target(
         .map(|position| (step_id, position))
 }
 
+fn marker_subset_is_flat(steps: &[MkStep]) -> bool {
+    !steps.iter().any(|step| step.action.is_structural())
+}
+
 fn selected_step_subset(
     item: Option<&MkMacro>,
     selected: &std::collections::BTreeSet<u64>,
@@ -773,13 +778,14 @@ enum EditorRunProfile {
     EditorPointer,
     EditorHotkey,
     EditorPrompt(ExplicitRunKind),
+    EditorPromptDebug(ExplicitRunKind),
 }
 
 impl EditorRunProfile {
     fn kind(self) -> ExplicitRunKind {
         match self {
             Self::Existing(kind) => kind,
-            Self::EditorPrompt(kind) => kind,
+            Self::EditorPrompt(kind) | Self::EditorPromptDebug(kind) => kind,
             Self::Visual | Self::EditorEffects | Self::EditorClipboard | Self::EditorScreenshot => ExplicitRunKind::NoInput,
             Self::EditorPointer | Self::EditorHotkey => ExplicitRunKind::Keyboard,
         }
@@ -805,6 +811,9 @@ fn editor_run_profile(
     match existing {
         Ok(kind) => Ok(EditorRunProfile::Existing(kind)),
         Err(original) => {
+            if debug && let Ok(kind) = PreparedExplicitRun::check_editor_prompt_debug_draft(document, id, subset) {
+                return Ok(EditorRunProfile::EditorPromptDebug(kind));
+            }
             if PreparedExplicitRun::check_visual_draft(document, id, subset).is_ok() {
                 return Ok(EditorRunProfile::Visual);
             }
@@ -869,6 +878,7 @@ pub(super) fn editor_debug_subset_supported(
 pub(super) fn editor_debug_supported(document: &MkMacroDocument, id: u64) -> bool {
     PreparedExplicitRun::required_debug_kind(document, id).is_ok()
         || PreparedExplicitRun::check_visual_draft(document, id, &MkInvocationSubset::Whole).is_ok()
+        || PreparedExplicitRun::check_editor_prompt_debug_draft(document, id, &MkInvocationSubset::Whole).is_ok()
         || PreparedExplicitRun::check_editor_effects_draft(document, id).is_ok()
         || PreparedExplicitRun::check_editor_clipboard_draft(document, id).is_ok()
         || PreparedExplicitRun::check_editor_screenshot_draft(document, id).is_ok()
@@ -878,11 +888,17 @@ fn compile_editor_debug_subset(
     baseline: &MkMacroAuthoringBaseline,
     id: u64,
     subset: &MkInvocationSubset,
+    arguments: multi_launcher::mkmacro::MkInvocationValues,
 ) -> multi_launcher::mkmacro::ExecResult<PreparedExplicitRun> {
     match editor_run_profile(baseline.document(), id, true, subset, false)? {
-        EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_debug_subset(baseline, id, subset),
+        EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_with_arguments(
+            baseline, id, true, subset, arguments,
+        ),
         EditorRunProfile::Visual => PreparedExplicitRun::compile_visual_with_arguments(
-            baseline, id, true, subset, Default::default(),
+            baseline, id, true, subset, arguments,
+        ),
+        EditorRunProfile::EditorPromptDebug(_) => PreparedExplicitRun::from_editor_prompt_debug_saved(
+            baseline, id, subset, arguments,
         ),
         EditorRunProfile::EditorPrompt(_) | EditorRunProfile::EditorEffects | EditorRunProfile::EditorClipboard | EditorRunProfile::EditorScreenshot
         | EditorRunProfile::EditorPointer | EditorRunProfile::EditorHotkey => Err(multi_launcher::mkmacro::ExecutionDiagnostic::new(
@@ -948,6 +964,12 @@ pub(super) fn step_status(snapshot: &RuntimeSnapshot, macro_id: u64, id: u64) ->
         Some(StepState::Running) => "Running",
         Some(StepState::Success) => "✓",
         Some(StepState::Skipped) => "–",
+        Some(StepState::Failed) if snapshot.state == RuntimeState::Stopped
+            && snapshot.macro_failures.get(&multi_launcher::mkmacro::MacroDiagnosticKey {
+                run_id: snapshot.run_id,
+                step: multi_launcher::mkmacro::MacroStepKey::new(macro_id, id),
+            }).is_some_and(|error| error.kind == multi_launcher::mkmacro::DiagnosticKind::Cancelled)
+            => "Stopped",
         Some(StepState::Failed) => "Failed",
         _ => "",
     }
@@ -988,7 +1010,9 @@ pub(super) fn step_status_presentation(
         _ => return None,
     };
     let key = MacroStepKey::new(macro_id, step_id);
-    let tooltip = if tone == StepStatusTone::Stopped {
+    let tooltip = if tone == StepStatusTone::Stopped
+        && snapshot.macro_steps.get(&key) == Some(&multi_launcher::mkmacro::runtime::StepState::Running)
+    {
         "Playback stopped before this step finished.".to_owned()
     } else if let Some(failure) = snapshot.macro_failures.get(&MacroDiagnosticKey {
         run_id: snapshot.run_id, step: key,
@@ -1100,6 +1124,7 @@ impl Owner {
             }
         };
         let id = admitted.id();
+        tracing::debug!(target: "mkmacro_timing", id, "playback admitted");
         self.active = Some(admitted);
         self.named_run = None;
         self.status = Some("Macro running.".into());
@@ -1156,6 +1181,30 @@ impl Owner {
                 .unwrap_or_else(|| "Macro failed.".into()),
             Err(_) => "Macro completion could not be confirmed.".into(),
         });
+        // The runtime publishes its own timestamps. Keep the UI poll delay
+        // separate and never include macro names, arguments or step contents.
+        if tracing::enabled!(target: "mkmacro_timing", tracing::Level::DEBUG)
+            && let Some(pair) = self.lifetime.get()
+            && let Some((runtime, startup, paused, finished, single_step)) =
+                pair.playback().with_run_summaries(|_, history| {
+                    let run = history.iter().rev().find(|run| run.run_id == id)?;
+                    let single_step = match run.step_aggregates.as_slice() {
+                        [step] if !run.detail_truncated => {
+                            Some((step.visits_started, step.inclusive_elapsed))
+                        }
+                        _ => None,
+                    };
+                    Some((run.elapsed, run.execution_started_after, run.paused, run.finished_at, single_step))
+                })
+        {
+            tracing::debug!(
+                target: "mkmacro_timing",
+                id,
+                ?runtime, ?startup, ?paused, ?single_step,
+                poll_delay = ?finished.elapsed().ok(),
+                "playback completion observed"
+            );
+        }
         self.active = None;
         self.hotkey_prompt_lease = None;
         self.launcher_mount = None;
@@ -1226,9 +1275,15 @@ impl Manager {
             cx.notify();
             return;
         };
+        if command == MarkerRunFrom::Debug && marker_subset_is_flat(&item.steps) {
+            self.begin_debug_subset_preflight(MkInvocationSubset::From(step_id), None, window, cx);
+            return;
+        }
         let Some(store) = self.store.clone() else {
             return;
         };
+        // A structured marker cannot enter a partial plan. Preserve the
+        // original save and refusal path without asking for unused inputs.
         let debug_permit = if command == MarkerRunFrom::Debug {
             let Some(permit) = self.admission.admit() else {
                 self.status = Some("The macro editor is closing".into());
@@ -1252,6 +1307,7 @@ impl Manager {
                 step_id,
                 command,
                 subset: MkInvocationSubset::From(step_id),
+                arguments: Default::default(),
                 subset_positions: StepSubsetPositions::From(position),
                 selected_steps: self.step_selection.ids.clone(),
                 marker_refusal_check: true,
@@ -1267,15 +1323,17 @@ impl Manager {
         );
     }
 
-    fn begin_debug_subset_preflight(
+    pub(super) fn begin_debug_subset_preflight(
         &mut self,
         subset: MkInvocationSubset,
+        arguments: Option<multi_launcher::mkmacro::MkInvocationValues>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.authoring_unblocked(cx)
             || !self.rows_valid(cx)
             || !self.live(&self.mount, window)
+            || self.host != window.window_handle()
             || self.field_host != window.window_handle().window_id()
             || !window.is_window_active()
             || window.has_active_dialog(cx)
@@ -1287,6 +1345,10 @@ impl Manager {
         {
             return;
         }
+        if !self.settle_playback_values(window, cx) {
+            return;
+        }
+        self.sync_description_draft(cx);
         let (Some(macro_id), Some(store), Some(item)) =
             (self.selected, self.store.clone(), self.selected())
         else {
@@ -1295,6 +1357,20 @@ impl Manager {
         if !item.enabled {
             self.status = Some("The selected macro is disabled".into());
             cx.notify();
+            return;
+        }
+        let prepared = match multi_launcher::mkmacro::prepare_parameters(
+            &item.signature.parameters, &item.signature.outputs, &arguments.unwrap_or_default(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.status = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if !prepared.missing.is_empty() {
+            self.open_invocation_parameters(true, subset, window, cx);
             return;
         }
         let subset_positions = match capture_step_subset_positions(&self.draft, macro_id, &subset) {
@@ -1329,6 +1405,7 @@ impl Manager {
                 step_id,
                 command: MarkerRunFrom::Debug,
                 subset,
+                arguments: prepared.values,
                 subset_positions,
                 selected_steps: self.step_selection.ids.clone(),
                 marker_refusal_check: false,
@@ -1453,6 +1530,7 @@ impl Manager {
         let step_id = request.step_id;
         let command = request.command;
         let subset = request.subset.clone();
+        let arguments = request.arguments.clone();
         let marker_refusal_check = request.marker_refusal_check;
         let host = request.host;
         let operation = request.operation.clone();
@@ -1482,6 +1560,7 @@ impl Manager {
                                 &baseline,
                                 macro_id,
                                 &subset,
+                                arguments,
                             )
                             .map_err(|error| anyhow::Error::msg(error.to_string()))?)
                         }
@@ -1673,7 +1752,7 @@ impl Manager {
         if subset == MkInvocationSubset::Whole {
             self.start_debug_run(window, cx);
         } else {
-            self.begin_debug_subset_preflight(subset, window, cx);
+            self.begin_debug_subset_preflight(subset, None, window, cx);
         }
     }
 
@@ -1826,6 +1905,8 @@ impl Manager {
         arguments: Option<multi_launcher::mkmacro::MkInvocationValues>, window: &mut Window, cx: &mut Context<Self>) {
         let normal_subset = !debug && subset != MkInvocationSubset::Whole;
         let whole = subset == MkInvocationSubset::Whole;
+        let debug_run = debug;
+        tracing::debug!(target: "mkmacro_timing", debug_run, whole, "playback requested");
         if whole && (!self.live(&self.mount, window)
             || self.host != window.window_handle() || self.field_host != window.window_handle().window_id()
             || !window.is_window_active() || window.has_active_prompt() || window.has_active_dialog(cx)
@@ -1997,6 +2078,7 @@ impl Manager {
                             EditorRunProfile::EditorPointer => PreparedExplicitRun::validate_editor_pointer_draft(&draft, id)?,
                             EditorRunProfile::EditorHotkey => PreparedExplicitRun::validate_editor_hotkey_draft(&draft, id)?,
                             EditorRunProfile::EditorPrompt(_) => PreparedExplicitRun::validate_editor_prompt_draft(&draft, id)?,
+                            EditorRunProfile::EditorPromptDebug(_) => PreparedExplicitRun::validate_editor_prompt_debug_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) if debug => PreparedExplicitRun::classify_debug_subset_draft(&draft, id, &worker_subset)?,
                             EditorRunProfile::Existing(_) => PreparedExplicitRun::check_draft(&draft, id)?,
                         };
@@ -2038,6 +2120,12 @@ impl Manager {
                             anyhow::ensure!(!debug && canonical_subset == MkInvocationSubset::Whole,
                                 "Interactive prompts require a whole-macro Run from the editor.");
                             PreparedExplicitRun::from_editor_prompt_saved(&baseline, id, arguments)
+                        }
+                        EditorRunProfile::EditorPromptDebug(_) => {
+                            anyhow::ensure!(debug, "Prompt Debug requires a Debug invocation.");
+                            PreparedExplicitRun::from_editor_prompt_debug_saved(
+                                &baseline, id, &canonical_subset, arguments,
+                            )
                         }
                         EditorRunProfile::Existing(_) => PreparedExplicitRun::compile_with_arguments(
                             &baseline, id, debug, &canonical_subset, arguments,
@@ -2434,8 +2522,14 @@ mod marker_preflight_tests {
                 .context("step_id", "19"),
         );
         let stopped = step_status_presentation(&snapshot, 7, 19).unwrap();
+        assert_eq!(stopped.tone, StepStatusTone::Stopped);
         assert_eq!(stopped.tooltip, "Macro execution was cancelled\nstep_id: 19");
         assert!(!stopped.tooltip.contains("private sentinel"));
+        Arc::make_mut(&mut snapshot.macro_failures).insert(
+            MacroDiagnosticKey { run_id: 42, step: key },
+            ExecutionDiagnostic::new(DiagnosticKind::Timeout, "Timed out"),
+        );
+        assert_eq!(step_status_presentation(&snapshot, 7, 19).unwrap().tone, StepStatusTone::Failed);
     }
 
     #[::core::prelude::v1::test]
@@ -2499,7 +2593,7 @@ mod marker_preflight_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn prompt_and_unset_require_a_whole_editor_run_without_clipboard_access() {
+    fn prompt_debug_supports_exact_subsets_without_clipboard_access() {
         use multi_launcher::mkmacro::MkPromptInputPayload;
         let mut document = MkMacroDocument::default();
         let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
@@ -2513,7 +2607,16 @@ mod marker_preflight_tests {
             let profile = editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, dirty).unwrap();
             assert!(matches!(profile, EditorRunProfile::EditorPrompt(_)));
             assert_eq!(profile.kind(), ExplicitRunKind::Prompt);
-            assert!(editor_run_profile(&document, id, true, &MkInvocationSubset::Whole, dirty).is_err());
+            for subset in [MkInvocationSubset::Whole, MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7, 8])] {
+                let profile = editor_run_profile(&document, id, true, &subset, dirty).unwrap();
+                assert!(matches!(profile, EditorRunProfile::EditorPromptDebug(_)));
+                assert_eq!(profile.kind(), ExplicitRunKind::Prompt);
+                assert!(editor_debug_subset_supported(&document, id, &subset, dirty));
+            }
+            for subset in [MkInvocationSubset::From(8), MkInvocationSubset::Selected(vec![8])] {
+                let profile = editor_run_profile(&document, id, true, &subset, dirty).unwrap();
+                assert_eq!(profile.kind(), ExplicitRunKind::NoInput);
+            }
             for subset in [MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7, 8])] {
                 assert!(editor_run_profile(&document, id, false, &subset, dirty).is_err());
             }
@@ -2521,6 +2624,19 @@ mod marker_preflight_tests {
         let MkAction::PromptInput(prompt) = &mut document.macros[0].steps[0].action else { unreachable!() };
         prompt.copy_to_clipboard = true;
         assert!(editor_run_profile(&document, id, false, &MkInvocationSubset::Whole, false).is_err());
+        for subset in [MkInvocationSubset::Whole, MkInvocationSubset::From(7), MkInvocationSubset::Selected(vec![7])] {
+            assert!(editor_run_profile(&document, id, true, &subset, false).is_err());
+        }
+        let MkAction::PromptInput(prompt) = &mut document.macros[0].steps[0].action else { unreachable!() };
+        prompt.copy_to_clipboard = false;
+        document.macros[0].steps[0].on_error = multi_launcher::mkmacro::MkErrorPolicy::Continue;
+        assert!(editor_run_profile(&document, id, true, &MkInvocationSubset::Whole, false).is_err());
+        document.macros[0].steps[0].on_error = Default::default();
+        document.macros[0].steps[0].enabled = false;
+        let profile = editor_run_profile(&document, id, true, &MkInvocationSubset::Whole, false).unwrap();
+        assert_eq!(profile.kind(), ExplicitRunKind::NoInput);
+        document.macros[0].steps.push(step(9, MkAction::KeyPress(multi_launcher::mkmacro::MkKey::Enter)));
+        assert!(editor_run_profile(&document, id, true, &MkInvocationSubset::Whole, false).is_err());
     }
 
     #[::core::prelude::v1::test]
@@ -2933,6 +3049,9 @@ mod marker_preflight_tests {
             step(11, MkAction::EndIf),
         ];
 
+        assert!(!marker_subset_is_flat(&document.macros[0].steps));
+        assert!(marker_subset_is_flat(&[step(12, MkAction::Delay(Default::default()))]));
+
         assert_eq!(
             check_marker_subset(&document, macro_id, 11).unwrap_err(),
             "run-from cannot enter a structured control-flow plan"
@@ -3209,5 +3328,41 @@ mod marker_preflight_tests {
             remap_step_subset_positions(canonical, macro_id, &StepSubsetPositions::From(2)).unwrap(),
             MkInvocationSubset::From(canonical.macros[0].steps[2].id),
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn mkmacro_debug_subsets_compile_with_checked_invocation_values_after_save() {
+        use multi_launcher::mkmacro::{
+            MkMacroParameter, MkParameterInputKind, MkPromptInputPayload, MkSignatureId,
+            MkValue, MkValueType,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = MkMacroStore::open(directory.path()).unwrap();
+        let mut document = MkMacroDocument::default();
+        let id = multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(&mut document, None).unwrap();
+        document.macros[0].signature.parameters.push(MkMacroParameter {
+            id: MkSignatureId(1), name: "answer".into(), value_type: MkValueType::String,
+            input_kind: MkParameterInputKind::Text, description: String::new(), default_value: None,
+        });
+        document.macros[0].steps = vec![
+            step(6, MkAction::Delay(Default::default())),
+            step(6, MkAction::Delay(Default::default())),
+            step(7, MkAction::PromptInput(MkPromptInputPayload {
+                variable: "reply".into(), copy_to_clipboard: false, ..Default::default()
+            })),
+            step(8, MkAction::UnsetVariable { name: "reply".into() }),
+        ];
+        let positions = capture_step_subset_positions(&document, id, &MkInvocationSubset::Selected(vec![8, 7])).unwrap();
+        let saved = store.save_authoring(&store.authoring_baseline().unwrap(), document).unwrap();
+        assert_ne!(saved.document().macros[0].steps[0].id, saved.document().macros[0].steps[1].id);
+        let subset = remap_step_subset_positions(saved.document(), id, &positions).unwrap();
+        assert_eq!(subset, MkInvocationSubset::Selected(vec![7, 8]));
+        assert!(compile_editor_debug_subset(&saved, id, &subset, Default::default()).is_err());
+        let wrong = [(MkSignatureId(1), MkValue::Number(4.))].into();
+        assert!(compile_editor_debug_subset(&saved, id, &subset, wrong).is_err());
+        let values = [(MkSignatureId(1), MkValue::String("fixture".into()))].into();
+        let prepared = compile_editor_debug_subset(&saved, id, &subset, values).unwrap();
+        assert_eq!(prepared.kind(), ExplicitRunKind::Prompt);
+        assert_eq!(prepared.subset(), &subset);
     }
 }

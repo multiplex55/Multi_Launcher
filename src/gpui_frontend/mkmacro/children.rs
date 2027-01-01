@@ -277,7 +277,8 @@ pub(in crate::gpui_frontend) struct Pane {
     focus: FocusHandle,
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
-    key_capture: Option<EntityId>,
+    key_capture_focus: FocusHandle,
+    key_capture: Option<KeyCapture>,
     mouse_button_menu_epoch: Rc<std::cell::Cell<u64>>,
     repeat_form_menu_epoch: Rc<std::cell::Cell<u64>>,
     numeric_drag: Option<numeric_fields::NumericDrag>,
@@ -324,6 +325,56 @@ enum FieldFocus {
     Input(usize),
     ActionText,
     Comment,
+}
+
+struct KeyCapture {
+    draft: EntityId,
+    phase: KeyCapturePhase,
+    ticket: Rc<()>,
+    _keys: Subscription,
+    _blur: Subscription,
+    _activation: Subscription,
+}
+
+enum KeyCapturePhase {
+    Waiting,
+    Held { key: String, complete: bool },
+}
+
+enum KeyCapturePress {
+    Consume,
+    Cancel,
+    Chord(Vec<multi_launcher::mkmacro::MkKey>),
+}
+
+impl KeyCapturePhase {
+    fn press(&mut self, key: &str, modifiers: Modifiers, held: bool) -> KeyCapturePress {
+        if held || matches!(self, Self::Held { .. }) {
+            return KeyCapturePress::Consume;
+        }
+        if key == "escape" {
+            *self = Self::Held { key: key.into(), complete: true };
+            return KeyCapturePress::Cancel;
+        }
+        let Some(chord) = action_draft::captured_key(key, modifiers) else {
+            return KeyCapturePress::Consume;
+        };
+        *self = Self::Held { key: key.into(), complete: true };
+        KeyCapturePress::Chord(chord)
+    }
+
+    fn retry(&mut self) {
+        if let Self::Held { complete, .. } = self { *complete = false; }
+    }
+
+    /// Returns whether this was the captured release and whether capture is finished.
+    fn release(&mut self, released: &str) -> Option<bool> {
+        let Self::Held { key, complete } = self else { return None; };
+        if key != released { return None; }
+        let complete = *complete;
+        *self = Self::Waiting;
+        Some(complete)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -415,6 +466,125 @@ impl MouseButtonChoice {
 }
 
 impl Pane {
+    pub(in crate::gpui_frontend) fn native_key_capture_candidate(&self, receipt: PhysicalKeydown, window: &Window) -> bool {
+        self.key_capture.is_some() && self.in_host(window)
+            && self.native_host.is_some_and(|host| host.identity.hwnd == receipt.hwnd)
+    }
+
+    pub(in crate::gpui_frontend) fn handle_native_captured_key(
+        &mut self, key: &gpui::Keystroke, receipt: PhysicalKeydown, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        self.native_host.is_some_and(|host| host.identity.hwnd == receipt.hwnd)
+            && self.handle_captured_key(key, receipt.held, window, cx)
+    }
+
+    fn key_capture_current(&self, draft: EntityId, window: &mut Window, cx: &mut App) -> bool {
+        self.interactive(cx)
+            && self.in_host(window)
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && !window.has_active_prompt()
+            && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+            && !context_stack_has_primary(&window.context_stack(), "MkMacroSuggestions")
+            && self.key_capture_focus.is_focused(window)
+            && self.native_host.is_none_or(|host| current_foreground_identity() == Some(host.identity))
+            && self.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft)
+    }
+
+    fn start_key_capture(&mut self, draft: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.interactive(cx) || !self.in_host(window) || !window.is_window_active()
+            || window.has_active_dialog(cx) || window.has_active_prompt()
+            || !self.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft)
+            || self.native_host.is_some_and(|host| current_foreground_identity() != Some(host.identity))
+        { return; }
+        if self.key_capture.take().is_some() {
+            cx.notify();
+            return;
+        }
+
+        // Key bindings are resolved before raw key-down handlers. Capture only
+        // while this button owns focus, before any window or global action runs.
+        let focus = self.key_capture_focus.clone();
+        focus.focus(window, cx);
+        let ticket = Rc::new(());
+        let owner = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            // Native dispatch may already have handled this event. Interceptors
+            // are all visited even after propagation is stopped.
+            if window.default_prevented() { return; }
+            if owner.update(cx, |pane, cx| pane.handle_captured_key(&event.keystroke, false, window, cx))
+                .unwrap_or(false)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
+        let blur_ticket = ticket.clone();
+        let blur = cx.on_blur(&focus, window, move |pane, _, cx| {
+            pane.retire_key_capture(&blur_ticket, cx);
+        });
+        let activation_ticket = ticket.clone();
+        let activation = cx.observe_window_activation(window, move |pane, window, cx| {
+            if !window.is_window_active() {
+                pane.retire_key_capture(&activation_ticket, cx);
+            }
+        });
+        self.key_capture = Some(KeyCapture {
+            draft, phase: KeyCapturePhase::Waiting, ticket,
+            _keys: keys, _blur: blur, _activation: activation,
+        });
+        cx.notify();
+    }
+
+    fn retire_key_capture(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+        if self.key_capture.as_ref().is_some_and(|capture| Rc::ptr_eq(&capture.ticket, ticket)) {
+            self.key_capture = None;
+            cx.notify();
+        }
+    }
+
+    fn handle_captured_key(
+        &mut self, key: &gpui::Keystroke, held: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.in_host(window) { return false; }
+        let Some(draft) = self.key_capture.as_ref().map(|capture| capture.draft) else { return false; };
+        if !self.key_capture_current(draft, window, cx) {
+            self.key_capture = None;
+            cx.notify();
+            return false;
+        }
+        let Some(capture) = self.key_capture.as_mut() else { return false; };
+        let press = capture.phase.press(&key.key, key.modifiers, held);
+        match press {
+            KeyCapturePress::Chord(chord) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    match editor.payload.apply_captured_keys(chord) {
+                        Ok(()) => editor.error = None,
+                        Err(error) => {
+                            editor.error = Some(error.to_owned());
+                            if let Some(capture) = self.key_capture.as_mut() { capture.phase.retry(); }
+                        }
+                    }
+                }
+            }
+            KeyCapturePress::Consume | KeyCapturePress::Cancel => {}
+        }
+        cx.notify();
+        true
+    }
+
+    fn release_captured_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self.key_capture.as_ref().map(|capture| capture.draft) else { return false; };
+        if !self.key_capture_current(draft, window, cx) { return false; }
+        let released = self.key_capture.as_mut().and_then(|capture| capture.phase.release(key));
+        if let Some(complete) = released {
+            if complete { self.key_capture = None; }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn new(
         manager: WeakEntity<Manager>,
         root: WeakEntity<RootWindow>,
@@ -444,6 +614,7 @@ impl Pane {
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
             key_picker_focus: cx.focus_handle(),
+            key_capture_focus: cx.focus_handle(),
             key_capture: None,
             mouse_button_menu_epoch: Default::default(),
             repeat_form_menu_epoch: Default::default(),
@@ -1919,6 +2090,9 @@ impl Pane {
         let Some(editor) = &self.editor else {
             return Empty.into_any_element();
         };
+        let draft = editor.comment.entity_id();
+        let mount = self.mount.clone();
+        let receipt = self.receipt;
         let (kind_name, chord_label, picker, extended) = match &editor.payload {
             action_draft::Payload::Key {
                 kind,
@@ -1953,21 +2127,16 @@ impl Pane {
             .child(
                 Button::new("mkmacro-capture-key")
                     .label(if self.key_capture.is_some() { "Cancel capture" } else { "Capture key" })
+                    .track_focus(&self.key_capture_focus)
                     .disabled(!enabled)
                     .tab_stop(enabled)
-                    .on_click(cx.listener(|pane, _, _, cx| {
-                        if !pane.interactive(cx) {
-                            return;
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        if mount.is_current() && mount.matches(&pane.mount) && pane.receipt == receipt {
+                            pane.start_key_capture(draft, window, cx);
                         }
-                        pane.key_capture = if pane.key_capture.is_some() {
-                            None
-                        } else {
-                            pane.editor.as_ref().map(|editor| editor.comment.entity_id())
-                        };
-                        cx.notify();
                     })),
             )
-            .children(self.key_capture.map(|_| {
+            .children(self.key_capture.as_ref().map(|_| {
                 Label::new("Key capture · Press the next real key or chord. Escape cancels capture.").id("mkmacro-capture-status")
             }))
             .child(
@@ -3636,6 +3805,47 @@ impl Pane {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn key_capture_keeps_chords_and_escape_until_their_release() {
+        use super::{KeyCapturePhase, KeyCapturePress, Modifiers};
+        use multi_launcher::mkmacro::MkKey;
+
+        let control = Modifiers { control: true, ..Modifiers::default() };
+        for (key, modifiers, expected) in [
+            ("g", control, vec![MkKey::Control, MkKey::Character("G".into())]),
+            ("k", control, vec![MkKey::Control, MkKey::Character("K".into())]),
+            ("j", Modifiers::default(), vec![MkKey::Character("J".into())]),
+        ] {
+            let mut phase = KeyCapturePhase::Waiting;
+            // A key held before Capture was armed is not a new chord.
+            assert!(matches!(phase.press(key, modifiers, true), KeyCapturePress::Consume));
+            assert_eq!(phase.release(key), None);
+            let KeyCapturePress::Chord(chord) = phase.press(key, modifiers, false) else { panic!("expected chord") };
+            assert_eq!(chord, expected);
+            assert!(matches!(phase.press(key, modifiers, false), KeyCapturePress::Consume));
+            assert_eq!(phase.release("other"), None);
+            assert_eq!(phase.release(key), Some(true));
+        }
+        let mut phase = KeyCapturePhase::Waiting;
+        assert!(matches!(phase.press("escape", Modifiers::default(), false), KeyCapturePress::Cancel));
+        assert!(matches!(phase.press("escape", Modifiers::default(), true), KeyCapturePress::Consume));
+        assert_eq!(phase.release("escape"), Some(true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rejected_key_chord_rearms_only_after_release() {
+        use super::{KeyCapturePhase, KeyCapturePress, Modifiers};
+
+        let mut phase = KeyCapturePhase::Waiting;
+        assert!(matches!(phase.press("control", Modifiers::default(), false), KeyCapturePress::Consume));
+        assert!(matches!(phase.press("g", Modifiers { control: true, ..Modifiers::default() }, false), KeyCapturePress::Chord(_)));
+        phase.retry();
+        assert!(matches!(phase.press("g", Modifiers::default(), false), KeyCapturePress::Consume));
+        assert_eq!(phase.release("g"), Some(false));
+        assert!(matches!(phase.press("j", Modifiers::default(), false), KeyCapturePress::Chord(_)));
+        assert_eq!(phase.release("j"), Some(true));
+    }
+
     #[test]
     fn only_existing_manager_steps_keep_original_out_of_range_fields() {
         use super::{Child, Receipt, step_fields::Common};
@@ -4209,11 +4419,7 @@ impl Render for Pane {
     #[inline(never)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_image_offer(cx);
-        if self.key_capture.is_some_and(|draft| {
-            !self.interactive(cx) || !self.in_host(window)
-                || !window.is_window_active() || window.has_active_dialog(cx)
-                || !self.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft)
-        })
+        if self.key_capture.as_ref().is_some_and(|capture| !self.key_capture_current(capture.draft, window, cx))
         {
             self.key_capture = None;
         }
@@ -4276,12 +4482,6 @@ impl Render for Pane {
             .when(self.review.is_some(), |body| body.capture_action(
                 cx.listener(|pane, _: &gpui_kit::base::input::Escape, window, cx| {
                     if context_stack_has_primary(&window.context_stack(), "MkMacroSuggestions") { return; }
-                    if pane.key_capture.take().is_some() {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
                     if pane.dialog_interactive(cx) && !pane.composing_editor_input(cx)
                         && !window.has_active_dialog(cx) && !window.has_active_prompt()
                     {
@@ -4291,43 +4491,18 @@ impl Render for Pane {
                     }
                 }),
             ))
-            .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
-                if context_stack_has_primary(&window.context_stack(), "MkMacroSuggestions") { return; }
-                if let Some(draft) = pane.key_capture {
-                    let current = pane.interactive(cx)
-                        && pane.in_host(window)
-                        && window.is_window_active()
-                        && !window.has_active_dialog(cx)
-                        && pane.native_host.is_none_or(|host| current_foreground_identity() == Some(host.identity))
-                        && pane.editor.as_ref().is_some_and(|editor| editor.comment.entity_id() == draft);
-                    if !current {
-                        pane.key_capture = None;
-                        cx.notify();
-                    } else {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        if event.is_held {
-                            return;
-                        }
-                        if event.keystroke.key == "escape" {
-                            pane.key_capture = None;
-                        } else if let Some(chord) = action_draft::captured_key(
-                            event.keystroke.key.as_str(), event.keystroke.modifiers,
-                        ) {
-                            if let Some(editor) = pane.editor.as_mut() {
-                                match editor.payload.apply_captured_keys(chord) {
-                                    Ok(()) => {
-                                        editor.error = None;
-                                        pane.key_capture = None;
-                                    }
-                                    Err(error) => editor.error = Some(error.to_owned()),
-                                }
-                            }
-                        }
-                        cx.notify();
-                        return;
-                    }
+            .capture_key_up(cx.listener(|pane, event: &KeyUpEvent, window, cx| {
+                if pane.release_captured_key(&event.keystroke.key, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
+            }))
+            .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                // GPUI still invokes the first raw key listener after an
+                // interceptor stops propagation. In a detached editor this is
+                // the first listener on the focus path.
+                if window.default_prevented() { return; }
+                if context_stack_has_primary(&window.context_stack(), "MkMacroSuggestions") { return; }
                 if pane.region_escape(event, window, cx) || pane.position_picker_key(event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();

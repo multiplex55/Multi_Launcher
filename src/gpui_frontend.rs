@@ -26217,6 +26217,18 @@ pub(crate) fn run_foundation_window(
                         let Some(receipt) = receipt else {
                             return;
                         };
+                        // Route native capture before other keyboard owners. GPUI
+                        // also visits later interceptors after propagation stops.
+                        let capture = (!window.default_prevented()).then(|| {
+                            root.upgrade().and_then(|root| root.read(cx).mkmacro_child(mkmacro::EDITOR_KEY, cx))
+                        }).flatten().filter(|pane| pane.read(cx).native_key_capture_candidate(receipt, window));
+                        if capture.is_some_and(|pane| pane.update(cx, |pane, cx| {
+                            pane.handle_native_captured_key(&event.keystroke, receipt, window, cx)
+                        })) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
                         if receipt.virtual_key == 0x1b {
                             let suppress = root.update(cx, |root, _| {
                                 let root_owns = root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())

@@ -68,21 +68,22 @@ fn call_stack_element(view: &RuntimeInspectorViewModel) -> Option<AnyElement> {
         .into_any_element())
 }
 
-fn outcome_lines(outcome: &LastOutcomePresentation) -> (bool, Vec<String>) {
+fn outcome_lines(outcome: &LastOutcomePresentation, cancelled: bool) -> (bool, Vec<String>) {
     match outcome {
         LastOutcomePresentation::Success { detail } => {
             (false, vec![detail.clone().unwrap_or_else(|| "Success".into())])
         }
         LastOutcomePresentation::Failure { message, context } => {
-            let mut lines = vec!["Failed".into(), message.clone()];
+            let heading = if cancelled { "Stopped" } else { "Failed" };
+            let mut lines = vec![heading.into(), message.clone()];
             lines.extend(context.iter().map(|(key, value)| format!("{key}: {value}")));
-            (true, lines)
+            (!cancelled, lines)
         }
     }
 }
 
-fn outcome_element(outcome: &LastOutcomePresentation, id: &'static str, cx: &App) -> AnyElement {
-    let (failed, lines) = outcome_lines(outcome);
+fn outcome_element(outcome: &LastOutcomePresentation, cancelled: bool, id: &'static str, cx: &App) -> AnyElement {
+    let (failed, lines) = outcome_lines(outcome, cancelled);
     let danger = cx.theme().danger;
     div()
         .id(id)
@@ -235,7 +236,8 @@ fn variable_rows(entries: &[VariableEntry], prefix: &'static str) -> AnyElement 
 }
 
 impl Manager {
-    fn debug_view(&self, cx: &App) -> Option<RuntimeInspectorViewModel> {
+    fn debug_view(&self, cx: &App) -> Option<(RuntimeInspectorViewModel, bool)> {
+        use multi_launcher::mkmacro::{DiagnosticKind, runtime::CompletedStepOutcome};
         let snapshot = self
             .root
             .upgrade()
@@ -247,11 +249,14 @@ impl Manager {
             snapshot.state,
             RuntimeState::Running | RuntimeState::Paused | RuntimeState::Stopping
         );
-        Some(RuntimeInspectorViewModel::from_snapshot_with_retention(
+        let cancelled = snapshot.state == RuntimeState::Stopped
+            && matches!(snapshot.last_completed.as_ref().map(|step| &step.outcome),
+                Some(CompletedStepOutcome::Failure(error)) if error.kind == DiagnosticKind::Cancelled);
+        Some((RuntimeInspectorViewModel::from_snapshot_with_retention(
             &snapshot,
             &self.draft,
             current,
-        ))
+        ), cancelled))
     }
 
     pub(super) fn runtime_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -262,7 +267,7 @@ impl Manager {
         let debug = self.debug_view(cx);
         let title = debug
             .as_ref()
-            .map_or_else(|| TITLE.to_owned(), |view| view.title.clone());
+            .map_or_else(|| TITLE.to_owned(), |(view, _)| view.title.clone());
         let heading = Button::new("mkmacro-runtime-inspector-toggle")
             .ghost()
             .small()
@@ -318,7 +323,7 @@ impl Manager {
             .child(heading);
 
         if open {
-            let body = if let Some(view) = debug {
+            let body = if let Some((view, cancelled)) = debug {
                 let mut body = div()
                     .id("mkmacro-runtime-inspector-body")
                     .flex()
@@ -377,16 +382,19 @@ impl Manager {
                     )));
                 }
                 if let Some(outcome) = &view.outcome {
-                    body = body.child(outcome_element(outcome, "mkmacro-runtime-last-outcome", cx));
+                    body = body.child(outcome_element(outcome, cancelled, "mkmacro-runtime-last-outcome", cx));
                 }
                 if let Some(failure) = &view.run_failure {
                     body = body
                         .child(Label::new("Run failure").text_color(cx.theme().danger).text_sm())
-                        .child(outcome_element(failure, "mkmacro-runtime-run-failure", cx));
+                        .child(outcome_element(failure, false, "mkmacro-runtime-run-failure", cx));
                 }
                 body = body.child(Label::new(view.snapshot_reason).text_sm());
-                if let Some(notice) = view.value_redaction_notice {
-                    body = body.child(Label::new(notice).text_sm());
+                if view.value_redaction_notice.is_some() {
+                    // Prompt and clipboard runs share the same privacy flag.
+                    body = body.child(Label::new(
+                        "Variable values are hidden for this run. Status and call stack remain available.",
+                    ).text_sm());
                 }
                 body = body.child(
                     div()
@@ -539,20 +547,23 @@ mod tests {
                 message: message.into(),
                 context: vec![("step_id".into(), "2".into())],
             };
-            let (failed, lines) = outcome_lines(&outcome);
+            let (failed, lines) = outcome_lines(&outcome, false);
             assert!(failed);
             assert_eq!(lines, ["Failed", message, "step_id: 2"]);
+            let (failed, lines) = outcome_lines(&outcome, true);
+            assert!(!failed);
+            assert_eq!(lines, ["Stopped", message, "step_id: 2"]);
         }
     }
 
     #[::core::prelude::v1::test]
     fn outcome_presentation_uses_only_the_shared_success_detail() {
-        let (failed, lines) = outcome_lines(&LastOutcomePresentation::Success { detail: None });
+        let (failed, lines) = outcome_lines(&LastOutcomePresentation::Success { detail: None }, false);
         assert!(!failed);
         assert_eq!(lines, ["Success"]);
         let (failed, lines) = outcome_lines(&LastOutcomePresentation::Success {
             detail: Some("Image found".into()),
-        });
+        }, false);
         assert!(!failed);
         assert_eq!(lines, ["Image found"]);
     }

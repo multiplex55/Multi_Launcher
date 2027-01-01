@@ -284,9 +284,8 @@ pub struct RuntimeSnapshot {
     pub debug_variables_step_id: Option<u64>,
     /// Reason associated with `debug_variables`, if a Debug event was seen.
     pub debug_snapshot_reason: Option<DebugSnapshotReason>,
-    /// True when this Debug run can access clipboard text and therefore hides
-    /// value maps from the Runtime Inspector. Status and call-stack metadata
-    /// remain available.
+    /// Clipboard-enabled Debug and checked editor Prompt Debug hide value maps.
+    /// Status and call-stack metadata remain available.
     pub debug_values_redacted: bool,
     /// Root-only projection of the last terminal step. A skipped step is not
     /// considered completed because it did not execute.
@@ -804,6 +803,14 @@ impl PreparedExplicitRun {
         if matches.next().is_some() || !item.steps.iter().any(|step| step.enabled) {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an unambiguous enabled macro with an enabled step."));
         }
+        let (subset, relevant_steps) = Self::explicit_steps(item, subset)?;
+        Self::classify_steps(item, mode, subset, relevant_steps)
+    }
+
+    fn explicit_steps<'a>(
+        item: &'a super::MkMacro,
+        subset: &MkInvocationSubset,
+    ) -> ExecResult<(MkInvocationSubset, Vec<&'a super::MkStep>)> {
         let subset = match subset {
             MkInvocationSubset::Whole => MkInvocationSubset::Whole,
             MkInvocationSubset::From(step_id) => {
@@ -853,6 +860,15 @@ impl PreparedExplicitRun {
         if !relevant_steps.iter().any(|step| step.enabled) {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step in the selected subset."));
         }
+        Ok((subset, relevant_steps))
+    }
+
+    fn classify_steps<'a>(
+        item: &'a super::MkMacro,
+        mode: ExplicitRunMode,
+        subset: MkInvocationSubset,
+        relevant_steps: Vec<&'a super::MkStep>,
+    ) -> ExecResult<(&'a super::MkMacro, ExplicitRunKind, MkInvocationSubset)> {
         if mode == ExplicitRunMode::Run {
             check_adjacent_key_pairs(relevant_steps.iter().copied(), item.playback.random_delay_ms)?;
         }
@@ -1110,6 +1126,7 @@ const OWNED_RUN_STARTED: u8 = 1;
 const OWNED_RUN_CANCELLED: u8 = 2;
 
 struct OwnedRunStartGate {
+    private_prompt_debug: bool,
     state: AtomicU8,
     lock: Mutex<()>,
     wake: Condvar,
@@ -1123,7 +1140,7 @@ struct OwnedRunStartGate {
 
 impl OwnedRunStartGate {
     fn new() -> Arc<Self> {
-        Self::with_editor_resources(Default::default(), None, None, None, None, None)
+        Self::with_editor_resources(Default::default(), None, None, None, None, None, false)
     }
 
     fn with_editor_resources(
@@ -1133,8 +1150,10 @@ impl OwnedRunStartGate {
         screenshot_files: Option<Arc<dyn EditorScreenshotFiles>>,
         pointer_mode: Option<super::input::PointerMode>,
         pointer_visual: Option<(super::ScreenRect, bool)>,
+        private_prompt_debug: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
+            private_prompt_debug,
             state: AtomicU8::new(OWNED_RUN_PENDING),
             lock: Mutex::new(()),
             wake: Condvar::new(),
@@ -1344,7 +1363,9 @@ impl MacroRuntime {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "Input authority requires an explicit macro editor run."));
         }
-        if prepared.kind() == ExplicitRunKind::Prompt && !self.checked_prompts {
+        let private_prompt_debug = prepared.editor_input == Some(EditorInput::Prompt)
+            && prepared.mode == ExplicitRunMode::Debug;
+        if (prepared.kind() == ExplicitRunKind::Prompt || private_prompt_debug) && !self.checked_prompts {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
                 "The runtime prompt presenter is unavailable."));
         }
@@ -1367,6 +1388,7 @@ impl MacroRuntime {
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::with_editor_resources(
             prepared.process_pins, prepared.window_backend, prepared.clipboard_backend, prepared.screenshot_files, pointer_mode, pointer_visual,
+            private_prompt_debug,
         );
         let command = if !prepared.arguments.is_empty() {
             RuntimeCommand::Invoke(MkInvocation {
@@ -2843,6 +2865,7 @@ fn run_one(
     if let Some(activity) = activity {
         activity.mark_running();
     }
+    let private_prompt_debug = owned_start_gate.as_ref().is_some_and(|gate| gate.private_prompt_debug);
     let mut clipboard_privacy_active = false;
     let result = if start_cancelled {
         Err(ExecutionDiagnostic::new(
@@ -2887,7 +2910,7 @@ fn run_one(
                     origin,
                     macro_id: Some(mid),
                     debug_values_redacted: mode == RuntimeRunMode::Debug
-                        && clipboard_privacy_active,
+                        && (clipboard_privacy_active || private_prompt_debug),
                     pause_reason: (state == RuntimeState::Paused)
                         .then_some(RuntimePauseReason::User),
                     total_steps: plan.instructions.iter().filter(|x| x.step.enabled).count(),
@@ -2903,7 +2926,10 @@ fn run_one(
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let occurrence = AtomicU64::new(0);
-            let observer = |context: ExecutionFrameContext, event: ExecutionEvent| {
+            let observer = |context: ExecutionFrameContext, mut event: ExecutionEvent| {
+                if private_prompt_debug {
+                    editor_prompt::redact_debug_event(&mut event);
+                }
                 if matches!(&event, ExecutionEvent::NotificationSubmitted { .. }) {
                     if let Some((publisher, session)) = &inbox_macro {
                         if let Ok(occurrence) =
@@ -3040,15 +3066,23 @@ fn run_one(
                 RuntimeRunMode::Normal => ExecutionOptions::normal(),
                 RuntimeRunMode::Debug => ExecutionOptions::debug(),
             };
-            executor.execute_program(
+            let result = executor.execute_program(
                 &program,
                 arguments.unwrap_or(&MkInvocationValues::new()),
                 options,
                 &observer,
-            )
+            );
+            if private_prompt_debug {
+                result.map_err(editor_prompt::private_failure)
+            } else {
+                result
+            }
         }))
         .unwrap_or_else(|payload| {
-            if clipboard_privacy_active {
+            if private_prompt_debug {
+                tracing::error!(macro_id = mid, "macro execution panicked during prompt debugging");
+                Err(ExecutionDiagnostic::new(DiagnosticKind::Panic, "Prompt debug execution panicked"))
+            } else if clipboard_privacy_active {
                 tracing::error!(
                     macro_id = mid,
                     "macro execution panicked in clipboard-enabled run"
